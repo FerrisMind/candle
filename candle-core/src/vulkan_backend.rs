@@ -1321,6 +1321,9 @@ static FLUSH_REASONS: std::sync::Mutex<Vec<(&'static str, std::sync::atomic::Ato
     std::sync::Mutex::new(Vec::new());
 
 fn count_flush_reason(reason: &'static str) {
+    if !VULKAN_CPU_PROFILE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     if let Ok(mut map) = FLUSH_REASONS.lock() {
         if let Some(entry) = map.iter().find(|(name, _)| *name == reason) {
             entry.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1486,9 +1489,12 @@ fn vulkan_inflight_grace_multiplier() -> f64 {
 }
 
 fn gpu_profile_enabled() -> bool {
-    std::env::var("CANDLE_VULKAN_GPU_PROFILE")
-        .map(|v| v != "0")
-        .unwrap_or(false)
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CANDLE_VULKAN_GPU_PROFILE")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
 }
 
 impl VulkanGpuProfiler {
@@ -1592,6 +1598,9 @@ impl VulkanGpuProfiler {
 /// None when profiling was never enabled / no results were collected.
 type VulkanGpuProfileRows = Vec<(&'static str, u64, f64)>;
 pub fn vulkan_gpu_profile_report() -> Option<(f64, VulkanGpuProfileRows)> {
+    if !gpu_profile_enabled() {
+        return None;
+    }
     let mut state = GPU_PROFILE_STATE.lock().ok()?;
     let aggregate = state.as_mut()?;
     let wall_seconds = aggregate.wall_start.elapsed().as_secs_f64();
@@ -3468,17 +3477,21 @@ impl VulkanDevice {
         let Some(batch) = active else {
             return Ok(0);
         };
-        let mut seen: HashMap<vk::Buffer, ()> = HashMap::default();
+        // Bindings per dispatch are few (typically <= 8); a linear scan in a
+        // stack-backed SmallVec avoids the per-dispatch HashMap allocation
+        // that the old `HashMap<vk::Buffer, ()>` paid even for the common case
+        // of distinct bindings.
+        let mut seen: SmallVec<[vk::Buffer; 16]> = SmallVec::new();
         bindings.iter().try_fold(0usize, |acc, binding| {
             let buffer = binding.buffer();
             let newly_resident = buffer.alloc_seq >= batch.start_alloc_seq;
             let known = !newly_resident
-                || seen.contains_key(&buffer.buffer)
+                || seen.contains(&buffer.buffer)
                 || batch.bound_buffers.contains_key(&buffer.buffer);
             if known {
                 return Ok(acc);
             }
-            seen.insert(buffer.buffer, ());
+            seen.push(buffer.buffer);
             acc.checked_add(buffer.size)
                 .ok_or_else(|| Error::msg("vulkan compute batch byte count overflow"))
         })
@@ -3719,7 +3732,9 @@ impl VulkanDevice {
                 wait_semaphore,
                 profile: batch_profile,
             });
-            PENDING_PEAK.fetch_max(pending.len(), Ordering::Relaxed);
+            if VULKAN_CPU_PROFILE_ENABLED.load(Ordering::Relaxed) {
+                PENDING_PEAK.fetch_max(pending.len(), Ordering::Relaxed);
+            }
             if batch.queue_kind == SubmissionQueueKind::Transfer {
                 // Published only after the submission is enqueued, so
                 // `wait_for_transfer_dependencies` either sees the new seq
@@ -4918,9 +4933,11 @@ impl VulkanDevice {
                 transfer_seq,
             });
             let bytes = DEFERRED_BYTES.fetch_add(size, Ordering::Relaxed) + size;
-            DEFERRED_TOTAL.fetch_add(size, Ordering::Relaxed);
-            DEFERRED_PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
-            DEFERRED_PEAK_ENTRIES.fetch_max(deferred.len(), Ordering::Relaxed);
+            if VULKAN_CPU_PROFILE_ENABLED.load(Ordering::Relaxed) {
+                DEFERRED_TOTAL.fetch_add(size, Ordering::Relaxed);
+                DEFERRED_PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
+                DEFERRED_PEAK_ENTRIES.fetch_max(deferred.len(), Ordering::Relaxed);
+            }
         }
     }
 
@@ -6021,7 +6038,9 @@ impl VulkanDevice {
             self.cmd_batch_memory_barrier(command_buffer);
         });
         batch.dispatch_count += 1;
-        batch.profile_names.push(cached.spirv_name);
+        if self.inner.gpu_profile.is_some() {
+            batch.profile_names.push(cached.spirv_name);
+        }
         batch.descriptor_set_count += 1;
         batch.storage_descriptor_count += storage_count;
         for binding in bindings {
