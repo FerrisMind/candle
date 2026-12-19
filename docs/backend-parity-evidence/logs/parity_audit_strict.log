@@ -1,5 +1,5 @@
 === Candle backend parity audit (strict) ===
-repo: D:\Users\╨Я╨Ъ\Desktop\candle
+repo: <repo-root>
 BackendStorage ops in trait: 33
 CUDA-required (real impl):   28
 

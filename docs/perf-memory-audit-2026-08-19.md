@@ -3,7 +3,7 @@
 **Date:** 2026-08-19
 **Branch:** `wgpu/vulkan`
 **Machine:** RTX 3060, Vulkan 1.4.350, wgpu via Vulkan adapter
-**Perf-Book reference:** `D:\Users\ПК\Desktop\magic-refs\perf-book\src\`
+**Perf-Book reference:** `<perf-book>/src/`
 **candle revision:** working tree (uncommitted)
 
 ---

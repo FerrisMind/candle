@@ -1,6 +1,6 @@
 # Commands executed (verification stage)
-cd C:\candle-build\candle
-set CARGO_TARGET_DIR=C:\candle-build\target
+cd <repo-root>
+set CARGO_TARGET_DIR=<target-dir>
 set CANDLE_REQUIRE_CUDA_TEST_DEVICE=1
 set CANDLE_REQUIRE_VULKAN_TEST_DEVICE=1
 set CANDLE_REQUIRE_WGPU_TEST_DEVICE=1

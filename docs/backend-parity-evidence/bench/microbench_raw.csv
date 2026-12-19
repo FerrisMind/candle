@@ -2,7 +2,7 @@ warning: candle-vulkan-kernels@0.11.0: glslc features: integer_dot=true coopmat=
 warning: candle-kernels@0.11.0: Compiling 11 of 11 PTX kernels
 warning: candle-kernels@0.11.0: Using 8 threads for compilation
 warning: candle-kernels@0.11.0: Compiling 15 of 15 kernels
-   Compiling candle-core v0.11.0 (C:\candle-build\candle\candle-core)
+   Compiling candle-core v0.11.0 (<repo-root>\candle-core)
 warning: function `p95_ms` is never used
   --> candle-core\examples\backend_parity_microbench.rs:16:4
    |
@@ -23,7 +23,7 @@ warning: linker stdout: LINK : warning LNK4098: defaultlib 'LIBCMT' conflicts wi
 
 warning: `candle-core` (example "backend_parity_microbench") generated 3 warnings
     Finished `release` profile [optimized] target(s) in 2.55s
-     Running `C:\candle-build\target\release\examples\backend_parity_microbench.exe --suite`
+     Running `<target-dir>\release\examples\backend_parity_microbench.exe --suite`
 backend,op,mode,median_ms
 cuda,matmul_256x256x256,sync,0.0489
 cuda,matmul_256x256x256,batch20,0.0323

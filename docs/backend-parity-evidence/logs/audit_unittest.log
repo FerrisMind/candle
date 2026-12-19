@@ -13,7 +13,7 @@ Ran 8 tests in 0.081s
 OK
 SELF-TEST OK: audit helpers pass negative/positive unit checks
 === Candle backend parity audit (strict) ===
-repo: D:\Users\╨Я╨Ъ\Desktop\candle
+repo: <repo-root>
 BackendStorage ops in trait: 33
 CUDA-required (real impl):   28
 
