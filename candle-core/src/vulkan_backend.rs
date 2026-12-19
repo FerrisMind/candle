@@ -2805,13 +2805,13 @@ impl VulkanDevice {
         })
     }
 
-    /// Deferred-free backlog that triggers a full pipe drain. The deferred
-    /// list holds dropped buffers until the submission that last used them
-    /// retires; without a cap it grows to the CPU-ahead window's transient
-    /// footprint (measured 8.5 GiB on pi3x, which pushed the device into WDDM
-    /// paging). One drain costs a single WDDM quantum and frees everything
-    /// retired, so a byte cap is much cheaper than per-buffer waiting.
-    /// Override with `CANDLE_VK_DEFERRED_MAX_BYTES`.
+    /// Soft cap for the deferred-free backlog. The deferred list holds dropped
+    /// buffers until the submission that last used them retires; without a cap
+    /// it grows to the CPU-ahead window's transient footprint (measured
+    /// 8.5 GiB on pi3x, which pushed the device into WDDM paging). Above this
+    /// cap a non-blocking poll runs (cooldown-gated); above 2x this cap
+    /// (`deferred_hard_cap`) the poll may be followed by a blocking drain back
+    /// to this soft cap. Override with `CANDLE_VK_DEFERRED_MAX_BYTES`.
     fn deferred_max_bytes() -> usize {
         static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *MAX.get_or_init(|| {
@@ -4744,13 +4744,18 @@ impl VulkanDevice {
     /// `cleanup_pending_submissions_impl`. Fences are still polled and staging
     /// pending still retired on every amortized cleanup.
     fn cleanup_pending_submissions_amortized(&self) -> Result<()> {
+        self.maybe_trim_idle_gpu_pool();
         // Cheap guard: bound the deferred-free backlog before it turns into
         // driver-visible memory pressure. Retired submissions are already safe
-        // to free, so poll first (no fence wait) and only pay a blocking drain
+        // to free, so poll first (no fence wait). A soft cap triggers a
+        // non-blocking poll; only the hard cap (2x soft) pays a blocking drain
         // when the backlog is dominated by in-flight work. A short cooldown
-        // keeps a backlog sitting just over the cap from running the cascade
-        // on every op.
-        if DEFERRED_BYTES.load(Ordering::Relaxed) > Self::deferred_max_bytes() {
+        // keeps a backlog sitting just over a cap from running the cascade on
+        // every op.
+        let deferred_soft_cap = Self::deferred_max_bytes();
+        let deferred_hard_cap = deferred_soft_cap.saturating_mul(2);
+        let deferred_bytes = DEFERRED_BYTES.load(Ordering::Relaxed);
+        if deferred_bytes > deferred_hard_cap {
             let cooldown = DEFERRED_DRAIN_COOLDOWN.load(Ordering::Relaxed);
             if cooldown > 0 {
                 DEFERRED_DRAIN_COOLDOWN.fetch_sub(1, Ordering::Relaxed);
@@ -4758,13 +4763,23 @@ impl VulkanDevice {
             }
             DEFERRED_DRAIN_COOLDOWN.store(Self::DEFERRED_DRAIN_COOLDOWN_OPS, Ordering::Relaxed);
             self.cleanup_pending_submissions(false)?;
-            if DEFERRED_BYTES.load(Ordering::Relaxed) > Self::deferred_max_bytes() {
+            if DEFERRED_BYTES.load(Ordering::Relaxed) > deferred_hard_cap {
                 return cpu_phase!(
                     "deferred_drain",
-                    self.drain_deferred_to_cap(Self::deferred_max_bytes())
+                    self.drain_deferred_to_cap(deferred_soft_cap)
                 );
             }
             return Ok(());
+        }
+        if deferred_bytes > deferred_soft_cap {
+            let cooldown = DEFERRED_DRAIN_COOLDOWN.load(Ordering::Relaxed);
+            if cooldown > 0 {
+                DEFERRED_DRAIN_COOLDOWN.fetch_sub(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            DEFERRED_DRAIN_COOLDOWN.store(Self::DEFERRED_DRAIN_COOLDOWN_OPS, Ordering::Relaxed);
+            // Soft cap: non-blocking poll only; no blocking drain waits.
+            return self.cleanup_pending_submissions(false);
         }
         // Cheap guard: if the deferred free list is already near its cap, don't
         // skip — run the real cleanup so the force-drain boundary honors the cap.
