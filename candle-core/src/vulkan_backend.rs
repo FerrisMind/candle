@@ -6757,10 +6757,10 @@ impl VulkanStorage {
         }
         if !layout.is_contiguous() || layout.start_offset() != 0 {
             // Several shaders dispatched through this helper (scale, powf,
-            // clamp) index linearly, and the ggml unary header only carries
-            // 16-bit misalign offsets, so strided or offset views are first
-            // materialized contiguously on the GPU instead of either producing
-            // wrong results or dropping the op to the CPU.
+            // clamp) index the source storage linearly from element 0 rather
+            // than honoring a layout offset, so strided or offset views are
+            // first materialized contiguously on the GPU instead of either
+            // producing wrong results or dropping the op to the CPU.
             let mut tmp = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             self.copy_strided_src(&mut tmp, 0, layout)?;
             let contiguous = Layout::contiguous(layout.shape().clone());
@@ -7392,11 +7392,11 @@ impl VulkanStorage {
         spirv: &[u32],
     ) -> Result<()> {
         // The copy shader is rank-4 (ggml packing). Rank > 4, or offsets that
-        // do not fit the original 16-bit packed slot, go through vkCmdCopyBuffer
-        // regions instead of a broken shader dispatch.
+        // do not fit the 32-bit element-offset fields, go through
+        // vkCmdCopyBuffer regions instead of a broken shader dispatch.
         if layout.dims().len() > 4
-            || layout.start_offset() > u16::MAX as usize
-            || dst_offset > u16::MAX as usize
+            || layout.start_offset() > u32::MAX as usize
+            || dst_offset > u32::MAX as usize
         {
             return self.run_copy_into_via_regions(layout, dst, dst_offset);
         }
@@ -7411,9 +7411,10 @@ impl VulkanStorage {
     /// 4-byte regions bring WDDM submissions to a crawl (observed: a
     /// `replication_pad2d` cat costing 5.7s).
     ///
-    /// The push-constant layout packs both offsets into one u32 (16 bits each),
-    /// so callers must fall back to regions when either offset exceeds
-    /// `u16::MAX`.
+    /// The push-constant layout keeps the low 16 bits of both offsets in
+    /// `misalign_offsets` and the high bits in `aoffset_ext`/`doffset_ext`, so
+    /// every 32-bit element offset takes this single-dispatch path. Regions are
+    /// only needed for rank > 4 sources (the shader is rank-4).
     fn run_copy_between(
         &self,
         src_l: &Layout,
@@ -7729,7 +7730,13 @@ impl VulkanStorage {
 
     fn run_int_sum_rows(&self, layout: &Layout) -> Result<Self> {
         if layout.start_offset() > u16::MAX as usize {
-            return self.run_int_sum_rows(&Layout::contiguous(layout.shape()));
+            // The sum_rows kernels read a 16-bit start offset. Materialize the
+            // view into a fresh offset-0 storage; re-running on the same storage
+            // with a zero-offset layout summed the wrong elements.
+            let mut materialized =
+                unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+            <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
+            return materialized.run_int_sum_rows(&Layout::contiguous(layout.shape()));
         }
         let rank = layout.dims().len();
         let (src_dims, src_strides) = dims4_ggml(layout)?;
@@ -7935,7 +7942,13 @@ impl VulkanStorage {
     /// F64 last-dim sum reduction using `sum_rows_f64.comp`.
     fn run_f64_sum_rows(&self, layout: &Layout) -> Result<Self> {
         if layout.start_offset() > u16::MAX as usize {
-            return self.run_f64_sum_rows(&Layout::contiguous(layout.shape()));
+            // The sum_rows kernels read a 16-bit start offset. Materialize the
+            // view into a fresh offset-0 storage; re-running on the same storage
+            // with a zero-offset layout summed the wrong elements.
+            let mut materialized =
+                unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+            <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
+            return materialized.run_f64_sum_rows(&Layout::contiguous(layout.shape()));
         }
         let rank = layout.dims().len();
         let (src_dims, src_strides) = dims4_ggml(layout)?;
@@ -8111,7 +8124,13 @@ impl VulkanStorage {
     }
     fn run_sum_rows(&self, layout: &Layout) -> Result<Self> {
         if layout.start_offset() > u16::MAX as usize {
-            return self.run_sum_rows(&Layout::contiguous(layout.shape()));
+            // The sum_rows kernels read a 16-bit start offset. Materialize the
+            // view into a fresh offset-0 storage; re-running on the same storage
+            // with a zero-offset layout summed the wrong elements.
+            let mut materialized =
+                unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+            <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
+            return materialized.run_sum_rows(&Layout::contiguous(layout.shape()));
         }
         let rank = layout.dims().len();
         let (src_dims, src_strides) = dims4_ggml(layout)?;
@@ -8339,16 +8358,23 @@ impl VulkanStorage {
         if self.dtype != expected {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan argsort").bt());
         }
-        let mut materialized_argsort;
-        let argsort_layout_buf;
-        let argsort_layout;
-        if layout.is_contiguous() && layout.start_offset() == 0 {
-            argsort_layout = layout;
-        } else {
-            materialized_argsort = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+        if !(layout.is_contiguous() && layout.start_offset() == 0) {
+            // The argsort pipelines bind the source storage without an offset.
+            // Sort a materialized copy; the previous path copied into a buffer
+            // the dispatch never bound and sorted the raw storage instead.
+            let mut materialized_argsort =
+                unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut materialized_argsort, 0, layout)?;
-            argsort_layout_buf = Layout::contiguous(layout.shape());
-            argsort_layout = &argsort_layout_buf;
+            return materialized_argsort.argsort_last_dim_typed(
+                &Layout::contiguous(layout.shape()),
+                asc,
+                last_dim,
+                sort_dtype,
+            );
+        }
+        let argsort_layout = layout;
+        if last_dim == 0 {
+            return Ok(unsafe { self.device.alloc_uninit(layout.shape(), DType::U32)? });
         }
         let ncols_padded = next_power_of_two_u32(last_dim, "argsort")?;
         if ncols_padded != last_dim as u32 && !self.device.inner.robust_buffer_access {
@@ -8523,17 +8549,17 @@ impl VulkanStorage {
         if self.dtype != DType::F32 {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan cumsum").bt());
         }
-        let mut materialized_cumsum;
-        let cumsum_layout_buf;
-        let cumsum_layout;
-        if layout.is_contiguous() && layout.start_offset() <= u16::MAX as usize {
-            cumsum_layout = layout;
-        } else {
-            materialized_cumsum = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+        if !(layout.is_contiguous() && layout.start_offset() <= u16::MAX as usize) {
+            // cumsum_f32 takes unit strides and a 16-bit start offset. Run it on
+            // a materialized copy; the previous path copied into a buffer the
+            // dispatch below never bound, so it read the raw storage instead.
+            let mut materialized_cumsum =
+                unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut materialized_cumsum, 0, layout)?;
-            cumsum_layout_buf = Layout::contiguous(layout.shape());
-            cumsum_layout = &cumsum_layout_buf;
+            return materialized_cumsum
+                .run_cumsum_last_dim(&Layout::contiguous(layout.shape()));
         }
+        let cumsum_layout = layout;
         let (src_dims, src_strides) = dims4_ggml(cumsum_layout)?;
         let rows = src_dims[1] * src_dims[2] * src_dims[3];
         let dst = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
@@ -13703,8 +13729,10 @@ impl BackendStorage for VulkanStorage {
         // Strided: a single ggml-copy dispatch walks both sides by their row
         // strides. Region batches (one region per row) are pathological on
         // WDDM — a (2,64,518,1) pad cat cost 5.7s as 66k 4-byte regions. The
-        // shader's push constants carry 16-bit offsets, so huge offsets keep
-        // the region path (their row counts are small in practice).
+        // shader's push constants carry 32-bit offsets (`aoffset_ext` /
+        // `doffset_ext` hold the high bits), so the direct dispatch is used
+        // whenever both offsets fit in u32 and the row count does not
+        // overflow; otherwise fall back to per-row regions.
         if src_offset <= u32::MAX as usize
             && dst_offset <= u32::MAX as usize
             && d1.checked_mul(d2).is_some()

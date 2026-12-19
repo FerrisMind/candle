@@ -9128,7 +9128,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         &self,
         layout: &Layout,
         asc: bool,
-        _last_dim: usize,
+        last_dim: usize,
         sort_dtype: WgpuArgsortDType,
     ) -> Result<Self> {
         let expected = match sort_dtype {
@@ -9143,18 +9143,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         if self.dtype != expected {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu argsort").bt());
         }
-        let mut materialized_argsort;
-        let argsort_layout_buf;
-        let argsort_layout;
-        if layout.is_contiguous() && layout.start_offset() == 0 {
-            argsort_layout = layout;
-        } else {
-            materialized_argsort = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
-            <Self as BackendStorage>::copy_strided_src(self, &mut materialized_argsort, 0, layout)?;
-            argsort_layout_buf = Layout::contiguous(layout.shape());
-            argsort_layout = &argsort_layout_buf;
+        if !(layout.is_contiguous() && layout.start_offset() == 0) {
+            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+            <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
+            return materialized.argsort_last_dim_typed(
+                &Layout::contiguous(layout.shape()),
+                asc,
+                last_dim,
+                sort_dtype,
+            );
         }
-        let last_dim = argsort_layout.dims().last().copied().unwrap_or(0);
+        let argsort_layout = layout;
         if last_dim == 0 {
             return Ok(unsafe { self.device.alloc_uninit(layout.shape(), DType::U32)? });
         }
@@ -9342,17 +9341,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         if self.dtype != DType::F32 {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu cumsum").bt());
         }
-        let mut materialized_cumsum;
-        let cumsum_layout_buf;
-        let cumsum_layout;
-        if layout.is_contiguous() && layout.start_offset() == 0 {
-            cumsum_layout = layout;
-        } else {
-            materialized_cumsum = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
-            <Self as BackendStorage>::copy_strided_src(self, &mut materialized_cumsum, 0, layout)?;
-            cumsum_layout_buf = Layout::contiguous(layout.shape());
-            cumsum_layout = &cumsum_layout_buf;
+        if !(layout.is_contiguous() && layout.start_offset() == 0) {
+            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+            <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
+            return materialized.run_cumsum_last_dim(&Layout::contiguous(layout.shape()));
         }
+        let cumsum_layout = layout;
         let ne0 = *cumsum_layout
             .dims()
             .last()
