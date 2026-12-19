@@ -714,6 +714,13 @@ struct VulkanInner {
     /// Resident bytes in `gpu_buffer_pool`, maintained incrementally so the
     /// hot drop path does not walk the pool.
     gpu_pool_bytes: AtomicUsize,
+    /// Per-device flag set while `flush_gpu_buffer_pool` is draining, so
+    /// buffers dropped by the flush go to the deferred-free list instead of
+    /// being pushed straight back into the pool they are draining.
+    pool_flush_bypass: AtomicBool,
+    /// Timestamp (ms on `vulkan_pool_clock_ms`) of the last recycle-pool park
+    /// or reuse. Used to trim the pool after a long idle period.
+    gpu_pool_last_activity_ms: AtomicU64,
     /// Env-gated (CANDLE_VULKAN_GPU_PROFILE=1) GPU timestamp profiler.
     gpu_profile: Option<VulkanGpuProfiler>,
     /// Next `VulkanBuffer::alloc_seq` value. See `VulkanBuffer::alloc_seq`.
@@ -1333,11 +1340,6 @@ static POOL_PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Minimum hot-path ops between deferred-backlog checks. Without it a backlog
 /// parked just over the cap makes every op run a cleanup cascade.
 static DEFERRED_DRAIN_COOLDOWN: AtomicU32 = AtomicU32::new(0);
-/// Set while the recycle pool is being flushed on an allocation failure, so
-/// buffers dropped by the flush go to the deferred-free list instead of being
-/// pushed straight back into the pool they are draining.
-static POOL_FLUSH_BYPASS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 /// Sum of `VulkanBuffer::pinned_slack` over all live buffers: idle padding
 /// pinned by cross-class pool reuse. Bounded by
 /// `vulkan_pool_pinned_slack_budget` so the unbounded reuse search cannot
@@ -1380,6 +1382,13 @@ fn vulkan_pool_flush_min_alloc_bytes() -> usize {
             .and_then(|v| v.parse().ok())
             .unwrap_or(128 * 1024 * 1024)
     })
+}
+
+/// Monotonic millisecond clock used for the recycle-pool idle timer. The
+/// origin is process-global so timestamps stored by different devices compare.
+fn vulkan_pool_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
 /// `(pending_peak, deferred_peak_entries, deferred_peak_bytes, pool_peak_bytes)`.
@@ -1778,6 +1787,18 @@ pub struct VulkanStorage {
 // note on `unsafe impl Send/Sync for VulkanDevice` for the recursion reason.
 unsafe impl Send for VulkanStorage {}
 unsafe impl Sync for VulkanStorage {}
+
+impl Drop for VulkanStorage {
+    fn drop(&mut self) {
+        // When this storage owns the last Arc, hand the existing Arc back to
+        // the device pool/deferred path instead of letting
+        // `VulkanBuffer::drop` allocate a replacement Arc just to park the
+        // buffer. Non-last owners simply decrement the refcount below.
+        if Arc::strong_count(&self.buffer) == 1 {
+            self.device.recycle_unique_buffer(&self.buffer);
+        }
+    }
+}
 
 fn unsupported(op: &'static str) -> Error {
     Error::Msg(format!("vulkan backend op {op} not implemented")).bt()
@@ -2836,7 +2857,9 @@ impl VulkanDevice {
     /// miss the pool, every miss is a fresh buffer retained by its in-flight
     /// submission, and the inflight byte budget then forces blocking fence
     /// drains (WDDM pump stalls). A larger pool keeps the working set resident
-    /// and reused. Override via `CANDLE_VK_POOL_MAX_BYTES`.
+    /// and reused, but an idle pool also pins VRAM: the default stays at
+    /// 512 MiB and idle pools are trimmed after `pool_idle_timeout_ms`.
+    /// Override via `CANDLE_VK_POOL_MAX_BYTES`.
     fn max_gpu_pool_total_bytes() -> usize {
         static TOTAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *TOTAL.get_or_init(|| {
@@ -2846,11 +2869,27 @@ impl VulkanDevice {
                 // Stream-ordered recycle pool (see `VulkanBuffer::drop`). The
                 // pool is what removes the fence-wait drain from the hot path:
                 // dropped transients are reused in queue order instead of being
-                // retained until their submission retires. 1 GiB absorbs the
-                // per-op transients of the dense 3D pipelines without pushing
-                // the peak much past CUDA's allocator footprint; larger values
-                // trade VRAM for fewer vkAllocateMemory calls.
-                .unwrap_or(1024 * 1024 * 1024)
+                // retained until their submission retires. 512 MiB absorbs the
+                // per-op transients of the dense 3D pipelines without letting
+                // an idle pool pin a GiB of VRAM; larger values trade VRAM for
+                // fewer vkAllocateMemory calls. Idle buffers are also trimmed
+                // after `pool_idle_timeout_ms`.
+                .unwrap_or(512 * 1024 * 1024)
+        })
+    }
+
+    /// Idle time after which the recycle pool is flushed on the next pool
+    /// entry (`CANDLE_VK_POOL_IDLE_MS`, default 5000 ms, 0 disables). The
+    /// pool keeps transients warm across ops of an active job; trimming only
+    /// happens when no submission is pending and no batch has recorded
+    /// commands, so in-job reuse is unaffected.
+    fn pool_idle_timeout_ms() -> u64 {
+        static TIMEOUT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *TIMEOUT.get_or_init(|| {
+            std::env::var("CANDLE_VK_POOL_IDLE_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5000)
         })
     }
 
@@ -3899,6 +3938,9 @@ impl VulkanDevice {
     }
 
     fn create_buffer(&self, size: usize, name: &'static str) -> Result<Arc<VulkanBuffer>> {
+        // Trim an idle pool before the pool lookup so a buffer parked after a
+        // long gap does not get reused while the rest of the pool is stale.
+        self.maybe_trim_idle_gpu_pool();
         // Reuse a pooled non-staging buffer of the exact requested size before
         // allocating a fresh one. Pooled buffers are handed out in queue order
         // and every submission is chained to its predecessor by a semaphore
@@ -4061,6 +4103,7 @@ impl VulkanDevice {
                     self.inner
                         .gpu_pool_bytes
                         .fetch_sub(buffer.size, Ordering::Relaxed);
+                    self.note_pool_activity();
                     return Ok(Some(buffer));
                 }
             }
@@ -4292,6 +4335,135 @@ impl VulkanDevice {
         )
     }
 
+    fn note_pool_activity(&self) {
+        self.inner
+            .gpu_pool_last_activity_ms
+            .store(vulkan_pool_clock_ms(), Ordering::Relaxed);
+    }
+
+    /// Flush the recycle pool when it has been idle longer than
+    /// `pool_idle_timeout_ms`. Cheap enough for the per-op entry points: one
+    /// atomic load unless the pool is non-empty and the timeout has elapsed.
+    /// Never trims while a submission is pending or a batch still holds
+    /// recorded commands, so in-job reuse across stages is preserved.
+    fn maybe_trim_idle_gpu_pool(&self) {
+        let timeout = Self::pool_idle_timeout_ms();
+        if timeout == 0 || self.inner.gpu_pool_bytes.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let now = vulkan_pool_clock_ms();
+        let last = self.inner.gpu_pool_last_activity_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < timeout {
+            return;
+        }
+        let pending = match self.inner.pending_submissions.lock() {
+            Ok(pending) => pending.len(),
+            Err(_) => return,
+        };
+        if pending > 0 {
+            return;
+        }
+        let compute_busy = match self.inner.active_compute_batch.lock() {
+            Ok(slot) => slot.as_ref().is_some_and(|batch| batch.has_commands()),
+            Err(_) => true,
+        };
+        if compute_busy {
+            return;
+        }
+        let transfer_busy = match self.inner.active_transfer_batch.lock() {
+            Ok(slot) => slot.as_ref().is_some_and(|batch| batch.has_commands()),
+            Err(_) => true,
+        };
+        if transfer_busy {
+            return;
+        }
+        self.flush_gpu_buffer_pool();
+        let _ = self.destroy_deferred_buffers();
+        self.inner
+            .gpu_pool_last_activity_ms
+            .store(now, Ordering::Relaxed);
+    }
+
+    /// Release a vec of submission-retained buffer Arcs, recycling the unique
+    /// ones through the existing pool path instead of letting
+    /// `VulkanBuffer::drop` allocate a fresh Arc for each.
+    fn release_retained_buffers(&self, buffers: Vec<Arc<VulkanBuffer>>) {
+        for buffer in buffers {
+            if Arc::strong_count(&buffer) == 1 {
+                self.recycle_unique_buffer(&buffer);
+            }
+            drop(buffer);
+        }
+    }
+
+    /// Hand a unique `Arc<VulkanBuffer>` back to the recycle pool or deferred
+    /// free list without allocating a replacement Arc. The caller guarantees
+    /// `buffer` is the only strong reference at entry; on the pool path a
+    /// clone is parked and the caller's Arc drops to leave the pooled one
+    /// alive, while on the deferred path the allocation is moved out so the
+    /// caller's Arc drop is a no-op.
+    fn recycle_unique_buffer(&self, buffer: &Arc<VulkanBuffer>) {
+        let has_allocation = match buffer.allocation.lock() {
+            Ok(guard) => guard.is_some(),
+            Err(poisoned) => poisoned.into_inner().is_some(),
+        };
+        if !has_allocation {
+            return;
+        }
+        let slack = buffer.pinned_slack.load(Ordering::Relaxed);
+        if slack > 0 {
+            buffer.pinned_slack.store(0, Ordering::Relaxed);
+            PINNED_SLACK_BYTES.fetch_sub(slack, Ordering::Relaxed);
+        }
+        let (last_compute_seq, last_transfer_seq) = buffer.last_use();
+        if buffer.is_staging {
+            if let Ok(mut pending) = self.inner.staging_pending_return.lock() {
+                pending.push(Arc::clone(buffer));
+                return;
+            }
+        } else if buffer.size > 0 && !self.inner.pool_flush_bypass.load(Ordering::Relaxed) {
+            if let Ok(mut pool) = self.inner.gpu_buffer_pool.lock() {
+                // Re-check under the lock: a pool flush may have set the
+                // bypass between the cheap check above and this lock.
+                if !self.inner.pool_flush_bypass.load(Ordering::Relaxed) {
+                    let class = gpu_pool_class(buffer.size);
+                    let total = self.inner.gpu_pool_bytes.load(Ordering::Relaxed);
+                    let entry = pool.entry(class).or_default();
+                    if entry.len() < Self::max_gpu_pool_per_size_class()
+                        && total + buffer.size <= Self::max_gpu_pool_total_bytes()
+                    {
+                        entry.push(Arc::clone(buffer));
+                        let bytes = self
+                            .inner
+                            .gpu_pool_bytes
+                            .fetch_add(buffer.size, Ordering::Relaxed)
+                            + buffer.size;
+                        if VULKAN_CPU_PROFILE_ENABLED.load(Ordering::Relaxed) {
+                            POOL_PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
+                        }
+                        self.note_pool_activity();
+                        return;
+                    }
+                }
+            }
+        }
+        let mut allocation = match buffer.allocation.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(allocation) = allocation.take() else {
+            return;
+        };
+        self.push_deferred_free(
+            buffer.buffer,
+            allocation,
+            buffer.size,
+            buffer.is_staging,
+            last_compute_seq,
+            last_transfer_seq,
+        );
+    }
+
     /// Drop every buffer parked in the recycle pool.
     ///
     /// Used by the allocation-failure path: pooled buffers are resident device
@@ -4301,25 +4473,30 @@ impl VulkanDevice {
     /// lifetime of an unrelated small tensor, so the resident set can sit well
     /// above the cap — measured ~2.8 GiB during the Trellis.2 VAE decode.
     /// Draining the pool routes those buffers to the deferred-free list
-    /// (`POOL_FLUSH_BYPASS` stops `VulkanBuffer::drop` from re-parking them),
+    /// (`pool_flush_bypass` stops `VulkanBuffer::drop` from re-parking them),
     /// where the next cleanup pass releases them to the allocator.
     fn flush_gpu_buffer_pool(&self) {
+        // Set the bypass before taking the pool lock so concurrent recyclers
+        // that acquire the lock after us also observe it.
+        self.inner.pool_flush_bypass.store(true, Ordering::Relaxed);
         let mut drained = Vec::new();
-        match self.inner.gpu_buffer_pool.lock() {
-            Ok(mut pool) => {
-                for (_, entry) in pool.drain() {
-                    drained.extend(entry);
-                }
+        {
+            let mut pool = match self.inner.gpu_buffer_pool.lock() {
+                Ok(pool) => pool,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for (_, entry) in pool.drain() {
+                drained.extend(entry);
             }
-            Err(_) => return,
+            // Reset the byte counter under the same lock as the drain so a
+            // concurrent recycler cannot observe the drained pool with a stale
+            // count.
+            self.inner.gpu_pool_bytes.store(0, Ordering::Relaxed);
         }
-        self.inner.gpu_pool_bytes.store(0, Ordering::Relaxed);
-        if drained.is_empty() {
-            return;
-        }
-        POOL_FLUSH_BYPASS.store(true, Ordering::Relaxed);
+        // Drop outside the pool lock: `VulkanBuffer::drop` takes the pool lock
+        // itself before checking the bypass.
         drop(drained);
-        POOL_FLUSH_BYPASS.store(false, Ordering::Relaxed);
+        self.inner.pool_flush_bypass.store(false, Ordering::Relaxed);
     }
 
     /// Retire submissions oldest-first until the deferred-free backlog is
@@ -12543,16 +12720,20 @@ impl VulkanStorage {
 
 impl Drop for VulkanBuffer {
     fn drop(&mut self) {
-        let Ok(mut allocation) = self.allocation.lock() else {
-            return;
+        // Recover the allocation if the mutex was poisoned so its memory and
+        // the pinned-slack accounting are still released.
+        let mut allocation = match self.allocation.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
         };
         let Some(allocation) = allocation.take() else {
             return;
         };
         // Refund the recycle-pool padding this buffer was charged for while it
         // was live for a smaller request (see `pinned_slack`).
-        let slack = self.pinned_slack.swap(0, Ordering::Relaxed);
+        let slack = self.pinned_slack.load(Ordering::Relaxed);
         if slack > 0 {
+            self.pinned_slack.store(0, Ordering::Relaxed);
             PINNED_SLACK_BYTES.fetch_sub(slack, Ordering::Relaxed);
         }
         let (last_compute_seq, last_transfer_seq) = self.last_use();
@@ -12580,7 +12761,13 @@ impl Drop for VulkanBuffer {
                 pending.push(make(allocation));
                 return;
             }
-        } else if self.size > 0 && !POOL_FLUSH_BYPASS.load(Ordering::Relaxed) {
+        } else if self.size > 0
+            && !self
+                .device
+                .inner
+                .pool_flush_bypass
+                .load(Ordering::Relaxed)
+        {
             // Stream-ordered recycle pool (Vulkan equivalent of CUDA's
             // `cuMemAllocAsync`): the buffer's last GPU use is already recorded
             // earlier in the queue, so a later command may reuse the memory
@@ -12588,21 +12775,33 @@ impl Drop for VulkanBuffer {
             // reused while their submission is still in flight instead of
             // forcing the byte-budget drain's WDDM stalls.
             if let Ok(mut pool) = self.device.inner.gpu_buffer_pool.lock() {
-                let class = gpu_pool_class(self.size);
-                let total = self.device.inner.gpu_pool_bytes.load(Ordering::Relaxed);
-                let entry = pool.entry(class).or_default();
-                if entry.len() < VulkanDevice::max_gpu_pool_per_size_class()
-                    && total + self.size <= VulkanDevice::max_gpu_pool_total_bytes()
+                // Re-check under the lock: a pool flush may have set the
+                // bypass between the cheap check above and this lock.
+                if !self
+                    .device
+                    .inner
+                    .pool_flush_bypass
+                    .load(Ordering::Relaxed)
                 {
-                    entry.push(make(allocation));
-                    let bytes = self
-                        .device
-                        .inner
-                        .gpu_pool_bytes
-                        .fetch_add(self.size, Ordering::Relaxed)
-                        + self.size;
-                    POOL_PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
-                    return;
+                    let class = gpu_pool_class(self.size);
+                    let total = self.device.inner.gpu_pool_bytes.load(Ordering::Relaxed);
+                    let entry = pool.entry(class).or_default();
+                    if entry.len() < VulkanDevice::max_gpu_pool_per_size_class()
+                        && total + self.size <= VulkanDevice::max_gpu_pool_total_bytes()
+                    {
+                        entry.push(make(allocation));
+                        let bytes = self
+                            .device
+                            .inner
+                            .gpu_pool_bytes
+                            .fetch_add(self.size, Ordering::Relaxed)
+                            + self.size;
+                        if VULKAN_CPU_PROFILE_ENABLED.load(Ordering::Relaxed) {
+                            POOL_PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
+                        }
+                        self.device.note_pool_activity();
+                        return;
+                    }
                 }
             }
         }
@@ -14246,6 +14445,8 @@ impl BackendDevice for VulkanDevice {
             staging_pending_return: Mutex::new(Vec::new()),
             gpu_buffer_pool: Mutex::new(HashMap::default()),
             gpu_pool_bytes: AtomicUsize::new(0),
+            pool_flush_bypass: AtomicBool::new(false),
+            gpu_pool_last_activity_ms: AtomicU64::new(vulkan_pool_clock_ms()),
             gpu_profile,
             next_buffer_seq: AtomicU64::new(1),
             next_compute_batch_seq: AtomicU64::new(0),
