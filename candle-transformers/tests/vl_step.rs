@@ -37,7 +37,9 @@ fn apply_rope(q: &Tensor, k: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<(Ten
 
 #[test]
 fn step() -> Result<()> {
-    let dir = PathBuf::from(r"models\unsloth\Qwen3-VL-2B-Thinking");
+    let dir = std::env::var_os("CANDLE_QWEN3_VL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("models").join("unsloth").join("Qwen3-VL-2B-Thinking"));
     let cfg: Config = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)
         .map_err(|e| candle::Error::msg(e.to_string()))?;
     let cpu = Device::Cpu;

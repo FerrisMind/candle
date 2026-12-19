@@ -740,7 +740,10 @@ def main() -> int:
         action="store_true",
         help="Skip LLM prefill/decode matrix (bert/t5/resnet only)",
     )
-    ap.add_argument("--models-root", default="models")
+    ap.add_argument(
+        "--models-root",
+        default=os.environ.get("CANDLE_MODELS_ROOT", str(Path("models"))),
+    )
     ap.add_argument(
         "--prefill-sizes",
         default=",".join(str(n) for n in PREFILL_SIZES),
@@ -756,7 +759,9 @@ def main() -> int:
     ap.add_argument("--timeout-s", type=int, default=1800)
     ap.add_argument(
         "--image",
-        default="models/example.jpg",
+        default=os.environ.get(
+            "CANDLE_BENCH_IMAGE", str(Path("models") / "example.jpg")
+        ),
         help="Image for resnet-50",
     )
     ap.add_argument("--json-out", default="bench_results.json")

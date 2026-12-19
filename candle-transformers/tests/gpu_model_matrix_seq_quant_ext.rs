@@ -393,7 +393,7 @@ fn rwkv7_case(device: &Device) -> Result<()> {
 fn rwkv7_weights_path() -> Result<PathBuf> {
     let dir = match std::env::var_os("CANDLE_RWKV7_DIR") {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(r"models\rwkv7-g1d-0.1b"),
+        None => support::models_root().join("rwkv7-g1d-0.1b"),
     };
     let path = dir.join("rwkv7-g1d-0.1b-20260129-ctx8192.safetensors");
     if path.is_file() {
@@ -479,7 +479,9 @@ fn recurrent_gemma_gguf_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("CANDLE_RECURRENT_GEMMA_GGUF") {
         return Ok(PathBuf::from(path));
     }
-    let path = PathBuf::from(r"models\recurrent-gemma-2b-q4k\recurrent-gemma-2b-q4k.gguf");
+    let path = support::models_root()
+        .join("recurrent-gemma-2b-q4k")
+        .join("recurrent-gemma-2b-q4k.gguf");
     if path.is_file() {
         Ok(path)
     } else {
@@ -499,11 +501,11 @@ fn load_recurrent_gemma_config() -> Result<RecurrentGemmaConfig> {
         return serde_json::from_str(&raw)
             .map_err(|err| candle::Error::msg(format!("failed to parse recurrent gemma config: {err}")));
     }
-    let snapshot = PathBuf::from(concat!(
-        r".cache\huggingface\hub",
-        r"\models--google--recurrentgemma-2b",
-        r"\snapshots\3620f4ca9c5d16ee56c00180474a3201ec7f734a\config.json"
-    ));
+    let snapshot = support::hf_hub_dir()
+        .join("models--google--recurrentgemma-2b")
+        .join("snapshots")
+        .join("3620f4ca9c5d16ee56c00180474a3201ec7f734a")
+        .join("config.json");
     if snapshot.is_file() {
         let raw = std::fs::read_to_string(&snapshot)?;
         return serde_json::from_str(&raw)
@@ -596,7 +598,7 @@ fn quantized_qwen3_moe_case(device: &Device) -> Result<()> {
 fn qwen3_moe_gguf_path() -> Result<PathBuf> {
     let dir = match std::env::var_os("CANDLE_QWEN3_MOE_DIR") {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(r"models\Qwen3-16B-A3B-GGUF"),
+        None => support::models_root().join("Qwen3-16B-A3B-GGUF"),
     };
     let path = dir.join("Qwen3-16B-A3B-Q4_K_M.gguf");
     if path.is_file() {

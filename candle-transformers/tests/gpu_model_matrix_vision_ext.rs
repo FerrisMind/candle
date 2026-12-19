@@ -263,28 +263,32 @@ fn print_max_diff(actual: &Tensor, expected: &Tensor, label: &str) -> Result<()>
 }
 
 #[cfg(any(feature = "wgpu", feature = "vulkan"))]
-fn env_dir(env: &str, default: &str) -> PathBuf {
+fn env_dir(env: &str, default_rel: &str) -> PathBuf {
     std::env::var_os(env)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(default))
+        .unwrap_or_else(|| support::models_root().join(default_rel))
 }
 
 #[cfg(any(feature = "wgpu", feature = "vulkan"))]
 fn resnet_dir() -> PathBuf {
-    env_dir("CANDLE_RESNET_DIR", r"models\candle-resnet")
+    env_dir("CANDLE_RESNET_DIR", "candle-resnet")
 }
 
 #[cfg(any(feature = "wgpu", feature = "vulkan"))]
 fn sam_dir() -> PathBuf {
-    env_dir("CANDLE_SAM_DIR", r"models\candle-sam")
+    env_dir("CANDLE_SAM_DIR", "candle-sam")
 }
 
 #[cfg(any(feature = "wgpu", feature = "vulkan"))]
 fn clip_dir() -> PathBuf {
-    env_dir(
-        "CANDLE_CLIP_DIR",
-        r".cache\huggingface\hub\models--openai--clip-vit-base-patch32\snapshots\b33cedfd0df4e43b8238760678fcc89e1a0d38b3",
-    )
+    std::env::var_os("CANDLE_CLIP_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            support::hf_hub_dir()
+                .join("models--openai--clip-vit-base-patch32")
+                .join("snapshots")
+                .join("b33cedfd0df4e43b8238760678fcc89e1a0d38b3")
+        })
 }
 
 #[cfg(any(feature = "wgpu", feature = "vulkan"))]

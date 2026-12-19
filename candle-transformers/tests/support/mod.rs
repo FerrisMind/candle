@@ -25,6 +25,32 @@ pub fn backend_name(backend: TestBackend) -> &'static str {
     }
 }
 
+/// Root directory for external model weights. Override with `CANDLE_MODELS_ROOT`;
+/// the default is the repo-relative `models` directory.
+pub fn models_root() -> PathBuf {
+    std::env::var_os("CANDLE_MODELS_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("models"))
+}
+
+/// Hugging Face hub cache directory. Honors `HF_HUB_CACHE` /
+/// `HUGGINGFACE_HUB_CACHE`, then `HF_HOME`, then the platform home directory.
+pub fn hf_hub_dir() -> PathBuf {
+    if let Some(dir) =
+        std::env::var_os("HF_HUB_CACHE").or_else(|| std::env::var_os("HUGGINGFACE_HUB_CACHE"))
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = std::env::var_os("HF_HOME") {
+        return PathBuf::from(home).join("hub");
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join(".cache").join("huggingface").join("hub")
+}
+
 pub fn backend_device_or_skip(test_name: &str, backend: TestBackend) -> Result<Option<Device>> {
     let require_device = std::env::var_os(required_device_env_var(backend)).is_some();
     match backend_device(backend) {

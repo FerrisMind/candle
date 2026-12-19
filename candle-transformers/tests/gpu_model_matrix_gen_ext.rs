@@ -11,7 +11,7 @@
 //! 3. `bge_small_case` -- bge-small-en-v1.5 (BERT encoder) last hidden state and
 //!    mean-pooled embedding for fixed token ids [1, 8].
 //!
-//! Note on SD config files: the local mirror `models/stable-diffusion-v1-5`
+//! Note on SD config files: the local mirror `<models-root>/stable-diffusion-v1-5`
 //! carries weights + tokenizer only (the `unet/`, `vae/` and `text_encoder/`
 //! sub-directories have no `config.json` and the HF cache snapshot for this
 //! model contains no snapshots). This is NOT a blocker: candle's
@@ -46,10 +46,10 @@ const SD_DIR_ENV: &str = "CANDLE_SD_DIR";
 const BGE_DIR_ENV: &str = "CANDLE_BGE_DIR";
 
 #[cfg(any(feature = "cuda", feature = "wgpu", feature = "vulkan"))]
-const SD_DIR_DEFAULT: &str = r"models\stable-diffusion-v1-5";
+const SD_DIR_DEFAULT: &str = "stable-diffusion-v1-5";
 
 #[cfg(any(feature = "cuda", feature = "wgpu", feature = "vulkan"))]
-const BGE_DIR_DEFAULT: &str = r"models\bge-small-en-v1.5";
+const BGE_DIR_DEFAULT: &str = "bge-small-en-v1.5";
 
 // F32 weights on both sides (f16 on disk is converted by VarBuilder on load).
 #[cfg(any(feature = "cuda", feature = "wgpu", feature = "vulkan"))]
@@ -231,7 +231,7 @@ fn required_file(dir: &Path, relative: &str) -> Result<PathBuf> {
 fn sd_dir() -> PathBuf {
     match std::env::var_os(SD_DIR_ENV) {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(SD_DIR_DEFAULT),
+        None => support::models_root().join(SD_DIR_DEFAULT),
     }
 }
 
@@ -239,7 +239,7 @@ fn sd_dir() -> PathBuf {
 fn bge_dir() -> PathBuf {
     match std::env::var_os(BGE_DIR_ENV) {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(BGE_DIR_DEFAULT),
+        None => support::models_root().join(BGE_DIR_DEFAULT),
     }
 }
 
@@ -283,8 +283,8 @@ fn report_max_diff(actual: &Tensor, expected: &Tensor, label: &str) -> Result<f3
 fn stable_diffusion_unet_case(device: &Device) -> Result<()> {
     let cpu = Device::Cpu;
     let dir = sd_dir();
-    let unet_weights = required_file(&dir, r"unet\diffusion_pytorch_model.fp16.safetensors")?;
-    let clip_weights = required_file(&dir, r"text_encoder\model.fp16.safetensors")?;
+    let unet_weights = required_file(&dir, r"unet/diffusion_pytorch_model.fp16.safetensors")?;
+    let clip_weights = required_file(&dir, r"text_encoder/model.fp16.safetensors")?;
     println!("unet weights: {}", unet_weights.display());
     println!("clip weights: {}", clip_weights.display());
 
@@ -343,7 +343,7 @@ fn stable_diffusion_unet_case(device: &Device) -> Result<()> {
 fn stable_diffusion_vae_case(device: &Device) -> Result<()> {
     let cpu = Device::Cpu;
     let dir = sd_dir();
-    let vae_weights = required_file(&dir, r"vae\diffusion_pytorch_model.fp16.safetensors")?;
+    let vae_weights = required_file(&dir, r"vae/diffusion_pytorch_model.fp16.safetensors")?;
     println!("vae weights: {}", vae_weights.display());
 
     let sd_config = stable_diffusion::StableDiffusionConfig::v1_5(None, None, None);
@@ -629,7 +629,7 @@ fn op_diagnosis_case(device: &Device) -> Result<()> {
         run_probe(&label, device, timesteps_module);
     }
     let dir = sd_dir();
-    let unet_weights_t = required_file(&dir, r"unet\diffusion_pytorch_model.fp16.safetensors")?;
+    let unet_weights_t = required_file(&dir, r"unet/diffusion_pytorch_model.fp16.safetensors")?;
     for t in [1f64, 981.0] {
         let unet_weights_t = unet_weights_t.clone();
         let time_embed_mlp = move |device: &Device| -> Result<Tensor> {
@@ -674,8 +674,8 @@ fn op_diagnosis_case(device: &Device) -> Result<()> {
     // first divergent stage can be identified exactly. temb and text
     // embeddings are computed per device exactly as unet forward does.
     let dir = sd_dir();
-    let unet_weights = required_file(&dir, r"unet\diffusion_pytorch_model.fp16.safetensors")?;
-    let clip_weights = required_file(&dir, r"text_encoder\model.fp16.safetensors")?;
+    let unet_weights = required_file(&dir, r"unet/diffusion_pytorch_model.fp16.safetensors")?;
+    let clip_weights = required_file(&dir, r"text_encoder/model.fp16.safetensors")?;
     let sd_config = stable_diffusion::StableDiffusionConfig::v1_5(None, None, None);
     let seq_len = sd_config.clip.max_position_embeddings;
     let clip_cpu =

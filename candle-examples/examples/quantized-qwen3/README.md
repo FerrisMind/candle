@@ -20,12 +20,13 @@ cargo run --example quantized-qwen3 --release -- --which 4b   --prompt "A train 
 Use the Vulkan SDK layers instead of vendor-specific profilers:
 
 ```powershell
+$Models = $env:CANDLE_MODELS_ROOT
 pwsh .\candle-examples\examples\quantized-qwen3\profile-vulkan-sdk.ps1 `
-  -Model models\Qwen3-0.6B\Qwen3-0.6B-Q4_K_M.gguf `
-  -Tokenizer models\Qwen3-0.6B\tokenizer.json `
+  -Model (Join-Path $Models "Qwen3-0.6B\Qwen3-0.6B-Q4_K_M.gguf") `
+  -Tokenizer (Join-Path $Models "Qwen3-0.6B\tokenizer.json") `
   -Prompt "Write a Rust function to calculate factorial of a number." `
   -SampleLen 128 `
-  -OutputDir models\artifacts\vulkan-sdk
+  -OutputDir (Join-Path $Models "artifacts\vulkan-sdk")
 ```
 
 The script builds the release binary, runs `VK_LAYER_LUNARG_api_dump`, runs `VK_LAYER_LUNARG_gfxreconstruct`, and writes a small summary with Vulkan API call counts next to the capture artifacts.

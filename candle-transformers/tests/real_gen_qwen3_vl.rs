@@ -38,7 +38,7 @@ fn vl_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("CANDLE_QWEN3_VL_DIR") {
         return PathBuf::from(d);
     }
-    PathBuf::from(r"models\unsloth\Qwen3-VL-2B-Thinking")
+    PathBuf::from("models").join("unsloth").join("Qwen3-VL-2B-Thinking")
 }
 
 fn load_cfg(dir: &Path) -> Result<Config> {

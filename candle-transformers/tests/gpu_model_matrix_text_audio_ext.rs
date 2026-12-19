@@ -173,7 +173,7 @@ fn run_case(name: &str, device: &Device, f: fn(&Device) -> Result<()>) -> Result
 fn model_paths(env_var: &str, default_dir: &str) -> Result<(PathBuf, PathBuf)> {
     let dir = std::env::var_os(env_var)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(default_dir));
+        .unwrap_or_else(|| support::models_root().join(default_dir));
     let config = dir.join("config.json");
     let weights = dir.join("model.safetensors");
     if !config.is_file() {
@@ -243,7 +243,7 @@ fn llama_case(device: &Device) -> Result<()> {
     const ATOL: f32 = 1e-3;
     const RTOL: f32 = 1e-3;
     let (config_path, weights_path) =
-        model_paths("CANDLE_LLAMA_DIR", r"models\Llama-3.2-1B-Instruct")?;
+        model_paths("CANDLE_LLAMA_DIR", "Llama-3.2-1B-Instruct")?;
     let cpu = Device::Cpu;
     let llama_cfg: llama::LlamaConfig =
         serde_json::from_str(&std::fs::read_to_string(config_path)?)
@@ -284,7 +284,7 @@ fn llama_case(device: &Device) -> Result<()> {
 fn t5_case(device: &Device) -> Result<()> {
     const ATOL: f32 = 1e-3;
     const RTOL: f32 = 1e-3;
-    let (config_path, weights_path) = model_paths("CANDLE_T5_DIR", r"models\t5-small")?;
+    let (config_path, weights_path) = model_paths("CANDLE_T5_DIR", "t5-small")?;
     let cpu = Device::Cpu;
     let config: t5::Config = serde_json::from_str(&std::fs::read_to_string(config_path)?)
         .map_err(|err| candle::Error::msg(format!("failed to parse t5 config: {err}")))?;
@@ -336,7 +336,7 @@ fn mamba2_case(device: &Device) -> Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(8);
     let (config_path, weights_path) =
-        model_paths("CANDLE_MAMBA2_DIR", r"models\mamba2-130m-hf")?;
+        model_paths("CANDLE_MAMBA2_DIR", "mamba2-130m-hf")?;
     let cpu = Device::Cpu;
     // HF mamba2 configs contain bare `Infinity` (time_step_limit) which is not
     // valid JSON; mirror the candle-examples mamba2 workaround.
@@ -382,7 +382,7 @@ fn mamba2_case(device: &Device) -> Result<()> {
 fn encodec_case(device: &Device) -> Result<()> {
     const DECODE_ATOL: f32 = 1e-2;
     const DECODE_RTOL: f32 = 1e-2;
-    let (_config_path, weights_path) = model_paths("CANDLE_ENCODEC_DIR", r"models\encodec_24khz")?;
+    let (_config_path, weights_path) = model_paths("CANDLE_ENCODEC_DIR", "encodec_24khz")?;
     let cpu = Device::Cpu;
     let config = encodec::Config::default();
     let cpu_vb = unsafe {

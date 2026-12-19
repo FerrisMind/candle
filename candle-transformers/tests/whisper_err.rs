@@ -4,7 +4,6 @@ use candle_transformers::models::whisper;
 
 #[test]
 fn whisper_error_stats() -> Result<()> {
-    let _config_path = std::env::var("USERPROFILE").unwrap() + "\\.cache\\huggingface\\hub";
     // use same download path as matrix via candle test helpers - reimplement minimal
     let device = Device::new_vulkan(0)?;
     let cpu = Device::Cpu;

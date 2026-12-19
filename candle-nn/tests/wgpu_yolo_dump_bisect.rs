@@ -9,7 +9,7 @@
 //!   cargo test -p candle-nn --features wgpu --test wgpu_yolo_dump_bisect -- --test-threads=1
 //!
 //! Env overrides:
-//!   CANDLE_YOLO_MODEL  path to yolov8s.safetensors (default models\candle-yolo-v8\yolov8s.safetensors)
+//!   CANDLE_YOLO_MODEL  path to yolov8s.safetensors (default models/candle-yolo-v8/yolov8s.safetensors)
 //!   CANDLE_WGPU_POOL_FLUSH_PENDING  forwarded to the wgpu backend (used by the A/B experiment)
 #![cfg(feature = "wgpu")]
 
@@ -655,9 +655,19 @@ impl MultiplesRef {
     }
 }
 
+fn default_path(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .fold(std::path::PathBuf::from("models"), |path, part| {
+            path.join(part)
+        })
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn model_path() -> String {
     std::env::var("CANDLE_YOLO_MODEL")
-        .unwrap_or_else(|_| r"models\candle-yolo-v8\yolov8s.safetensors".to_string())
+        .unwrap_or_else(|_| default_path(&["candle-yolo-v8", "yolov8s.safetensors"]))
 }
 
 // Preprocessed real input (same form the candle-examples yolo main.rs builds):
@@ -665,7 +675,7 @@ fn model_path() -> String {
 // with python+PIL (BICUBIC). Read as raw f32 (IEEE little-endian).
 fn input_path() -> String {
     std::env::var("CANDLE_YOLO_IMG_BIN")
-        .unwrap_or_else(|_| "/tmp/t1/bike_raw_nchw_f32.bin".to_string())
+        .unwrap_or_else(|_| default_path(&["candle-yolo-v8", "bike_raw_nchw_f32.bin"]))
 }
 
 fn read_real_input() -> Result<(Vec<f32>, Vec<usize>)> {
