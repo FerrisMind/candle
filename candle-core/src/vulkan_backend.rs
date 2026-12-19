@@ -14349,9 +14349,13 @@ impl BackendDevice for VulkanDevice {
         let buffer = if bytes.len() >= Self::WEIGHT_DEDICATED_THRESHOLD_BYTES {
             self.create_dedicated_buffer(bytes.len(), "candle-vulkan-upload")?
         } else {
-            self.create_buffer(bytes.len(), "candle-vulkan-upload")?
+            // Vulkan cannot create 0-byte buffers (empty tensors, e.g. a zero
+            // sized input grid); allocate a 1-byte dummy like alloc_uninit.
+            self.create_buffer(bytes.len().max(1), "candle-vulkan-upload")?
         };
-        self.write_buffer(&buffer, bytes)?;
+        if !bytes.is_empty() {
+            self.write_buffer(&buffer, bytes)?;
+        }
         Ok(VulkanStorage {
             buffer,
             device: self.clone(),
