@@ -12423,6 +12423,11 @@ impl VulkanStorage {
         };
         let spirv = candle_vulkan_kernels::spirv(&spirv_name)
             .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
+        // Tile dims must match the specialization constants selected below;
+        // the dispatch grid is derived from these (BM covers params.M = candle
+        // n, BN covers params.N = candle input_m).
+        let mut tile_bm: usize = 64;
+        let mut tile_bn: usize = 64;
         let spec = if q8_coopmat_f16 {
             // f16 coopmat (mul_mm cm1) tiles, mirroring the dense path; BK=32
             // (constant_id 3) is the quant A panel size.
@@ -12444,6 +12449,8 @@ impl VulkanStorage {
             let subgroup = self.device.inner.subgroup_size.max(8);
             let subgroup32 = self.device.inner.subgroup_size.max(32);
             if vulkan_is_k_quant(qdtype) && (input_m <= 32 || n <= 32) {
+                tile_bm = 32;
+                tile_bn = 32;
                 [
                     (0, subgroup32),
                     (1, 32),
@@ -12486,30 +12493,38 @@ impl VulkanStorage {
                 // and WNITER = (WM*WN)/(WARP*TM*TN*WMITER) is an integer.
                 let tile = std::env::var("CANDLE_VK_Q8_TILE").unwrap_or_default();
                 match tile.trim().to_ascii_lowercase().as_str() {
-                    "64x128" => [
-                        (0, 128),
-                        (1, 64),
-                        (2, 128),
-                        (4, subgroup),
-                        (5, 64),
-                        (6, 2),
-                        (7, 2),
-                        (8, 2),
-                        (10, subgroup),
-                    ]
-                    .to_vec(),
-                    "128x64" => [
-                        (0, 128),
-                        (1, 128),
-                        (2, 64),
-                        (4, 64),
-                        (5, 32),
-                        (6, 2),
-                        (7, 2),
-                        (8, 2),
-                        (10, subgroup),
-                    ]
-                    .to_vec(),
+                    "64x128" => {
+                        tile_bm = 64;
+                        tile_bn = 128;
+                        [
+                            (0, 128),
+                            (1, 64),
+                            (2, 128),
+                            (4, subgroup),
+                            (5, 64),
+                            (6, 2),
+                            (7, 2),
+                            (8, 2),
+                            (10, subgroup),
+                        ]
+                        .to_vec()
+                    }
+                    "128x64" => {
+                        tile_bm = 128;
+                        tile_bn = 64;
+                        [
+                            (0, 128),
+                            (1, 128),
+                            (2, 64),
+                            (4, 64),
+                            (5, 32),
+                            (6, 2),
+                            (7, 2),
+                            (8, 2),
+                            (10, subgroup),
+                        ]
+                        .to_vec()
+                    }
                     _ => [
                         (0, 128),
                         (1, 64),
@@ -12531,6 +12546,8 @@ impl VulkanStorage {
             let subgroup = self.device.inner.subgroup_size.max(8);
             let subgroup32 = self.device.inner.subgroup_size.max(32);
             if input_m <= 32 || n <= 32 {
+                tile_bm = 32;
+                tile_bn = 32;
                 [
                     (0, subgroup32),
                     (1, 32),
@@ -12588,16 +12605,9 @@ impl VulkanStorage {
             ]
             .to_vec()
         };
-        // The fused k-quant small config tiles 32x32; every legacy kernel is
-        // 64x64. Never hardcode 64 here — it breaks the 32 config.
-        let (gemm_bm, gemm_bn) = if fused_q8k && (input_m <= 32 || n <= 32) {
-            (32usize, 32usize)
-        } else {
-            (64, 64)
-        };
         let dispatch = (
-            n.div_ceil(gemm_bm).try_into()?,
-            input_m.div_ceil(gemm_bn).try_into()?,
+            n.div_ceil(tile_bm).try_into()?,
+            input_m.div_ceil(tile_bn).try_into()?,
             batch_count.try_into()?,
         );
         if q8_coopmat_f16 {
