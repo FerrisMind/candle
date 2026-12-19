@@ -481,6 +481,49 @@ pub fn softmax_last_dim(xs: &Tensor) -> Result<Tensor> {
 }
 
 #[derive(Debug, Clone)]
+struct SoftmaxLastDimScaled {
+    scale: f32,
+}
+
+impl candle::CustomOp1 for SoftmaxLastDimScaled {
+    fn name(&self) -> &'static str {
+        "softmax-last-dim-scaled"
+    }
+
+    fn cpu_fwd(&self, _storage: &CpuStorage, _layout: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle::bail!("softmax-last-dim-scaled is only implemented for Vulkan")
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        storage: &candle::VulkanStorage,
+        layout: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let storage = storage.softmax_last_dim_scaled(layout, self.scale)?;
+        Ok((storage, layout.shape().clone()))
+    }
+}
+
+/// Softmax over the last dimension with `xs * scale` folded into the kernel.
+///
+/// On Vulkan with an F32 input this runs one scaled-softmax pass instead of an
+/// explicit `affine(scale, 0.0)` pass plus softmax; the multiply is applied in
+/// the same place as the separate affine (one f32 multiply before max/exp) so
+/// accuracy is unchanged. Other dtypes and backends keep the explicit affine +
+/// softmax sequence, preserving intermediate-dtype rounding and not mutating
+/// the input tensor.
+pub fn softmax_last_dim_scaled(xs: &Tensor, scale: f64) -> Result<Tensor> {
+    if xs.device().is_vulkan() && xs.dtype() == DType::F32 {
+        xs.apply_op1_no_bwd(&SoftmaxLastDimScaled {
+            scale: scale as f32,
+        })
+    } else {
+        softmax_last_dim(&xs.affine(scale, 0.0)?)
+    }
+}
+
+#[derive(Debug, Clone)]
 struct RmsNorm {
     eps: f32,
 }

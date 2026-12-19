@@ -1,0 +1,199 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout (push_constant) uniform parameter
+{
+    uint KX;
+    uint KY;
+    uint ne00;
+    uint ne01;
+    uint ne02;
+    uint ne12;
+    uint ne13;
+    uint nb11;
+    uint nb12;
+    uint nb13;
+    float scale;
+    float max_bias;
+    float m0;
+    float m1;
+    uint n_head_log2;
+    uint nrows_x;
+    uint has_sinks;
+} p;
+
+#include "types.glsl"
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer X {A_TYPE data_a[];};
+layout (binding = 1) readonly buffer Y {B_TYPE data_b[];};
+layout (binding = 2) readonly buffer Z {float data_c[];};
+layout (binding = 3) buffer D {D_TYPE data_d[];};
+
+#ifndef ROW_CACHE_SIZE
+#define ROW_CACHE_SIZE 3072
+#endif
+
+shared FLOAT_TYPE vals[BLOCK_SIZE];
+// Row cache in shared memory: one global read (max pass) and one global write
+// (normalize pass) instead of the base kernel's local-memory spill + re-reads.
+// Same per-lane element order and reduction tree as soft_max.comp, so the
+// output is bit-identical. Host falls back to soft_max_f32 above this size.
+shared FLOAT_TYPE row_cache[ROW_CACHE_SIZE];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint rowx = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+
+    const uint32_t i03 = rowx / (p.ne01 * p.ne02);
+    const uint32_t i02 = (rowx - i03 * p.ne01 * p.ne02) / p.ne01;
+    const uint32_t i01 = rowx % p.ne01;
+
+    uint rowy_start = 0;
+    if (p.KY > 0) {
+        rowy_start = i01 * p.nb11 + (i02 % p.ne12) * p.nb12 + (i03 % p.ne13) * p.nb13;
+    }
+
+    if (rowx >= p.nrows_x) {
+        return;
+    }
+
+    float slope = 1.0f;
+
+    // ALiBi
+    if (p.max_bias > 0.0f) {
+        const uint h = (rowx / p.ne01) % p.ne02; // head index
+
+        const float base = h < p.n_head_log2 ? p.m0 : p.m1;
+        const uint   exp = h < p.n_head_log2 ? h + 1 : 2*(h - p.n_head_log2) + 1;
+
+        slope = pow(base, exp);
+    }
+
+    // Find max
+    FLOAT_TYPE max_val = p.has_sinks == 0 ? uintBitsToFloat(0xFF800000) : data_c[i02];
+    const uint row_base = rowx * p.KX;
+
+    // Cache values in shared memory while we compute the max. Unrolled 4x to
+    // keep several global loads in flight per lane; the per-lane max update
+    // order is unchanged (v0, v1, v2, v3 in column order).
+    uint col = tid;
+    for (; col + 3u * BLOCK_SIZE < p.KX; col += 4u * BLOCK_SIZE) {
+        const uint c0 = col;
+        const uint c1 = col + BLOCK_SIZE;
+        const uint c2 = col + 2u * BLOCK_SIZE;
+        const uint c3 = col + 3u * BLOCK_SIZE;
+
+        FLOAT_TYPE a0 = STORAGE_TO_FLOAT(data_a[row_base + c0]);
+        FLOAT_TYPE a1 = STORAGE_TO_FLOAT(data_a[row_base + c1]);
+        FLOAT_TYPE a2 = STORAGE_TO_FLOAT(data_a[row_base + c2]);
+        FLOAT_TYPE a3 = STORAGE_TO_FLOAT(data_a[row_base + c3]);
+        FLOAT_TYPE b0 = FLOAT_TYPE(0);
+        FLOAT_TYPE b1 = FLOAT_TYPE(0);
+        FLOAT_TYPE b2 = FLOAT_TYPE(0);
+        FLOAT_TYPE b3 = FLOAT_TYPE(0);
+        if (p.KY > 0) {
+            b0 = STORAGE_TO_FLOAT(data_b[rowy_start + c0]);
+            b1 = STORAGE_TO_FLOAT(data_b[rowy_start + c1]);
+            b2 = STORAGE_TO_FLOAT(data_b[rowy_start + c2]);
+            b3 = STORAGE_TO_FLOAT(data_b[rowy_start + c3]);
+        }
+        const FLOAT_TYPE v0 = a0 * p.scale + slope * b0;
+        const FLOAT_TYPE v1 = a1 * p.scale + slope * b1;
+        const FLOAT_TYPE v2 = a2 * p.scale + slope * b2;
+        const FLOAT_TYPE v3 = a3 * p.scale + slope * b3;
+        max_val = max(max_val, v0);
+        max_val = max(max_val, v1);
+        max_val = max(max_val, v2);
+        max_val = max(max_val, v3);
+        row_cache[c0] = v0;
+        row_cache[c1] = v1;
+        row_cache[c2] = v2;
+        row_cache[c3] = v3;
+    }
+    for (; col < p.KX; col += BLOCK_SIZE) {
+        FLOAT_TYPE a = STORAGE_TO_FLOAT(data_a[row_base + col]);
+        FLOAT_TYPE b = FLOAT_TYPE(0);
+        if (p.KY > 0) {
+            b = STORAGE_TO_FLOAT(data_b[rowy_start + col]);
+        }
+        FLOAT_TYPE v = a * p.scale + slope * b;
+        max_val = max(max_val, v);
+        row_cache[col] = v;
+    }
+
+    // reduce across the workgroup
+    vals[tid] = max_val;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            vals[tid] = max(vals[tid], vals[tid + s]);
+        }
+        barrier();
+    }
+
+    max_val = vals[0];
+    barrier();
+
+    FLOAT_TYPE sum = FLOAT_TYPE(0.0f);
+
+    // Compute sum{exp(x - max)}; per-lane accumulation order is unchanged.
+    col = tid;
+    for (; col + 3u * BLOCK_SIZE < p.KX; col += 4u * BLOCK_SIZE) {
+        const uint c0 = col;
+        const uint c1 = col + BLOCK_SIZE;
+        const uint c2 = col + 2u * BLOCK_SIZE;
+        const uint c3 = col + 3u * BLOCK_SIZE;
+        const FLOAT_TYPE e0 = exp(row_cache[c0] - max_val);
+        const FLOAT_TYPE e1 = exp(row_cache[c1] - max_val);
+        const FLOAT_TYPE e2 = exp(row_cache[c2] - max_val);
+        const FLOAT_TYPE e3 = exp(row_cache[c3] - max_val);
+        sum += e0;
+        sum += e1;
+        sum += e2;
+        sum += e3;
+        row_cache[c0] = e0;
+        row_cache[c1] = e1;
+        row_cache[c2] = e2;
+        row_cache[c3] = e3;
+    }
+    for (; col < p.KX; col += BLOCK_SIZE) {
+        FLOAT_TYPE val = exp(row_cache[col] - max_val);
+        sum += val;
+        row_cache[col] = val;
+    }
+
+    // reduce across the workgroup
+    vals[tid] = sum;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            vals[tid] += vals[tid + s];
+        }
+        barrier();
+    }
+    sum = vals[0];
+
+    if (p.has_sinks != 0) {
+        sum += FLOAT_TYPE(exp(FLOAT_TYPE(data_c[i02]) - max_val));
+    }
+
+    FLOAT_TYPE rcpdivisor = 1.0/sum;
+
+    col = tid;
+    for (; col + 3u * BLOCK_SIZE < p.KX; col += 4u * BLOCK_SIZE) {
+        data_d[row_base + col] = STORAGE_FROM_FLOAT(row_cache[col] * rcpdivisor);
+        data_d[row_base + col + BLOCK_SIZE] =
+            STORAGE_FROM_FLOAT(row_cache[col + BLOCK_SIZE] * rcpdivisor);
+        data_d[row_base + col + 2u * BLOCK_SIZE] =
+            STORAGE_FROM_FLOAT(row_cache[col + 2u * BLOCK_SIZE] * rcpdivisor);
+        data_d[row_base + col + 3u * BLOCK_SIZE] =
+            STORAGE_FROM_FLOAT(row_cache[col + 3u * BLOCK_SIZE] * rcpdivisor);
+    }
+    for (; col < p.KX; col += BLOCK_SIZE) {
+        data_d[row_base + col] = STORAGE_FROM_FLOAT(row_cache[col] * rcpdivisor);
+    }
+}

@@ -144,6 +144,26 @@ fn vulkan_virtual_bt_all() -> bool {
     })
 }
 
+/// Selects the f32 softmax kernel variant. Both variants keep the exact
+/// arithmetic and workgroup-reduction order of `soft_max.comp` (bit-identical
+/// output); the shared variant only caches the row in shared memory so the max,
+/// sum and normalize passes do one global read and one global write instead of
+/// up to three reads and two writes. `CANDLE_VK_SOFTMAX_VARIANT=base|shared`
+/// overrides the default.
+fn vulkan_softmax_variant() -> &'static str {
+    static VARIANT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    *VARIANT.get_or_init(|| {
+        match std::env::var("CANDLE_VK_SOFTMAX_VARIANT")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .ok()
+            .as_deref()
+        {
+            Some("base") => "base",
+            _ => "shared",
+        }
+    })
+}
+
 /// Cap on the number of power-of-two size classes the GPU buffer pool may skip
 /// upward when reusing a larger buffer. 0 (default) keeps the unbounded search:
 /// on dense vision models (vggt/pi3/pi3x) bounding it to 4x raised the
@@ -9103,6 +9123,24 @@ impl VulkanStorage {
     }
 
     pub fn softmax_last_dim(&self, layout: &Layout) -> Result<Self> {
+        self.softmax_last_dim_scaled(layout, 1.0)
+    }
+
+    /// Softmax over the last dim with the input multiplied by `scale` folded
+    /// into the kernel's existing `p.scale` slot. The multiply is applied in
+    /// the same place as `x.affine(scale, 0.0)` followed by softmax (one f32
+    /// multiply before max/exp), so the result is bit-identical to the
+    /// separate affine + softmax passes while saving a full read+write of the
+    /// score tensor.
+    pub fn softmax_last_dim_scaled(&self, layout: &Layout, scale: f32) -> Result<Self> {
+        if !layout.is_contiguous() || layout.start_offset() != 0 {
+            // The softmax kernels index the source storage linearly from
+            // element 0, so strided or offset views are materialized first.
+            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+            self.copy_strided_src(&mut materialized, 0, layout)?;
+            let contiguous_layout = Layout::contiguous(layout.shape().clone());
+            return materialized.softmax_last_dim_scaled(&contiguous_layout, scale);
+        }
         let rank = layout.dims().len();
         if rank == 0 {
             return self.try_clone(layout);
@@ -9122,7 +9160,7 @@ impl VulkanStorage {
                 nb11: 0,
                 nb12: 0,
                 nb13: 0,
-                scale: 1.0,
+                scale,
                 max_bias: 0.0,
                 m0: 0.0,
                 m1: 0.0,
@@ -9156,7 +9194,7 @@ impl VulkanStorage {
         if matches!(self.dtype, DType::F16 | DType::BF16) {
             let src_f32 = self.to_dtype(layout, DType::F32)?;
             let src_f32_layout = Layout::contiguous(layout.shape().clone());
-            let out_f32 = src_f32.softmax_last_dim(&src_f32_layout)?;
+            let out_f32 = src_f32.softmax_last_dim_scaled(&src_f32_layout, scale)?;
             let out = out_f32.to_dtype(&src_f32_layout, self.dtype)?;
             return Ok(out);
         }
@@ -9175,7 +9213,7 @@ impl VulkanStorage {
             nb11: 0,
             nb12: 0,
             nb13: 0,
-            scale: 1.0,
+            scale,
             max_bias: 0.0,
             m0: 0.0,
             m1: 0.0,
@@ -9189,8 +9227,22 @@ impl VulkanStorage {
             VulkanBinding::Storage(&self.buffer),
             VulkanBinding::Storage(&dst.buffer),
         ];
-        let spirv = candle_vulkan_kernels::spirv("soft_max_f32")
-            .ok_or_else(|| Error::Msg("vulkan shader soft_max_f32 not generated".into()).bt())?;
+        let spirv_name = match vulkan_softmax_variant() {
+            "shared"
+                if dims[0] <= 1088 && vulkan_spirv_exists("soft_max_f32_shared_small") =>
+            {
+                "soft_max_f32_shared_small"
+            }
+            "shared"
+                if dims[0] <= 3072 && vulkan_spirv_exists("soft_max_f32_shared") =>
+            {
+                "soft_max_f32_shared"
+            }
+            _ => "soft_max_f32",
+        };
+        let spirv = candle_vulkan_kernels::spirv(spirv_name).ok_or_else(|| {
+            Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt()
+        })?;
         self.device.run_compute_specialized(
             spirv,
             &bindings,
