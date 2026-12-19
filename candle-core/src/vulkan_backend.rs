@@ -682,17 +682,17 @@ struct VulkanInner {
     active_transfer_batch: Mutex<Option<VulkanActiveBatch>>,
     reusable_compute_submissions: Mutex<Vec<VulkanSubmissionResources>>,
     reusable_transfer_submissions: Mutex<Vec<VulkanSubmissionResources>>,
-    /// Same-queue submission ordering. Each submission waits on the previous
-    /// submission's signal semaphore, so submission N+1 cannot start executing
-    /// on the GPU before N has fully completed. This is what makes
-    /// `gpu_buffer_pool` reuse (including reuse of a buffer whose tensor was
-    /// freed by the CPU while its last submission is still in flight) safe
-    /// without host fence waits: memory handed to the next command is
-    /// guaranteed to be done with its previous use. Pipeline barriers alone
+    /// Unified submission ordering across both queues. Each flushed submission
+    /// waits on the previous submission's signal semaphore regardless of which
+    /// queue it runs on, so submission N+1 cannot start executing on the GPU
+    /// before N has fully completed, including cross-queue dependencies. This
+    /// is what makes `gpu_buffer_pool` reuse (including reuse of a buffer whose
+    /// tensor was freed by the CPU while its last submission is still in
+    /// flight) safe without host fence waits: memory handed to the next command
+    /// is guaranteed to be done with its previous use. Pipeline barriers alone
     /// were measured insufficient here (sporadic VK_ERROR_DEVICE_LOST on
     /// WDDM/NVIDIA when the CPU recorded far ahead).
-    compute_submit_sync: VulkanQueueSubmitSync,
-    transfer_submit_sync: VulkanQueueSubmitSync,
+    submit_sync: VulkanQueueSubmitSync,
     deferred_buffer_frees: Mutex<Vec<VulkanDeferredBuffer>>,
     /// Hot-path counter tracking ops since the last amortized submission cleanup.
     /// See `cleanup_pending_submissions_amortized` / `CLEANUP_DEBT_THRESHOLD`.
@@ -894,10 +894,12 @@ enum SubmissionQueueKind {
     Transfer,
 }
 
-/// Per-queue binary-semaphore chain. A submission waits on the previous one's
-/// signal and signals its own; the wait semaphore is returned to `free` when
-/// the waiting submission retires (its wait has then consumed the signal), so
-/// the ring stays bounded by the CPU-ahead window.
+/// Unified binary-semaphore submission chain shared by the compute and
+/// transfer queues. A submission waits on the previous submission's signal
+/// (regardless of which queue that previous submission ran on) and signals its
+/// own; the wait semaphore is returned to `free` when the waiting submission
+/// retires (its wait has then consumed the signal), so the ring stays bounded
+/// by the CPU-ahead window.
 struct VulkanQueueSubmitSync {
     submit_lock: Mutex<()>,
     last_signal: Mutex<Option<vk::Semaphore>>,
@@ -3058,17 +3060,28 @@ impl VulkanDevice {
         Ok(())
     }
 
-    fn queue_submit_sync(&self, queue_kind: SubmissionQueueKind) -> &VulkanQueueSubmitSync {
-        match queue_kind {
-            SubmissionQueueKind::Compute => &self.inner.compute_submit_sync,
-            SubmissionQueueKind::Transfer => &self.inner.transfer_submit_sync,
+    /// Destroy a submission's Vulkan handles without returning them to the
+    /// reusable pool. Caller must ensure the GPU is no longer using them.
+    fn destroy_submission_resources(&self, resources: VulkanSubmissionResources) {
+        unsafe {
+            self.inner.device.destroy_fence(resources.fence, None);
+            self.inner
+                .device
+                .destroy_command_pool(resources.command_pool, None);
+            self.inner
+                .device
+                .destroy_descriptor_pool(resources.descriptor_pool, None);
         }
+    }
+
+    fn submit_sync(&self) -> &VulkanQueueSubmitSync {
+        &self.inner.submit_sync
     }
 
     /// Grab a binary semaphore for the next submission's signal, reusing one
     /// whose previous wait has already been consumed.
-    fn acquire_submit_semaphore(&self, queue_kind: SubmissionQueueKind) -> Result<vk::Semaphore> {
-        let sync = self.queue_submit_sync(queue_kind);
+    fn acquire_submit_semaphore(&self) -> Result<vk::Semaphore> {
+        let sync = self.submit_sync();
         if let Some(semaphore) = sync
             .free
             .lock()
@@ -3087,16 +3100,207 @@ impl VulkanDevice {
 
     /// Return the semaphore a retired submission waited on; its wait has been
     /// consumed, so a later submission may signal it again.
-    fn recycle_wait_semaphore(
-        &self,
-        queue_kind: SubmissionQueueKind,
-        semaphore: Option<vk::Semaphore>,
-    ) {
+    fn recycle_wait_semaphore(&self, semaphore: Option<vk::Semaphore>) {
         let Some(semaphore) = semaphore else {
             return;
         };
-        if let Ok(mut free) = self.queue_submit_sync(queue_kind).free.lock() {
+        if let Ok(mut free) = self.submit_sync().free.lock() {
             free.push(semaphore);
+        }
+    }
+
+    /// Vulkan results that a driver (notably WDDM when the CPU records far
+    /// ahead) can return spuriously while the device is still usable. The
+    /// submit path drains pending work and retries once for these.
+    fn retryable_submit_result(result: vk::Result) -> bool {
+        matches!(
+            result,
+            vk::Result::ERROR_UNKNOWN | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+        )
+    }
+
+    /// Wait for fences with a retry fallback for drivers that reject a large
+    /// `vkWaitForFences` array with `VK_ERROR_UNKNOWN` (observed on the RX 570
+    /// WDDM driver with ~200 pending submissions). Falls back to waiting one
+    /// fence at a time and reports the operation + fence count/index on
+    /// failure instead of an opaque Vulkan result.
+    fn wait_for_fences_checked(
+        &self,
+        fences: &[vk::Fence],
+        wait_all: bool,
+        timeout: u64,
+        operation: &'static str,
+    ) -> Result<()> {
+        if fences.is_empty() {
+            return Ok(());
+        }
+        let result = unsafe {
+            self.inner
+                .device
+                .wait_for_fences(fences, wait_all, timeout)
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) if Self::retryable_submit_result(err) && fences.len() > 1 => {
+                eprintln!(
+                    "[vk-retry] wait_for_fences in {operation} returned {err:?} for {} fences; retrying one fence at a time",
+                    fences.len()
+                );
+            }
+            Err(err) => {
+                return Err(Error::msg(format!(
+                    "vulkan wait_for_fences failed in {operation} ({} fences): {err:?}",
+                    fences.len()
+                )));
+            }
+        }
+        for (index, fence) in fences.iter().enumerate() {
+            unsafe {
+                self.inner
+                    .device
+                    .wait_for_fences(std::slice::from_ref(fence), true, timeout)
+            }
+            .map_err(|err| {
+                Error::msg(format!(
+                    "vulkan wait_for_fences failed in {operation} at fence {index}/{}: {err:?}",
+                    fences.len()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Wait for every pending submission and retire it. Used only on the
+    /// submit-error recovery path: the caller is about to retry a failed
+    /// submit, and retiring frees the queue slots / command buffers that may
+    /// have caused the driver to reject it. If the fence wait fails, the
+    /// pending entries are restored in their original order and nothing is
+    /// retired, recycled, or freed.
+    fn drain_pending_submissions_for_submit_retry(&self) -> Result<()> {
+        let pending = {
+            let mut pending = self
+                .inner
+                .pending_submissions
+                .lock()
+                .map_err(|e| Error::wrap(e.to_string()))?;
+            std::mem::take(&mut *pending)
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let fences = pending
+            .iter()
+            .map(|submission| submission.resources.fence)
+            .collect::<SmallVec<[vk::Fence; 16]>>();
+        if let Err(err) = self.wait_for_fences_checked(
+            &fences,
+            true,
+            u64::MAX,
+            "drain_pending_submissions_for_submit_retry",
+        ) {
+            // The wait did not prove the pending submissions are complete, so
+            // none of their resources may be retired or freed. Restore them in
+            // front of any submissions queued concurrently while we unlocked.
+            let mut restored = match self.inner.pending_submissions.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let newer = std::mem::replace(&mut *restored, pending);
+            restored.extend(newer);
+            return Err(err);
+        }
+        let mut first_err = None;
+        for submission in pending {
+            self.note_submission_retired(submission.queue_kind, submission.seq);
+            self.recycle_wait_semaphore(submission.wait_semaphore);
+            self.release_retained_buffers(submission.retained_buffers);
+            if let (Some(profile), Some(profiler)) =
+                (submission.profile.as_ref(), self.inner.gpu_profile.as_ref())
+            {
+                profiler.collect(profile);
+            }
+            if let Err(err) =
+                self.recycle_submission_resources(submission.queue_kind, submission.resources)
+            {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Err(err) = self.drain_staging_pending() {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+        if let Err(err) = self.destroy_deferred_buffers() {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Submit to `queue`, retrying once after draining pending submissions when
+    /// the driver reports a retryable error (WDDM returns `VK_ERROR_UNKNOWN`
+    /// instead of blocking when the submit queue is saturated). The recorded
+    /// command buffer stays intact across the retry; only after the retry also
+    /// fails is a contextual error returned.
+    fn queue_submit_with_retry(
+        &self,
+        queue: vk::Queue,
+        submit_info: &vk::SubmitInfo<'_>,
+        fence: vk::Fence,
+        operation: &'static str,
+    ) -> Result<()> {
+        let first = unsafe {
+            self.inner.device.queue_submit(
+                queue,
+                std::slice::from_ref(submit_info),
+                fence,
+            )
+        };
+        let first_err = match first {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        if !Self::retryable_submit_result(first_err) {
+            return Err(Error::msg(format!(
+                "vulkan queue_submit failed in {operation}: {first_err:?}"
+            )));
+        }
+        let pending_before = self
+            .inner
+            .pending_submissions
+            .lock()
+            .map(|pending| pending.len())
+            .unwrap_or(usize::MAX);
+        eprintln!(
+            "[vk-retry] queue_submit in {operation} returned {first_err:?} with {pending_before} pending submissions; draining and retrying once"
+        );
+        let drain_result = self.drain_pending_submissions_for_submit_retry();
+        if let Err(drain_err) = drain_result {
+            // The drain could not prove the previous submissions completed, so
+            // retrying the submit would race with still-in-flight work. Leave
+            // the pending queue intact and report both errors.
+            return Err(Error::msg(format!(
+                "vulkan queue_submit failed in {operation}: initial error {first_err:?} with {pending_before} pending submissions; drain after error failed: {drain_err}; not retrying submit"
+            )));
+        }
+        let retry = unsafe {
+            self.inner.device.queue_submit(
+                queue,
+                std::slice::from_ref(submit_info),
+                fence,
+            )
+        };
+        match retry {
+            Ok(()) => Ok(()),
+            Err(retry_err) => Err(Error::msg(format!(
+                "vulkan queue_submit failed in {operation}: initial error {first_err:?} with {pending_before} pending submissions; drain after error: ok; retry error {retry_err:?}"
+            ))),
         }
     }
 
@@ -3410,21 +3614,28 @@ impl VulkanDevice {
                 .entered(),
             )
         };
-        // Chain this submission after the queue's previous one with a binary
-        // semaphore. The GPU then cannot start any command here before the
-        // previous submission completed, which is the ordering the recycle
-        // pool relies on (the CPU may hand out a buffer whose last user is
-        // still in flight). No host fence wait is involved.
+        // Chain this submission after the previous submission on EITHER queue
+        // with a binary semaphore. The GPU then cannot start any command here
+        // before the previous submission completed, which is the ordering the
+        // recycle pool and cross-queue dependencies rely on (the CPU may hand
+        // out a buffer whose last user is still in flight, and a compute batch
+        // may read a buffer a transfer batch just filled). No host fence wait
+        // is involved.
         //
-        // Same-queue submissions already execute in submission order, so the
-        // chain is redundant for correctness there; it exists to make the
-        // ordering explicit. It also serializes batches on the GPU, so it can
-        // be disabled for measurement (`CANDLE_VK_SUBMIT_SEMAPHORES=0`).
-        let wait_semaphore = if Self::submit_semaphores_enabled() {
-            let sync = self.queue_submit_sync(queue_kind);
-            let _submit_guard = sync.submit_lock.lock().map_err(|e| Error::wrap(e.to_string()))?;
-            let wait_semaphore = *sync.last_signal.lock().map_err(|e| Error::wrap(e.to_string()))?;
-            let signal_semaphore = self.acquire_submit_semaphore(queue_kind)?;
+        // It also serializes batches on the GPU, so it can be disabled for
+        // measurement (`CANDLE_VK_SUBMIT_SEMAPHORES=0`), in which case the
+        // cross-queue dependency paths fall back to blocking fence waits.
+        let (wait_semaphore, submit_result) = if Self::submit_semaphores_enabled() {
+            let sync = self.submit_sync();
+            let _submit_guard = sync
+                .submit_lock
+                .lock()
+                .map_err(|e| Error::wrap(e.to_string()))?;
+            let wait_semaphore = *sync
+                .last_signal
+                .lock()
+                .map_err(|e| Error::wrap(e.to_string()))?;
+            let signal_semaphore = self.acquire_submit_semaphore()?;
             let wait_semaphores = wait_semaphore
                 .into_iter()
                 .collect::<SmallVec<[vk::Semaphore; 1]>>();
@@ -3437,44 +3648,65 @@ impl VulkanDevice {
                     .wait_dst_stage_mask(&wait_stages);
             }
             submit_info = submit_info.signal_semaphores(&signal_semaphores);
-            unsafe {
-                cpu_phase!(
-                    "flush_submit",
-                    self.inner
-                        .device
-                        .queue_submit(
-                            queue,
-                            std::slice::from_ref(&submit_info),
-                            batch.resources.fence,
-                        )
-                        .map_err(Error::wrap)?
-                );
+            let submit_result = cpu_phase!(
+                "flush_submit",
+                self.queue_submit_with_retry(
+                    queue,
+                    &submit_info,
+                    batch.resources.fence,
+                    "flush_active_batch",
+                )
+            );
+            match submit_result {
+                Ok(()) => {
+                    // Recover a poisoned mutex: the submission is already in
+                    // flight, so it must still be tracked as the next wait.
+                    *sync.last_signal.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(signal_semaphore);
+                    (wait_semaphore, Ok(()))
+                }
+                Err(err) => {
+                    // The submission did not enter the queue, so the signal
+                    // semaphore stays unused; return it for reuse. `last_signal`
+                    // is left pointing at the previous submission's signal.
+                    sync.free
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(signal_semaphore);
+                    (wait_semaphore, Err(err))
+                }
             }
-            *sync.last_signal.lock().map_err(|e| Error::wrap(e.to_string()))? =
-                Some(signal_semaphore);
-            wait_semaphore
         } else {
-            unsafe {
-                cpu_phase!(
-                    "flush_submit",
-                    self.inner
-                        .device
-                        .queue_submit(
-                            queue,
-                            std::slice::from_ref(&submit_info),
-                            batch.resources.fence,
-                        )
-                        .map_err(Error::wrap)?
-                );
-            }
-            None
+            let submit_result = cpu_phase!(
+                "flush_submit",
+                self.queue_submit_with_retry(
+                    queue,
+                    &submit_info,
+                    batch.resources.fence,
+                    "flush_active_batch",
+                )
+            );
+            (None, submit_result)
         };
+        if let Err(err) = submit_result {
+            // The submission never entered the queue, so its command buffer,
+            // fence, command pool and descriptor pool are no longer needed.
+            // Wait for the device idle (best-effort) so no prior work can
+            // still reference the handles, then destroy them instead of
+            // leaking.
+            unsafe {
+                let _ = self.inner.device.device_wait_idle();
+            }
+            self.destroy_submission_resources(batch.resources);
+            return Err(err);
+        }
         cpu_phase!("flush_recycle", {
-            let mut pending = self
-                .inner
-                .pending_submissions
-                .lock()
-                .map_err(|e| Error::wrap(e.to_string()))?;
+            // A poisoned mutex still contains the tracking Vec; recover it so
+            // an in-flight submission is never dropped untracked.
+            let mut pending = match self.inner.pending_submissions.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             pending.push(VulkanPendingSubmission {
                 resources: batch.resources,
                 queue_kind: batch.queue_kind,
@@ -3639,11 +3871,25 @@ impl VulkanDevice {
         if self.inner.transfer_queue.is_none() {
             return Ok(());
         }
-        // Fast path: nothing was recorded on the transfer queue since the
-        // last full drain, so there is no new cross-queue dependency. This
-        // runs before every compute dispatch and every transfer copy, and on
-        // decode loops almost none of them follow a new upload — the
-        // redundant flush + scan measured 5.4 s of a 20 s TripoSG run.
+        if Self::submit_semaphores_enabled() {
+            // Unified semaphore chain: flushing the active transfer batch
+            // submits its recorded commands now; the next submission on
+            // either queue (including the compute batch about to be recorded)
+            // waits on this one's signal semaphore, so the GPU enforces the
+            // cross-queue dependency without any host fence wait.
+            self.flush_active_batch(SubmissionQueueKind::Transfer, "transfer_dependency")?;
+            // Keep bookkeeping current in case a later fallback path or
+            // measurement inspects it.
+            let seq = self.inner.transfer_submission_seq.load(Ordering::Acquire);
+            self.inner.transfer_deps_seen.store(seq, Ordering::Relaxed);
+            return Ok(());
+        }
+        // Fast path (host-wait fallback): nothing was recorded on the transfer
+        // queue since the last full drain, so there is no new cross-queue
+        // dependency. This runs before every compute dispatch and every
+        // transfer copy, and on decode loops almost none of them follow a new
+        // upload — the redundant flush + scan measured 5.4 s of a 20 s TripoSG
+        // run.
         let seq = self.inner.transfer_submission_seq.load(Ordering::Acquire);
         let batch_open = self
             .active_batch_slot(SubmissionQueueKind::Transfer)
@@ -4544,22 +4790,28 @@ impl VulkanDevice {
                 .unwrap_or(0);
             pending.remove(index)
         };
-        unsafe {
-            cpu_phase!(
-                "retire_oldest_wait",
-                self.inner
-                    .device
-                    .wait_for_fences(
-                        std::slice::from_ref(&submission.resources.fence),
-                        true,
-                        u64::MAX,
-                    )
-                    .map_err(Error::wrap)?
-            );
+        let wait_result = cpu_phase!(
+            "retire_oldest_wait",
+            self.wait_for_fences_checked(
+                std::slice::from_ref(&submission.resources.fence),
+                true,
+                u64::MAX,
+                "retire_oldest_pending_submission",
+            )
+        );
+        if let Err(err) = wait_result {
+            // The wait did not prove completion, so the submission must stay
+            // tracked. Restore it in front of any concurrently pushed entries.
+            let mut restored = match self.inner.pending_submissions.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            restored.insert(0, submission);
+            return Err(err);
         }
         self.note_submission_retired(submission.queue_kind, submission.seq);
-        self.recycle_wait_semaphore(submission.queue_kind, submission.wait_semaphore);
-        drop(submission.retained_buffers);
+        self.recycle_wait_semaphore(submission.wait_semaphore);
+        self.release_retained_buffers(submission.retained_buffers);
         if let (Some(profile), Some(profiler)) =
             (submission.profile.as_ref(), self.inner.gpu_profile.as_ref())
         {
@@ -4720,15 +4972,15 @@ impl VulkanDevice {
             let Some(fence) = oldest else {
                 return Ok(());
             };
-            unsafe {
-                cpu_phase!(
-                    "drain_wait",
-                    self.inner
-                        .device
-                        .wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX)
-                        .map_err(Error::wrap)?
-                );
-            }
+            cpu_phase!(
+                "drain_wait",
+                self.wait_for_fences_checked(
+                    std::slice::from_ref(&fence),
+                    true,
+                    u64::MAX,
+                    "cleanup_pending_submissions_byte_budget",
+                )?
+            );
         }
     }
 
@@ -4847,7 +5099,12 @@ impl VulkanDevice {
                             .device
                             .get_fence_status(pending[idx].resources.fence)
                     }
-                    .map_err(Error::wrap)?
+                    .map_err(|err| {
+                        Error::msg(format!(
+                            "vulkan get_fence_status failed in cleanup_pending_submissions (queue={only_queue_kind:?}, seq={}): {err:?}",
+                            pending[idx].seq
+                        ))
+                    })?
                 };
                 if is_ready {
                     ready.push(pending.swap_remove(idx));
@@ -4875,20 +5132,20 @@ impl VulkanDevice {
                 );
             }
             let _wait_span = trace_span!("vulkan.submit.wait_fences", count = fences.len()).entered();
-            unsafe {
-                self.inner
-                    .device
-                    .wait_for_fences(&fences, true, u64::MAX)
-                    .map_err(Error::wrap)?;
-            }
+            self.wait_for_fences_checked(
+                &fences,
+                true,
+                u64::MAX,
+                "cleanup_pending_submissions",
+            )?;
             if Self::trace_batches() {
                 eprintln!("[vk-trace] wait done queue={only_queue_kind:?}");
             }
         }
         for submission in ready {
             self.note_submission_retired(submission.queue_kind, submission.seq);
-            self.recycle_wait_semaphore(submission.queue_kind, submission.wait_semaphore);
-            drop(submission.retained_buffers);
+            self.recycle_wait_semaphore(submission.wait_semaphore);
+            self.release_retained_buffers(submission.retained_buffers);
             if let (Some(profile), Some(profiler)) =
                 (submission.profile.as_ref(), self.inner.gpu_profile.as_ref())
             {
@@ -5053,7 +5310,9 @@ impl VulkanDevice {
             self.wait_for_transfer_dependencies()?;
         } else {
             self.flush_active_batch(SubmissionQueueKind::Compute, "transfer_copy_dependency")?;
-            self.cleanup_pending_submissions_for_queue(SubmissionQueueKind::Compute, true)?;
+            if !Self::submit_semaphores_enabled() {
+                self.cleanup_pending_submissions_for_queue(SubmissionQueueKind::Compute, true)?;
+            }
         }
         let (transfer_bytes_to_add, compute_bytes_to_add) = match queue_kind {
             SubmissionQueueKind::Transfer => (total_bytes, 0),
@@ -5160,7 +5419,9 @@ impl VulkanDevice {
             self.wait_for_transfer_dependencies()?;
         } else {
             self.flush_active_batch(SubmissionQueueKind::Compute, "transfer_fill_dependency")?;
-            self.cleanup_pending_submissions_for_queue(SubmissionQueueKind::Compute, true)?;
+            if !Self::submit_semaphores_enabled() {
+                self.cleanup_pending_submissions_for_queue(SubmissionQueueKind::Compute, true)?;
+            }
         }
         self.ensure_active_batch_capacity(queue_kind, queue_family_index, 0, 1, 0, 0, 0, 0)?;
         {
@@ -12946,16 +13207,14 @@ impl Drop for VulkanInner {
                     destroy_submission_resources(submission.resources);
                 }
             }
-            for sync in [&self.compute_submit_sync, &self.transfer_submit_sync] {
-                if let Ok(mut last) = sync.last_signal.lock() {
-                    if let Some(semaphore) = last.take() {
-                        self.device.destroy_semaphore(semaphore, None);
-                    }
+            if let Ok(mut last) = self.submit_sync.last_signal.lock() {
+                if let Some(semaphore) = last.take() {
+                    self.device.destroy_semaphore(semaphore, None);
                 }
-                if let Ok(mut free) = sync.free.lock() {
-                    for semaphore in free.drain(..) {
-                        self.device.destroy_semaphore(semaphore, None);
-                    }
+            }
+            if let Ok(mut free) = self.submit_sync.free.lock() {
+                for semaphore in free.drain(..) {
+                    self.device.destroy_semaphore(semaphore, None);
                 }
             }
             if let Ok(mut reusable) = self.reusable_compute_submissions.lock() {
@@ -14473,8 +14732,7 @@ impl BackendDevice for VulkanDevice {
             active_transfer_batch: Mutex::new(None),
             reusable_compute_submissions: Mutex::new(Vec::new()),
             reusable_transfer_submissions: Mutex::new(Vec::new()),
-            compute_submit_sync: VulkanQueueSubmitSync::new(),
-            transfer_submit_sync: VulkanQueueSubmitSync::new(),
+            submit_sync: VulkanQueueSubmitSync::new(),
             deferred_buffer_frees: Mutex::new(Vec::new()),
             alloc_cleanup_debt: AtomicU32::new(0),
             upload_staging_pool: Mutex::new(HashMap::default()),
