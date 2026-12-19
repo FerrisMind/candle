@@ -19,7 +19,7 @@ fn model_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("CANDLE_QWEN3_DENSE_DIR") {
         return PathBuf::from(d);
     }
-    PathBuf::from(r"C:\Users\PC\Documents\models\unsloth\Qwen3-0.6B")
+    PathBuf::from(r"models\unsloth\Qwen3-0.6B")
 }
 
 fn load_model(device: &Device, dtype: DType) -> Result<(ModelForCausalLM, Tokenizer, Config)> {

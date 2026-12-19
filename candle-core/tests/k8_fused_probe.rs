@@ -30,7 +30,7 @@
 //! see `k300_k_quant_weight_quantize_is_rejected` for the exact rejection).
 //!
 //! Run (GPU lock mandatory):
-//!   bash G:/jobs/candle-based-projects/.swarm-verify/tools/with_gpu_lock.sh \
+//!   bash /path/to/with_gpu_lock.sh \
 //!     cargo test -p candle-core --features vulkan --test k8_fused_probe -- \
 //!     --test-threads=1 --nocapture
 

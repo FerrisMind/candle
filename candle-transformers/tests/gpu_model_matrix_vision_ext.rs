@@ -271,19 +271,19 @@ fn env_dir(env: &str, default: &str) -> PathBuf {
 
 #[cfg(any(feature = "wgpu", feature = "vulkan"))]
 fn resnet_dir() -> PathBuf {
-    env_dir("CANDLE_RESNET_DIR", r"G:\models\candle-resnet")
+    env_dir("CANDLE_RESNET_DIR", r"models\candle-resnet")
 }
 
 #[cfg(any(feature = "wgpu", feature = "vulkan"))]
 fn sam_dir() -> PathBuf {
-    env_dir("CANDLE_SAM_DIR", r"G:\models\candle-sam")
+    env_dir("CANDLE_SAM_DIR", r"models\candle-sam")
 }
 
 #[cfg(any(feature = "wgpu", feature = "vulkan"))]
 fn clip_dir() -> PathBuf {
     env_dir(
         "CANDLE_CLIP_DIR",
-        r"C:\Users\PC\.cache\huggingface\hub\models--openai--clip-vit-base-patch32\snapshots\b33cedfd0df4e43b8238760678fcc89e1a0d38b3",
+        r".cache\huggingface\hub\models--openai--clip-vit-base-patch32\snapshots\b33cedfd0df4e43b8238760678fcc89e1a0d38b3",
     )
 }
 

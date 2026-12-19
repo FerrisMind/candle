@@ -13,7 +13,7 @@
 //!
 //! Env:
 //!   CANDLE_SD_VAE  path to the VAE fp16 safetensors
-//!                  (default G:\models\stable-diffusion-v1-5\vae\diffusion_pytorch_model.fp16.safetensors)
+//!                  (default models\stable-diffusion-v1-5\vae\diffusion_pytorch_model.fp16.safetensors)
 #![cfg(feature = "wgpu")]
 
 use candle::{DType, Device, Result, Tensor, D};
@@ -71,7 +71,7 @@ fn gauss(seed: u64, n: usize) -> Vec<f32> {
 
 fn model_path() -> String {
     std::env::var("CANDLE_SD_VAE").unwrap_or_else(|_| {
-        r"G:\models\stable-diffusion-v1-5\vae\diffusion_pytorch_model.fp16.safetensors".to_string()
+        r"models\stable-diffusion-v1-5\vae\diffusion_pytorch_model.fp16.safetensors".to_string()
     })
 }
 
@@ -754,7 +754,7 @@ fn unet_cross_attn_cpu_vs_wgpu() -> Result<()> {
         return Ok(());
     };
     let mp = std::env::var("CANDLE_SD_UNET").unwrap_or_else(|_| {
-        r"G:\models\stable-diffusion-v1-5\unet\diffusion_pytorch_model.fp16.safetensors".to_string()
+        r"models\stable-diffusion-v1-5\unet\diffusion_pytorch_model.fp16.safetensors".to_string()
     });
     if !std::path::Path::new(&mp).exists() {
         eprintln!("[xattn] unet file not found at {mp}; skipping");
@@ -820,7 +820,7 @@ fn xattn_mid_trace() -> Result<()> {
         return Ok(());
     };
     let mp = std::env::var("CANDLE_SD_UNET").unwrap_or_else(|_| {
-        r"G:\models\stable-diffusion-v1-5\unet\diffusion_pytorch_model.fp16.safetensors".to_string()
+        r"models\stable-diffusion-v1-5\unet\diffusion_pytorch_model.fp16.safetensors".to_string()
     });
     if !std::path::Path::new(&mp).exists() {
         eprintln!("[trace] unet file not found at {mp}; skipping");
@@ -939,7 +939,7 @@ fn xattn_mid_determinism() -> Result<()> {
         return Ok(());
     };
     let mp = std::env::var("CANDLE_SD_UNET").unwrap_or_else(|_| {
-        r"G:\models\stable-diffusion-v1-5\unet\diffusion_pytorch_model.fp16.safetensors".to_string()
+        r"models\stable-diffusion-v1-5\unet\diffusion_pytorch_model.fp16.safetensors".to_string()
     });
     if !std::path::Path::new(&mp).exists() {
         eprintln!("[det] unet file not found at {mp}; skipping");
@@ -997,7 +997,7 @@ fn xattn_reshape_probe() -> Result<()> {
         return Ok(());
     };
     let mp = std::env::var("CANDLE_SD_UNET").unwrap_or_else(|_| {
-        r"G:\models\stable-diffusion-v1-5\unet\diffusion_pytorch_model.fp16.safetensors".to_string()
+        r"models\stable-diffusion-v1-5\unet\diffusion_pytorch_model.fp16.safetensors".to_string()
     });
     if !std::path::Path::new(&mp).exists() {
         eprintln!("[probe] unet file not found at {mp}; skipping");

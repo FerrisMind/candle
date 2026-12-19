@@ -9,7 +9,7 @@
 //!   cargo test -p candle-nn --features wgpu --test wgpu_yolo_dump_bisect -- --test-threads=1
 //!
 //! Env overrides:
-//!   CANDLE_YOLO_MODEL  path to yolov8s.safetensors (default G:\models\candle-yolo-v8\yolov8s.safetensors)
+//!   CANDLE_YOLO_MODEL  path to yolov8s.safetensors (default models\candle-yolo-v8\yolov8s.safetensors)
 //!   CANDLE_WGPU_POOL_FLUSH_PENDING  forwarded to the wgpu backend (used by the A/B experiment)
 #![cfg(feature = "wgpu")]
 
@@ -657,7 +657,7 @@ impl MultiplesRef {
 
 fn model_path() -> String {
     std::env::var("CANDLE_YOLO_MODEL")
-        .unwrap_or_else(|_| r"G:\models\candle-yolo-v8\yolov8s.safetensors".to_string())
+        .unwrap_or_else(|_| r"models\candle-yolo-v8\yolov8s.safetensors".to_string())
 }
 
 // Preprocessed real input (same form the candle-examples yolo main.rs builds):

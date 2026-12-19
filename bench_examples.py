@@ -740,7 +740,7 @@ def main() -> int:
         action="store_true",
         help="Skip LLM prefill/decode matrix (bert/t5/resnet only)",
     )
-    ap.add_argument("--models-root", default="/home/mod479711/Downloads/models")
+    ap.add_argument("--models-root", default="models")
     ap.add_argument(
         "--prefill-sizes",
         default=",".join(str(n) for n in PREFILL_SIZES),
@@ -756,7 +756,7 @@ def main() -> int:
     ap.add_argument("--timeout-s", type=int, default=1800)
     ap.add_argument(
         "--image",
-        default="/home/mod479711/Downloads/360_F_597560812_N83lzoaNTh4DsqzPVZUpfJJMA2IOIJYe.jpg",
+        default="models/example.jpg",
         help="Image for resnet-50",
     )
     ap.add_argument("--json-out", default="bench_results.json")

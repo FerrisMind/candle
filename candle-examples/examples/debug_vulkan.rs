@@ -5,7 +5,7 @@ fn main() -> anyhow::Result<()> {
     let device = Device::new_vulkan(0)?;
     let cpu = Device::Cpu;
     let path =
-        std::path::Path::new("/home/mod479711/Downloads/models/Qwen3-0.6B/model.safetensors");
+        std::path::Path::new("models/Qwen3-0.6B/model.safetensors");
 
     println!("=== Test 1: mmap -> CPU BF16 -> Vulkan BF16 -> to_dtype F32 ===");
     {

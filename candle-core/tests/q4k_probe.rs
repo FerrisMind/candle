@@ -14,7 +14,7 @@
 //!   3. matvec (m=1): same comparisons for the decode path.
 //!
 //! Run (GPU lock mandatory):
-//!   CANDLE_QWEN3_GGUF_PATH=G:/LM_STUD/.../Qwen3-0.6B-Q4_K_M.gguf \
+//!   CANDLE_QWEN3_GGUF_PATH=models/.../Qwen3-0.6B-Q4_K_M.gguf \
 //!   cargo test --release -p candle-core --features wgpu --test q4k_probe -- --nocapture
 
 mod support;
@@ -32,7 +32,7 @@ fn gguf_path() -> PathBuf {
     std::env::var_os("CANDLE_QWEN3_GGUF_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from("G:/LM_STUD/unsloth/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf")
+            PathBuf::from("models/unsloth/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf")
         })
 }
 

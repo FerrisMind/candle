@@ -1,4 +1,4 @@
-# All-models matrix: G:\models on cpu / vulkan / wgpu (2026-09-06)
+# All-models matrix: models on cpu / vulkan / wgpu (2026-09-06)
 
 Branch `wgpu/vulkan`, rev fe21097c (+ earlier 159a772d/92fa25c5). Protocol: greedy (`--temperature 0`),
 fixed seed where supported, same inputs across devices, sequential GPU jobs. RTX 5080 16GB.
@@ -47,7 +47,7 @@ Peak VRAM seen: 7.2 GiB (sd15) / 16B MoE fit with no OOM. No memory bloat anywhe
 - recurrent-gemma GPU decode is slow (1–1.8 tok/s): sequential recurrent scan, many small ops —
   latency-bound, not a GEMM hole.
 
-## Models in G:\models without candle support
+## Models in models without candle support
 
 - LTX-Video-0.9.8-2B-distilled, WAN — no candle model/example.
 - OmniVoice — empty directory.

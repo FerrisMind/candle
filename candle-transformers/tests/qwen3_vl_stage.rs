@@ -19,7 +19,7 @@ fn maxdiff(a: &Tensor, b: &Tensor) -> Result<f32> {
 }
 
 fn dir() -> PathBuf {
-    PathBuf::from(r"C:\Users\PC\Documents\models\unsloth\Qwen3-VL-2B-Thinking")
+    PathBuf::from(r"models\unsloth\Qwen3-VL-2B-Thinking")
 }
 
 fn patches(device: &Device, n: usize, pe: usize) -> Result<Tensor> {

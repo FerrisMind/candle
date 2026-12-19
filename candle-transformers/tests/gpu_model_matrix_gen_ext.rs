@@ -11,7 +11,7 @@
 //! 3. `bge_small_case` -- bge-small-en-v1.5 (BERT encoder) last hidden state and
 //!    mean-pooled embedding for fixed token ids [1, 8].
 //!
-//! Note on SD config files: the local mirror `G:/models/stable-diffusion-v1-5`
+//! Note on SD config files: the local mirror `models/stable-diffusion-v1-5`
 //! carries weights + tokenizer only (the `unet/`, `vae/` and `text_encoder/`
 //! sub-directories have no `config.json` and the HF cache snapshot for this
 //! model contains no snapshots). This is NOT a blocker: candle's
@@ -46,10 +46,10 @@ const SD_DIR_ENV: &str = "CANDLE_SD_DIR";
 const BGE_DIR_ENV: &str = "CANDLE_BGE_DIR";
 
 #[cfg(any(feature = "cuda", feature = "wgpu", feature = "vulkan"))]
-const SD_DIR_DEFAULT: &str = r"G:\models\stable-diffusion-v1-5";
+const SD_DIR_DEFAULT: &str = r"models\stable-diffusion-v1-5";
 
 #[cfg(any(feature = "cuda", feature = "wgpu", feature = "vulkan"))]
-const BGE_DIR_DEFAULT: &str = r"G:\models\bge-small-en-v1.5";
+const BGE_DIR_DEFAULT: &str = r"models\bge-small-en-v1.5";
 
 // F32 weights on both sides (f16 on disk is converted by VarBuilder on load).
 #[cfg(any(feature = "cuda", feature = "wgpu", feature = "vulkan"))]

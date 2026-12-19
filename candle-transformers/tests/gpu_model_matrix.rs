@@ -518,11 +518,11 @@ fn qwen3_gguf_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("CANDLE_QWEN3_GGUF_DIR") {
         return PathBuf::from(path);
     }
-    let local = PathBuf::from(r"C:\Users\PC\Documents\models\unsloth\Qwen3-0.6B-GGUF");
+    let local = PathBuf::from(r"models\unsloth\Qwen3-0.6B-GGUF");
     if local.is_dir() {
         return local;
     }
-    PathBuf::from("/home/mod479711/Downloads/models/Qwen3-0.6B-GGUF")
+    PathBuf::from("models/Qwen3-0.6B-GGUF")
 }
 
 #[cfg(any(feature = "cuda", feature = "wgpu", feature = "vulkan"))]
@@ -549,7 +549,7 @@ fn qwen3_safetensors_paths() -> Result<(PathBuf, PathBuf)> {
         let dir = PathBuf::from(dir);
         return Ok((dir.join("config.json"), dir.join("model.safetensors")));
     }
-    let local = PathBuf::from(r"C:\Users\PC\Documents\models\unsloth\Qwen3-0.6B");
+    let local = PathBuf::from(r"models\unsloth\Qwen3-0.6B");
     let config = local.join("config.json");
     let weights = local.join("model.safetensors");
     if config.is_file() && weights.is_file() {

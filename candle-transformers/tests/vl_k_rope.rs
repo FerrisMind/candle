@@ -29,7 +29,7 @@ fn rope_one(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
 
 #[test]
 fn k_first() -> Result<()> {
-    let dir = PathBuf::from(r"C:\Users\PC\Documents\models\unsloth\Qwen3-VL-2B-Thinking");
+    let dir = PathBuf::from(r"models\unsloth\Qwen3-VL-2B-Thinking");
     let cfg: Config = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)
         .map_err(|e| candle::Error::msg(e.to_string()))?;
     let cpu = Device::Cpu;

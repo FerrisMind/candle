@@ -1,6 +1,6 @@
 //! Qwen3-VL-2B vision tower parity (backend check; model code = upstream candle).
 //!
-//! Local: C:\Users\PC\Documents\models\unsloth\Qwen3-VL-2B-Thinking
+//! Local: models\unsloth\Qwen3-VL-2B-Thinking
 //! or CANDLE_QWEN3_VL_DIR.
 
 #![allow(dead_code, clippy::too_many_arguments)]
@@ -15,7 +15,7 @@ fn vl_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("CANDLE_QWEN3_VL_DIR") {
         return PathBuf::from(d);
     }
-    let root = PathBuf::from(r"C:\Users\PC\Documents\models\unsloth\Qwen3-VL-2B-Thinking");
+    let root = PathBuf::from(r"models\unsloth\Qwen3-VL-2B-Thinking");
     if root.join("model.safetensors").is_file() {
         return root;
     }
