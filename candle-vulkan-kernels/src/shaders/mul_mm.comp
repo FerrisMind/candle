@@ -75,7 +75,13 @@ layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32
 #endif
 
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
+#if defined(ALIGNED) && defined(DATA_A_F32) && !defined(FLOAT16) && !defined(MUL_MAT_ID) && !defined(BIAS_ADD) && !defined(COOPMAT)
+// Aligned fp32 tile: each thread owns TM=4 consecutive output columns, so
+// pack them into one 16-byte store instead of four strided scalar stores.
+layout (binding = 2) writeonly buffer D {vec4 data_d[];};
+#else
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+#endif
 
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
@@ -527,6 +533,37 @@ void main() {
     }
 #endif // MUL_MAT_ID
 #else
+#if defined(ALIGNED) && defined(DATA_A_F32) && !defined(FLOAT16) && !defined(MUL_MAT_ID) && !defined(BIAS_ADD)
+    // Vectorized store path for the aligned fp32 tile (see binding 2 above).
+    // dr_warp, stride_d and batch_stride_d are multiples of 4 on this path
+    // (f32_aligned requires candle N % 64 == 0); the scalar branch is kept
+    // for partial-M padded tiles.
+    [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+        [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+            const uint dr_warp = dr + wsir * WSUBM + tiwr * TM;
+            const uint dc_warp = dc + wsic * WSUBN + tiwc * TN;
+            [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                if (dr_warp + 4 <= p.M && dc_warp + cc < p.N) {
+                    const uint base_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2);
+                    const uint off = offsets + (dc_warp + cc) * p.stride_d + dr_warp;
+                    data_d[off >> 2] = vec4(sums[base_idx].x, sums[base_idx].y,
+                                            sums[base_idx + 1].x, sums[base_idx + 1].y);
+                } else {
+                    [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
+                        const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
+                        const uint off = offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr;
+                        if (dr_warp + 2 * cr < p.M && dc_warp + cc < p.N) {
+                            data_d[off >> 2][off & 3] = D_TYPE(sums[sums_idx].x);
+                        }
+                        if (dr_warp + 2 * cr + 1 < p.M && dc_warp + cc < p.N) {
+                            data_d[off >> 2][(off & 3) + 1] = D_TYPE(sums[sums_idx].y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
     [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
         [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
 
@@ -568,5 +605,6 @@ void main() {
             }
         }
     }
+#endif
 #endif // COOPMAT
 }
