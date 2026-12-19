@@ -10955,6 +10955,9 @@ impl VulkanStorage {
             && n >= 64
             && k >= 64
             && k.is_multiple_of(64)
+            // The virtual fp32 kernel loads B with unguarded vec4 rows along
+            // the BN tile, so candle M (params.N) must fill whole 64-row tiles.
+            && m.is_multiple_of(64)
             && (vulkan_virtual_bt_all() || (m.min(n) < 256 && m.max(n) >= 512))
             && rhs_l.is_contiguous()
             && rhs_l.start_offset() == 0

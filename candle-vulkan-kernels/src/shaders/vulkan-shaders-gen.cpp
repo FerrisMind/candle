@@ -583,13 +583,16 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
             string_to_spv(shader_name + "_" + tname + "_f32_aligned", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", load_vec_a},           {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"D_TYPE", "float"}, {"ALIGNED", "1"}}), fp16, coopmat, coopmat2, f16acc);
             // Virtual B^T: physical contiguous (K,N) bound as A without host transpose.
             // Dense f32 only, fp32 path, no coopmat (LOAD_VEC_A=1 + strided-K loads).
+            // B (candle LHS) is K-contiguous (stride_b = K is a multiple of the
+            // virtual-BT BK=64 panel), so load it with the same vec4 vector width
+            // as the aligned path instead of scalar pairs.
             if (tname == "f32" && matmul_id_type == MatMulIdType::NONE && !fp16 && !coopmat) {
-                string_to_spv(shader_name + "_f32_f32_virtual", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", "1"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"VIRTUAL_BT", "1"}}), fp16, coopmat, coopmat2, f16acc);
+                string_to_spv(shader_name + "_f32_f32_virtual", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", "1"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"D_TYPE", "float"}, {"VIRTUAL_BT", "1"}}), fp16, coopmat, coopmat2, f16acc);
                 // Bias epilogue (MUL_MAT_ADD fusion): without this variant the
                 // host used to fall through to the plain kernel and binding 3
                 // went unused — the bias was silently DROPPED (MUL_MAT_ADD
                 // returned the plain matmul result).
-                string_to_spv(shader_name + "_f32_f32_virtual", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", "1"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"VIRTUAL_BT", "1"}, {"BIAS_ADD", "1"}}), fp16, coopmat, coopmat2, f16acc, "_bias");
+                string_to_spv(shader_name + "_f32_f32_virtual", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", "1"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"D_TYPE", "float"}, {"VIRTUAL_BT", "1"}, {"BIAS_ADD", "1"}}), fp16, coopmat, coopmat2, f16acc, "_bias");
             }
         }
         // Virtual B^T + coopmat (tall-skinny tensor-core path).
