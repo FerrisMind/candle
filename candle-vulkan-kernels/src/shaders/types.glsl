@@ -1804,6 +1804,54 @@ float bf16_to_fp32(uint32_t u)
     return uintBitsToFloat(u << 16);
 }
 
+// returns the half value bits in the low 16b.
+// Bit-exact IEEE-754 round-to-nearest-even f32 -> f16 conversion matching
+// half::f16::from_f32, including subnormals, ties-to-even, overflow to Inf,
+// signed zero, Inf and NaN (quieted with truncated payload).
+uint32_t fp32_to_f16_bits(float f)
+{
+    const uint32_t u = floatBitsToUint(f);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const uint32_t exp = (u >> 23) & 0xFFu;
+    const uint32_t man = u & 0x007FFFFFu;
+
+    // Inf / NaN
+    if (exp == 0xFFu) {
+        const uint32_t nan_bit = man == 0u ? 0u : 0x0200u;
+        return sign | 0x7C00u | nan_bit | (man >> 13);
+    }
+
+    const int half_exp = int(exp) - 127 + 15;
+
+    // Overflow -> Inf
+    if (half_exp >= 0x1F) {
+        return sign | 0x7C00u;
+    }
+
+    // Underflow / subnormals
+    if (half_exp <= 0) {
+        if (half_exp < -10) {
+            return sign;
+        }
+        const uint32_t m = man | 0x00800000u;
+        uint32_t half_man = m >> uint(14 - half_exp);
+        const uint32_t round_bit = 1u << uint(13 - half_exp);
+        if ((m & round_bit) != 0u && (m & (3u * round_bit - 1u)) != 0u) {
+            half_man += 1u;
+        }
+        return sign | half_man;
+    }
+
+    // Normals
+    const uint32_t half_man = man >> 13;
+    const uint32_t round_bit = 0x00001000u;
+    uint32_t bits = sign | (uint32_t(half_exp) << 10) | half_man;
+    if ((man & round_bit) != 0u && (man & (3u * round_bit - 1u)) != 0u) {
+        bits += 1u;
+    }
+    return bits;
+}
+
 vec4 bf16_to_fp32(uvec4 u)
 {
     return vec4(bf16_to_fp32(u.x), bf16_to_fp32(u.y), bf16_to_fp32(u.z), bf16_to_fp32(u.w));

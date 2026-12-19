@@ -20,6 +20,66 @@ enable f16;
 #define DST_TYPE u32
 #endif
 
+#ifdef F32_TO_F16_EXACT
+// Bit-exact IEEE-754 round-to-nearest-even f32 -> f16. Some drivers (e.g.
+// Polaris/RX 570) mis-round the native f32 -> f16 conversion by 1 ulp, so
+// compute the half bits manually and store the exact half value.
+fn f32_to_f16_bits(x: u32) -> u32 {
+    let sign = (x >> 16u) & 0x8000u;
+    let abs = x & 0x7fffffffu;
+
+    // Inf / NaN.
+    if (abs >= 0x7f800000u) {
+        if (abs > 0x7f800000u) {
+            let payload = (abs >> 13u) & 0x3ffu;
+            return sign | 0x7e00u | payload;
+        }
+        return sign | 0x7c00u;
+    }
+
+    let exp = abs >> 23u;
+    let mant = abs & 0x7fffffu;
+
+    // Overflow: exponent >= 143 (>= 2^16) always rounds to Inf.
+    if (exp >= 143u) {
+        return sign | 0x7c00u;
+    }
+
+    // Normal half: f32 exponent 113..=142 -> half exponent 1..=30.
+    if (exp >= 113u) {
+        var bits = ((exp - 112u) << 10u) | (mant >> 13u);
+        let rem = mant & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (bits & 1u) != 0u)) {
+            bits = bits + 1u;
+        }
+        return sign | bits;
+    }
+
+    // Subnormal / zero half.
+    if (exp < 102u) {
+        return sign;
+    }
+    if (exp == 102u) {
+        if (mant == 0u) {
+            return sign;
+        }
+        return sign | 1u;
+    }
+
+    // 103 <= exp <= 112: shift the 24-bit significand into half subnormal units.
+    let m = 0x800000u | mant;
+    let shift = 126u - exp;
+    var q = m >> shift;
+    let mask = (1u << shift) - 1u;
+    let rem = m & mask;
+    let half = 1u << (shift - 1u);
+    if (rem > half || (rem == half && (q & 1u) != 0u)) {
+        q = q + 1u;
+    }
+    return sign | q;
+}
+#endif
+
 @group(0) @binding(0)
 var<storage, read_write> src: array<SRC_TYPE>;
 
@@ -89,6 +149,20 @@ fn main(
     let dst_idx = j0 * params.stride_dst0 + j1 * params.stride_dst1 +
                   j2 * params.stride_dst2 + j3 * params.stride_dst3;
 
+#ifdef F32_TO_F16_EXACT
+    let f16_bits = f32_to_f16_bits(bitcast<u32>(src[params.offset_src + src_idx]));
+    // `unpack2x16float` yields the exact f32 value of the encoded half; the
+    // f32->f16 conversion back is exact for every finite/inf/zero value because
+    // it is already representable. WGSL has no u16 scalar type, so there is no
+    // `bitcast<f16>(u16)` way to store the NaN bit pattern directly: NaN
+    // payloads round-trip through f32 and a driver may quiet/canonicalize them.
+    // Tested payloads are bit-identical on RTX 3060 (Vulkan) and RX 570 uses
+    // the packed-u32 emulated cast path; treat NaN payload equality on other
+    // shader-f16 drivers as a minor limitation.
+    let f16_val = unpack2x16float(f16_bits)[0];
+    dst[params.offset_dst + dst_idx] = f16(f16_val);
+#else
     dst[params.offset_dst + dst_idx] = DST_TYPE((src[params.offset_src + src_idx]));
+#endif
 }
 

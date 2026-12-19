@@ -5257,23 +5257,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }
 
 fn copy_shader(src: DType, dst: DType) -> Result<String> {
-    let defines = match (src, dst) {
-        (DType::F32, DType::F32) => ["SRC_F32", "DST_F32"],
-        (DType::F32, DType::F16) => ["SRC_F32", "DST_F16"],
-        (DType::F32, DType::I32) => ["SRC_F32", "DST_I32"],
-        (DType::F32, DType::U32) => ["SRC_F32", "DST_U32"],
-        (DType::F16, DType::F32) => ["SRC_F16", "DST_F32"],
-        (DType::F16, DType::F16) => ["SRC_F16", "DST_F16"],
-        (DType::F16, DType::I32) => ["SRC_F16", "DST_I32"],
-        (DType::F16, DType::U32) => ["SRC_F16", "DST_U32"],
-        (DType::U32, DType::F32) => ["SRC_U32", "DST_F32"],
-        (DType::U32, DType::F16) => ["SRC_U32", "DST_F16"],
-        (DType::U32, DType::I32) => ["SRC_U32", "DST_I32"],
-        (DType::U32, DType::U32) => ["SRC_U32", "DST_U32"],
-        (DType::I32, DType::F32) => ["SRC_I32", "DST_F32"],
-        (DType::I32, DType::F16) => ["SRC_I32", "DST_F16"],
-        (DType::I32, DType::I32) => ["SRC_I32", "DST_I32"],
-        (DType::I32, DType::U32) => ["SRC_I32", "DST_U32"],
+    let defines: &[&str] = match (src, dst) {
+        (DType::F32, DType::F32) => &["SRC_F32", "DST_F32"],
+        (DType::F32, DType::F16) => &["SRC_F32", "DST_F16", "F32_TO_F16_EXACT"],
+        (DType::F32, DType::I32) => &["SRC_F32", "DST_I32"],
+        (DType::F32, DType::U32) => &["SRC_F32", "DST_U32"],
+        (DType::F16, DType::F32) => &["SRC_F16", "DST_F32"],
+        (DType::F16, DType::F16) => &["SRC_F16", "DST_F16"],
+        (DType::F16, DType::I32) => &["SRC_F16", "DST_I32"],
+        (DType::F16, DType::U32) => &["SRC_F16", "DST_U32"],
+        (DType::U32, DType::F32) => &["SRC_U32", "DST_F32"],
+        (DType::U32, DType::F16) => &["SRC_U32", "DST_F16"],
+        (DType::U32, DType::I32) => &["SRC_U32", "DST_I32"],
+        (DType::U32, DType::U32) => &["SRC_U32", "DST_U32"],
+        (DType::I32, DType::F32) => &["SRC_I32", "DST_F32"],
+        (DType::I32, DType::F16) => &["SRC_I32", "DST_F16"],
+        (DType::I32, DType::I32) => &["SRC_I32", "DST_I32"],
+        (DType::I32, DType::U32) => &["SRC_I32", "DST_U32"],
         _ => return Err(unsupported("to_dtype")),
     };
     let source = candle_wgpu_kernels::get("cpy.wgsl")
@@ -5302,6 +5302,11 @@ fn copy_shader(src: DType, dst: DType) -> Result<String> {
             let name = rest.trim_end_matches(')').trim();
             active = !branch_taken && defines.iter().any(|d| d == &name);
             branch_taken |= active;
+            continue;
+        }
+        if trimmed == "#else" {
+            active = !branch_taken;
+            branch_taken = true;
             continue;
         }
         if trimmed == "#endif" {
@@ -6638,6 +6643,62 @@ fn layout_binding_bytes(storage: &WgpuStorage, layout: &Layout) -> usize {
     raw.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize)
 }
 
+/// Bit-exact IEEE-754 round-to-nearest-even f32 -> f16 bits (u16 in low bits).
+/// Some drivers (e.g. Polaris/RX 570) mis-round the native f32 -> f16
+/// conversion and `pack2x16float` by 1 ulp (truncation), so compute the half
+/// bit pattern manually. Mirrors `F32_TO_F16_EXACT` in `cpy.wgsl`.
+const F32_TO_F16_WGSL_HELPER: &str = r#"
+fn f32_to_f16_bits(x: u32) -> u32 {
+    let sign = (x >> 16u) & 0x8000u;
+    let abs = x & 0x7fffffffu;
+
+    if (abs >= 0x7f800000u) {
+        if (abs > 0x7f800000u) {
+            let payload = (abs >> 13u) & 0x3ffu;
+            return sign | 0x7e00u | payload;
+        }
+        return sign | 0x7c00u;
+    }
+
+    let exp = abs >> 23u;
+    let mant = abs & 0x7fffffu;
+
+    if (exp >= 143u) {
+        return sign | 0x7c00u;
+    }
+
+    if (exp >= 113u) {
+        var bits = ((exp - 112u) << 10u) | (mant >> 13u);
+        let rem = mant & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (bits & 1u) != 0u)) {
+            bits = bits + 1u;
+        }
+        return sign | bits;
+    }
+
+    if (exp < 102u) {
+        return sign;
+    }
+    if (exp == 102u) {
+        if (mant == 0u) {
+            return sign;
+        }
+        return sign | 1u;
+    }
+
+    let m = 0x800000u | mant;
+    let shift = 126u - exp;
+    var q = m >> shift;
+    let mask = (1u << shift) - 1u;
+    let rem = m & mask;
+    let half = 1u << (shift - 1u);
+    if (rem > half || (rem == half && (q & 1u) != 0u)) {
+        q = q + 1u;
+    }
+    return sign | q;
+}
+"#;
+
 impl WgpuStorage {
     /// Number of elements stored in this buffer (elements, not bytes).
     pub fn count(&self) -> usize {
@@ -7592,7 +7653,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         {load}
         v1 = {conv_f32};
     }}
-    dst[wi] = pack2x16float(vec2<f32>(v0, v1));
+    let b0 = f32_to_f16_bits(bitcast<u32>(v0));
+    let b1 = f32_to_f16_bits(bitcast<u32>(v1));
+    dst[wi] = b0 | (b1 << 16u);
 "#
             ),
             DType::BF16 => format!(
@@ -7733,6 +7796,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 return Err(Error::UnsupportedDTypeForOp(other, "wgpu emulated cast dst").bt())
             }
         };
+        let f16_helper = if dst_dtype == DType::F16 {
+            F32_TO_F16_WGSL_HELPER
+        } else {
+            ""
+        };
         let shader = format!(
             r#"
 struct Params {{
@@ -7744,6 +7812,7 @@ struct Params {{
 @group(0) @binding(0) var<storage, read_write> src: array<u32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<u32>;
 @group(0) @binding(2) var<uniform> params: Params;
+{f16_helper}
 @compute @workgroup_size({WG_SIZE})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 {body}
