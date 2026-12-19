@@ -1,0 +1,193 @@
+#version 450
+
+// Fused triplane bilinear sample for TripoSR point queries.
+//
+// Mirrors the tensor path in lux3d-core's triposr_field.rs:
+//   - positions (n_points, 3) scaled by `scale` (positions.affine(1/0.87, 0))
+//   - xy/xz/yz planes flattened to (height*width, channels) row-major
+//   - per-plane bilinear gather with the exact same op order as the
+//     separate Vulkan dispatches (floor, clamp, mask, weights, gather, blend)
+//   - output (n_points, 3*channels) row-major: [xy | xz | yz]
+//
+// The affine/scale expressions intentionally mirror scale.comp (contractible
+// FMul + FAdd, exactly as the driver compiles the tensor path's scale.comp).
+// Note: `glslc -O` folds `x * scale + 0.0` to OpFMul and `x0_raw * 1.0 + 1.0`
+// similarly; the affine ops remain undecorated (contractible like scale.comp).
+// Accumulation lives in its own function so glslang's `precise` NoContraction
+// propagation is scoped to the blend products/adds and does not leak back
+// into the affine coordinate math: the tensor path runs each blend op as a
+// separate dispatch, while its coordinate affine is a single scale.comp
+// dispatch that the driver may contract into FMA. Only the blend helper has
+// `precise` NoContraction.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer XyBuf  { float xy[]; };
+layout(binding = 1) readonly buffer XzBuf  { float xz[]; };
+layout(binding = 2) readonly buffer YzBuf  { float yz[]; };
+layout(binding = 3) readonly buffer PosBuf { float pos[]; };
+layout(binding = 4) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform parameter {
+    uint n_points;
+    uint channels;
+    uint height;
+    uint width;
+    uint xy_offset;
+    uint xz_offset;
+    uint yz_offset;
+    uint pos_offset;
+    float scale;
+    float mul_x;
+    float add_x;
+    float mul_y;
+    float add_y;
+} p;
+
+float blend_bilinear(
+    float v00,
+    float v01,
+    float v10,
+    float v11,
+    float w00,
+    float w01,
+    float w10,
+    float w11
+) {
+    // Accumulation order (((v00*w00 + v01*w01) + v10*w10) + v11*w11),
+    // each mul and add separately rounded (NoContraction).
+    precise float t00 = v00 * w00;
+    precise float t01 = v01 * w01;
+    precise float s0 = t00 + t01;
+    precise float t10 = v10 * w10;
+    precise float s1 = s0 + t10;
+    precise float t11 = v11 * w11;
+    precise float res = s1 + t11;
+    return res;
+}
+
+void main() {
+    uint total = p.n_points * 3u * p.channels;
+    if (total == 0u) {
+        return;
+    }
+    uint groups = (total - 1u) / 256u + 1u;
+    uint linear_group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (linear_group >= groups) {
+        return;
+    }
+    uint e = linear_group * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    if (e >= total) {
+        return;
+    }
+
+    uint point = e / (3u * p.channels);
+    uint col = e % (3u * p.channels);
+    uint plane_id = col / p.channels; // 0=xy, 1=xz, 2=yz
+    uint ch = col % p.channels;
+
+    uint po = p.pos_offset + point * 3u;
+    float px = pos[po];
+    float py = pos[po + 1u];
+    float pz = pos[po + 2u];
+
+    // Mirror scale.comp: single FMul + FAdd, no FMA contraction.
+    float sx = px * p.scale + 0.0;
+    float sy = py * p.scale + 0.0;
+    float sz = pz * p.scale + 0.0;
+
+    float c0;
+    float c1;
+    uint plane_offset;
+    if (plane_id == 0u) {
+        c0 = sx;
+        c1 = sy;
+        plane_offset = p.xy_offset;
+    } else if (plane_id == 1u) {
+        c0 = sx;
+        c1 = sz;
+        plane_offset = p.xz_offset;
+    } else {
+        c0 = sy;
+        c1 = sz;
+        plane_offset = p.yz_offset;
+    }
+
+    float x = c0 * p.mul_x + p.add_x;
+    float y = c1 * p.mul_y + p.add_y;
+    float x0_raw = floor(x);
+    float y0_raw = floor(y);
+    float x1_raw = x0_raw * 1.0 + 1.0;
+    float y1_raw = y0_raw * 1.0 + 1.0;
+    float max_x = float(p.width - 1u);
+    float max_y = float(p.height - 1u);
+    // clamp.comp uses ternary: val < min ? min : (val > max ? max : val)
+    float x0 = x0_raw < 0.0 ? 0.0 : (x0_raw > max_x ? max_x : x0_raw);
+    float y0 = y0_raw < 0.0 ? 0.0 : (y0_raw > max_y ? max_y : y0_raw);
+    float x1 = x1_raw < 0.0 ? 0.0 : (x1_raw > max_x ? max_x : x1_raw);
+    float y1 = y1_raw < 0.0 ? 0.0 : (y1_raw > max_y ? max_y : y1_raw);
+
+    float wx = x - x0_raw;
+    float wy = y - y0_raw;
+    float wx0 = wx * -1.0 + 1.0;
+    float wy0 = wy * -1.0 + 1.0;
+
+    // coord_valid_mask(raw, clamped) = ((raw - clamped).abs().clamp(0,1)).affine(-1,1)
+    float d0x = abs(x0_raw - x0);
+    float cx0 = d0x < 0.0 ? 0.0 : (d0x > 1.0 ? 1.0 : d0x);
+    float valid_x0 = cx0 * -1.0 + 1.0;
+    float d1x = abs(x1_raw - x1);
+    float cx1 = d1x < 0.0 ? 0.0 : (d1x > 1.0 ? 1.0 : d1x);
+    float valid_x1 = cx1 * -1.0 + 1.0;
+    float d0y = abs(y0_raw - y0);
+    float cy0 = d0y < 0.0 ? 0.0 : (d0y > 1.0 ? 1.0 : d0y);
+    float valid_y0 = cy0 * -1.0 + 1.0;
+    float d1y = abs(y1_raw - y1);
+    float cy1 = d1y < 0.0 ? 0.0 : (d1y > 1.0 ? 1.0 : d1y);
+    float valid_y1 = cy1 * -1.0 + 1.0;
+
+    float w_x0 = wx0 * valid_x0;
+    float w_x1 = wx * valid_x1;
+    float w_y0 = wy0 * valid_y0;
+    float w_y1 = wy * valid_y1;
+
+    float w00 = w_x0 * w_y0;
+    float w01 = w_x1 * w_y0;
+    float w10 = w_x0 * w_y1;
+    float w11 = w_x1 * w_y1;
+
+    float y0w = y0 * float(p.width) + 0.0;
+    float y1w = y1 * float(p.width) + 0.0;
+    uint idx00 = uint(y0w + x0);
+    uint idx01 = uint(y0w + x1);
+    uint idx10 = uint(y1w + x0);
+    uint idx11 = uint(y1w + x1);
+
+    uint i00 = plane_offset + idx00 * p.channels + ch;
+    uint i01 = plane_offset + idx01 * p.channels + ch;
+    uint i10 = plane_offset + idx10 * p.channels + ch;
+    uint i11 = plane_offset + idx11 * p.channels + ch;
+
+    float v00;
+    float v01;
+    float v10;
+    float v11;
+    if (plane_id == 0u) {
+        v00 = xy[i00];
+        v01 = xy[i01];
+        v10 = xy[i10];
+        v11 = xy[i11];
+    } else if (plane_id == 1u) {
+        v00 = xz[i00];
+        v01 = xz[i01];
+        v10 = xz[i10];
+        v11 = xz[i11];
+    } else {
+        v00 = yz[i00];
+        v01 = yz[i01];
+        v10 = yz[i10];
+        v11 = yz[i11];
+    }
+
+    out_data[e] = blend_bilinear(v00, v01, v10, v11, w00, w01, w10, w11);
+}

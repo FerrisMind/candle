@@ -1182,6 +1182,11 @@ fn generate_candle_spirv_modules(
                 "USE_SUBGROUP_ADD_NO_SHMEM=1",
             ],
         ),
+        (
+            "triplane_sample_f32",
+            candle_shaders_dir.join("triplane_sample.comp"),
+            &[],
+        ),
     ];
     for (name, source, defines) in modules {
         let output = spv_dir.join(format!("{name}.spv"));

@@ -2466,6 +2466,202 @@ pub(crate) fn quantize_f32_storage_to_q5_1(
     Ok(out)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TriplaneSampleParams {
+    n_points: u32,
+    channels: u32,
+    height: u32,
+    width: u32,
+    xy_offset: u32,
+    xz_offset: u32,
+    yz_offset: u32,
+    pos_offset: u32,
+    scale: f32,
+    mul_x: f32,
+    add_x: f32,
+    mul_y: f32,
+    add_y: f32,
+}
+
+/// Fused triplane bilinear sample mirroring lux3d-core's
+/// `sample_triplane_concat_prepared` tensor path bit-for-bit.
+///
+/// `xy`/`xz`/`yz` are contiguous `(height * width, channels)` F32 planes,
+/// `positions` is a contiguous `(n_points, 3)` F32 tensor. Output is
+/// `(n_points, 3 * channels)` row-major `[xy | xz | yz]` on the positions
+/// Vulkan device. The shader reproduces the exact per-op rounding of the
+/// separate affine/floor/clamp/gather/blend dispatches.
+pub fn triplane_sample(
+    xy: &crate::Tensor,
+    xz: &crate::Tensor,
+    yz: &crate::Tensor,
+    positions: &crate::Tensor,
+    channels: usize,
+    height: usize,
+    width: usize,
+    scale: f64,
+) -> Result<crate::Tensor> {
+    let dev = positions.device().as_vulkan_device()?;
+    if !xy.device().same_device(positions.device())
+        || !xz.device().same_device(positions.device())
+        || !yz.device().same_device(positions.device())
+    {
+        crate::bail!("triplane_sample: all tensors must be on the same Vulkan device");
+    }
+    for (name, tensor) in [
+        ("xy", xy),
+        ("xz", xz),
+        ("yz", yz),
+        ("positions", positions),
+    ] {
+        if tensor.dtype() != DType::F32 {
+            crate::bail!(
+                "triplane_sample: {name} must be F32, got {:?}",
+                tensor.dtype()
+            );
+        }
+        if !tensor.layout().is_contiguous() {
+            crate::bail!("triplane_sample: {name} must be contiguous");
+        }
+    }
+    let plane_elems = height
+        .checked_mul(width)
+        .ok_or_else(|| Error::Msg("triplane_sample: height * width overflow".into()).bt())?;
+    for (name, tensor) in [("xy", xy), ("xz", xz), ("yz", yz)] {
+        let dims = tensor.dims2()?;
+        if dims != (plane_elems, channels) {
+            crate::bail!(
+                "triplane_sample: {name} must have shape ({plane_elems}, {channels}), got {dims:?}"
+            );
+        }
+    }
+    let (n, three) = positions.dims2()?;
+    if three != 3 {
+        crate::bail!("triplane_sample: positions must have shape (n, 3), got ({n}, {three})");
+    }
+    let out_cols = channels
+        .checked_mul(3)
+        .ok_or_else(|| Error::Msg("triplane_sample: channels * 3 overflow".into()).bt())?;
+    if n == 0 || channels == 0 {
+        return Ok(crate::Tensor::zeros(
+            (n, out_cols),
+            DType::F32,
+            positions.device(),
+        )?);
+    }
+    // The shader computes `p.width - 1u` / `p.height - 1u`; zero would
+    // underflow to 0xffffffff and produce out-of-bounds storage indices.
+    if height == 0 || width == 0 {
+        crate::bail!("triplane_sample: height and width must be non-zero, got {height}x{width}");
+    }
+    let plane_extent: u32 = plane_elems
+        .checked_mul(channels)
+        .and_then(|extent| u32::try_from(extent).ok())
+        .ok_or_else(|| {
+            Error::Msg("triplane_sample: plane element count exceeds u32".into()).bt()
+        })?;
+    let total = n
+        .checked_mul(out_cols)
+        .ok_or_else(|| Error::Msg("triplane_sample: n * 3 * channels overflow".into()).bt())?;
+    let total_u32: u32 = total
+        .try_into()
+        .map_err(|_| Error::Msg("triplane_sample: element count exceeds u32".into()).bt())?;
+    let pos_extent: u32 = n
+        .checked_mul(3)
+        .and_then(|extent| u32::try_from(extent).ok())
+        .ok_or_else(|| Error::Msg("triplane_sample: positions element count exceeds u32".into()).bt())?;
+
+    let xy_offset: u32 = xy.layout().start_offset().try_into()?;
+    let xz_offset: u32 = xz.layout().start_offset().try_into()?;
+    let yz_offset: u32 = yz.layout().start_offset().try_into()?;
+    let pos_offset: u32 = positions.layout().start_offset().try_into()?;
+    for (name, offset) in [
+        ("xy", xy_offset),
+        ("xz", xz_offset),
+        ("yz", yz_offset),
+    ] {
+        if offset as u64 + plane_extent as u64 > u32::MAX as u64 {
+            crate::bail!(
+                "triplane_sample: {name} offset {offset} + extent {plane_extent} exceeds u32"
+            );
+        }
+    }
+    if pos_offset as u64 + pos_extent as u64 > u32::MAX as u64 {
+        crate::bail!(
+            "triplane_sample: positions offset {pos_offset} + extent {pos_extent} exceeds u32"
+        );
+    }
+
+    let xy_storage = xy.storage();
+    let xz_storage = xz.storage();
+    let yz_storage = yz.storage();
+    let pos_storage = positions.storage();
+    let buffer_of = |name: &str, storage: &crate::Storage| -> Result<Arc<VulkanBuffer>> {
+        match storage {
+            crate::Storage::Vulkan(st) => Ok(st.buffer.clone()),
+            _ => crate::bail!("triplane_sample: {name} must have Vulkan storage"),
+        }
+    };
+    let xy_buf = buffer_of("xy", &xy_storage)?;
+    let xz_buf = buffer_of("xz", &xz_storage)?;
+    let yz_buf = buffer_of("yz", &yz_storage)?;
+    let pos_buf = buffer_of("positions", &pos_storage)?;
+
+    let out = unsafe { dev.alloc_uninit(&Shape::from((n, out_cols)), DType::F32)? };
+
+    let params = TriplaneSampleParams {
+        n_points: n.try_into()?,
+        channels: channels.try_into()?,
+        height: height.try_into()?,
+        width: width.try_into()?,
+        xy_offset,
+        xz_offset,
+        yz_offset,
+        pos_offset,
+        scale: scale as f32,
+        mul_x: (width as f64 / 2.0) as f32,
+        add_x: ((width as f64 - 1.0) / 2.0) as f32,
+        mul_y: (height as f64 / 2.0) as f32,
+        add_y: ((height as f64 - 1.0) / 2.0) as f32,
+    };
+
+    let spirv = candle_vulkan_kernels::spirv("triplane_sample_f32")
+        .ok_or_else(|| Error::Msg("vulkan shader triplane_sample_f32 not generated".into()).bt())?;
+    let bindings = [
+        VulkanBinding::Storage(&xy_buf),
+        VulkanBinding::Storage(&xz_buf),
+        VulkanBinding::Storage(&yz_buf),
+        VulkanBinding::Storage(&pos_buf),
+        VulkanBinding::Storage(&out.buffer),
+    ];
+    let groups = total_u32.div_ceil(256);
+    let gx = groups.min(65535);
+    let gy = groups.div_ceil(gx);
+    dev.run_compute_specialized_with_options(
+        spirv,
+        &bindings,
+        Some(any_as_bytes(&params)),
+        (gx, gy, 1),
+        None,
+        false,
+        None,
+    )?;
+    drop(bindings);
+    drop(xy_storage);
+    drop(xz_storage);
+    drop(yz_storage);
+    drop(pos_storage);
+
+    let storage = crate::Storage::Vulkan(out);
+    Ok(crate::tensor::from_storage(
+        storage,
+        Shape::from((n, out_cols)),
+        crate::op::BackpropOp::none(),
+        false,
+    ))
+}
+
 fn byte_len(dtype: DType, count: usize, op: &'static str) -> Result<usize> {
     let size = dtype.size_in_bytes();
     if size == 0 {
