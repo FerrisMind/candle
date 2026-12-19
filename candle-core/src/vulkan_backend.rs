@@ -4436,14 +4436,22 @@ impl VulkanDevice {
         let allocator = allocator
             .as_mut()
             .ok_or_else(|| Error::msg("vulkan allocator already dropped"))?;
+        let mut first_err = None;
         for deferred in ready {
             DEFERRED_BYTES.fetch_sub(deferred.size, Ordering::Relaxed);
             unsafe {
                 self.inner.device.destroy_buffer(deferred.buffer, None);
             }
-            allocator.free(deferred.allocation).map_err(Error::wrap)?;
+            if let Err(err) = allocator.free(deferred.allocation) {
+                if first_err.is_none() {
+                    first_err = Some(Error::wrap(err));
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Advance the retired sequence number for a queue. In-order execution
