@@ -4991,7 +4991,13 @@ impl VulkanDevice {
         Ok(())
     }
 
-    fn map_read_host_buffer(&self, buffer: &VulkanBuffer) -> Result<Vec<u8>> {
+    fn map_read_host_buffer(&self, buffer: &VulkanBuffer, len: usize) -> Result<Vec<u8>> {
+        if len > buffer.size {
+            crate::bail!(
+                "vulkan read larger than staging buffer: requested {len} bytes, buffer holds {}",
+                buffer.size
+            )
+        }
         let alloc_guard = buffer
             .allocation
             .lock()
@@ -4999,7 +5005,10 @@ impl VulkanDevice {
         let allocation = alloc_guard
             .as_ref()
             .ok_or_else(|| Error::msg("freed vulkan allocation"))?;
-        self.invalidate_mapped(allocation, buffer.size as u64)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        self.invalidate_mapped(allocation, len as u64)?;
         unsafe {
             let mapped_ptr = if let Some(ptr) = allocation.mapped_ptr() {
                 ptr.cast::<u8>().as_ptr()
@@ -5009,13 +5018,13 @@ impl VulkanDevice {
                     .map_memory(
                         allocation.memory(),
                         allocation.offset(),
-                        buffer.size as u64,
+                        len as u64,
                         vk::MemoryMapFlags::empty(),
                     )
                     .map_err(Error::wrap)?
                     .cast::<u8>()
             };
-            let bytes = std::slice::from_raw_parts(mapped_ptr, buffer.size).to_vec();
+            let bytes = std::slice::from_raw_parts(mapped_ptr, len).to_vec();
             if allocation.mapped_ptr().is_none() {
                 self.inner.device.unmap_memory(allocation.memory());
             }
@@ -5218,23 +5227,42 @@ impl VulkanDevice {
         Ok(())
     }
 
-    fn read_buffer(&self, buffer: &Arc<VulkanBuffer>) -> Result<Vec<u8>> {
+    fn read_buffer(&self, buffer: &Arc<VulkanBuffer>, byte_len: usize) -> Result<Vec<u8>> {
+        if byte_len > buffer.size {
+            crate::bail!(
+                "vulkan read larger than buffer: requested {byte_len} bytes, buffer holds {}",
+                buffer.size
+            )
+        }
         if std::env::var_os("CANDLE_VK_READBACK_TRACE").is_some() {
             eprintln!(
-                "[vk-readback] size={} bytes\n{}",
+                "[vk-readback] size={} requested={} bytes\n{}",
                 buffer.size,
+                byte_len,
                 std::backtrace::Backtrace::force_capture()
             );
         }
-        let _readback_span = trace_span!("vulkan.readback", buffer_bytes = buffer.size).entered();
+        let _readback_span = trace_span!(
+            "vulkan.readback",
+            buffer_bytes = buffer.size,
+            requested_bytes = byte_len
+        )
+        .entered();
+        if byte_len == 0 {
+            return Ok(Vec::new());
+        }
         // No pre-copy drain: the readback copy is recorded after every command
         // that may have written the source, and `submit_copy_and_track` already
         // orders the copy against the other queue when it crosses queues. The
         // previous unconditional `cleanup_pending_submissions(true)` here cost
         // a full WDDM quantum per readback (measured 55 readbacks x ~32 ms on
         // pi3x) without changing the data the copy sees.
-        let staging = self.create_readback_staging_buffer(buffer.size)?;
-        self.submit_copy_and_track(buffer, &staging, buffer.size, true)?;
+        // Copy only the caller's logical byte length, not the buffer's full
+        // capacity: a recycle-pool hit can return a larger buffer, and copying
+        // the capacity made small readbacks look large enough to route to the
+        // transfer queue and leaked stale tail bytes into the returned Vec.
+        let staging = self.create_readback_staging_buffer(byte_len)?;
+        self.submit_copy_and_track(buffer, &staging, byte_len, true)?;
         // The copy may have been routed to either queue by the transfer size
         // gate; flush both so the staging buffer is current for the readback.
         cpu_phase!("readback_post_wait", {
@@ -5252,21 +5280,16 @@ impl VulkanDevice {
             cpu_phase!("readback_fence", self.cleanup_pending_submissions(true))?;
             if std::env::var_os("CANDLE_VK_READBACK_TRACE").is_some() {
                 eprintln!(
-                    "[vk-readback] size={} pending_before={} wait_ms={:.1}",
+                    "[vk-readback] size={} requested={} pending_before={} wait_ms={:.1}",
                     buffer.size,
+                    byte_len,
                     pending_before,
                     wait_started.elapsed().as_secs_f64() * 1e3
                 );
             }
             Ok::<(), Error>(())
         })?;
-        let mut bytes = self.map_read_host_buffer(staging.as_ref())?;
-        // The GPU copy above wrote exactly `buffer.size` bytes into the staging
-        // buffer, which may be a recycled pooled buffer whose capacity exceeds
-        // `buffer.size`. Truncate the readback to the bytes actually written so a
-        // larger pooled buffer cannot leak stale tail bytes to the caller.
-        bytes.truncate(buffer.size);
-        Ok(bytes)
+        self.map_read_host_buffer(staging.as_ref(), byte_len)
     }
 
     fn run_compute(
@@ -13037,8 +13060,7 @@ impl BackendStorage for VulkanStorage {
 
     fn to_cpu_storage(&self) -> Result<CpuStorage> {
         let size = byte_len(self.dtype, self.count, "vulkan download")?;
-        let mut bytes = self.device.read_buffer(&self.buffer)?;
-        bytes.truncate(size);
+        let bytes = self.device.read_buffer(&self.buffer, size)?;
         bytes_to_cpu_storage(self.dtype, self.count, &bytes)
     }
 
@@ -15449,7 +15471,7 @@ mod tests {
             .collect::<Vec<_>>();
         let src = device.storage_from_cpu_storage(&CpuStorage::F32(xs.clone()))?;
         let packed = quantize_f32_storage_to_q8_1_x4(&device, &src, xs.len())?;
-        let gpu = device.read_buffer(&packed)?;
+        let gpu = device.read_buffer(&packed, vulkan_q8_1_x4_bytes(xs.len())?)?;
         let cpu = exact_q8_1_x4_bytes(&xs);
         assert_eq!(gpu, cpu);
         Ok(())
@@ -15465,7 +15487,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let src = device.storage_from_cpu_storage(&CpuStorage::F32(xs.clone()))?;
             let out = quantize_f32_storage_to_q8_k(&device, &src, xs.len())?;
-            let bytes = device.read_buffer(&out)?;
+            let bytes = device.read_buffer(&out, xs.len() * 4)?;
             let gpu = bytes
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -16498,7 +16520,7 @@ mod tests {
         for i in 0..n_cycles {
             let pattern = ((i as u8)..(i as u8).wrapping_add(buf_size as u8)).collect::<Vec<u8>>();
             device.write_buffer(&buffer, &pattern)?;
-            let readback = device.read_buffer(&buffer)?;
+            let readback = device.read_buffer(&buffer, buf_size)?;
             assert_eq!(readback.len(), buf_size);
             for (j, &byte) in readback.iter().enumerate() {
                 let expected = (i as u8).wrapping_add(j as u8);
