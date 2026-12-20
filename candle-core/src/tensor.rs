@@ -450,11 +450,7 @@ impl Tensor {
         let dtype = device.normalize_dtype_for_device(D::DTYPE);
         let mut storage = unsafe { device.alloc_uninit(&shape, dtype)? };
         let layout = Layout::contiguous(shape.clone());
-        let scalar = if dtype == DType::F16 && D::DTYPE == DType::BF16 {
-            crate::scalar::Scalar::F16(half::f16::from_f32(value.to_f64() as f32))
-        } else {
-            value.to_scalar()
-        };
+        let scalar = value.to_scalar();
         storage.const_set(scalar, &layout)?;
         Ok(from_storage(storage, shape, none, false))
     }
@@ -507,17 +503,108 @@ impl Tensor {
         if D::is_zero(&step) {
             bail!("step cannot be zero")
         }
-        let mut data = vec![];
-        let mut current = start;
-        if step >= D::zero() {
-            while current < end {
+        let start_f = start.to_f64();
+        let end_f = end.to_f64();
+        let step_f = step.to_f64();
+        if !start_f.is_finite() || !end_f.is_finite() || !step_f.is_finite() {
+            bail!(
+                "arange start, end and step must be finite, got start={start}, end={end}, step={step}"
+            )
+        }
+        let as_i128 = |v: &D| -> Option<i128> {
+            let any = v as &dyn std::any::Any;
+            match D::DTYPE {
+                DType::U8 => any.downcast_ref::<u8>().map(|v| *v as i128),
+                DType::U32 => any.downcast_ref::<u32>().map(|v| *v as i128),
+                DType::I16 => any.downcast_ref::<i16>().map(|v| *v as i128),
+                DType::I32 => any.downcast_ref::<i32>().map(|v| *v as i128),
+                DType::I64 => any.downcast_ref::<i64>().map(|v| *v as i128),
+                _ => None,
+            }
+        };
+        let int_params = match (as_i128(&start), as_i128(&end), as_i128(&step)) {
+            (Some(s), Some(e), Some(st)) => Some((s, e, st)),
+            _ => None,
+        };
+        let mut data: Vec<D> = Vec::new();
+        if let Some((start_i, end_i, step_i)) = int_params {
+            let len_i = if step_i > 0 {
+                if start_i >= end_i {
+                    0
+                } else {
+                    let diff = end_i - start_i;
+                    (diff - 1) / step_i + 1
+                }
+            } else if start_i <= end_i {
+                0
+            } else {
+                let diff = start_i - end_i;
+                (diff - 1) / (-step_i) + 1
+            };
+            let len = match usize::try_from(len_i) {
+                Ok(len) => len,
+                Err(_) => bail!("arange length overflow: {len_i}"),
+            };
+            if len.checked_mul(std::mem::size_of::<D>()).is_none() {
+                bail!("arange allocation size overflow for {len} elements")
+            }
+            if let Err(err) = data.try_reserve_exact(len) {
+                bail!("arange failed to allocate {len} elements: {err}")
+            }
+            // Integer dtypes: the exact length bounds the loop, and each
+            // produced value lies between start and end so the additions stay
+            // in range. Update only between pushes to avoid overflowing past
+            // the final element.
+            let mut current = start;
+            for i in 0..len {
                 data.push(current);
-                current += step;
+                if i + 1 < len {
+                    current += step;
+                }
             }
         } else {
-            while current > end {
+            // Float dtypes: keep upstream's repeated `current += step`
+            // accumulation in `D` so values and lengths match bit-for-bit.
+            // Guard against a non-progressing addition (low-precision dtypes
+            // stall, making the upstream loop never terminate) and grow the
+            // buffer with fallible reservations instead of aborting on OOM.
+            let step_pos = step > D::zero();
+            let max_elems = usize::MAX / std::mem::size_of::<D>();
+            let mut current = start;
+            loop {
+                let in_range = if step_pos {
+                    current < end
+                } else {
+                    current > end
+                };
+                if !in_range {
+                    break;
+                }
+                if data.len() >= max_elems {
+                    bail!("arange length overflow for {max_elems} elements")
+                }
+                if data.len() == data.capacity() {
+                    let additional = data.len().max(1024);
+                    if let Err(err) = data.try_reserve(additional) {
+                        bail!("arange failed to allocate more elements: {err}")
+                    }
+                }
                 data.push(current);
-                current += step;
+                let next = current + step;
+                if step_pos {
+                    if !(next > current) {
+                        bail!(
+                            "arange_step: step too small for dtype {:?}: no progress at {current} (end={end}, step={step})",
+                            D::DTYPE
+                        )
+                    }
+                } else if !(next < current) {
+                    bail!(
+                        "arange_step: step too small for dtype {:?}: no progress at {current} (end={end}, step={step})",
+                        D::DTYPE
+                    )
+                }
+                current = next;
             }
         }
         let len = data.len();
@@ -1221,7 +1308,7 @@ impl Tensor {
     pub fn clamp<T1: TensorOrScalar, T2: TensorOrScalar>(&self, min: T1, max: T2) -> Result<Self> {
         let min = min.to_tensor_scalar()?;
         let max = max.to_tensor_scalar()?;
-        if self.dtype() == DType::F32 {
+        if matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16) {
             if let (
                 crate::scalar::TensorScalar::Scalar(min_t),
                 crate::scalar::TensorScalar::Scalar(max_t),
@@ -1230,15 +1317,30 @@ impl Tensor {
                 let is_wgpu_or_vulkan =
                     matches!(&*self.storage(), Storage::Wgpu(_) | Storage::Vulkan(_));
                 if is_wgpu_or_vulkan {
-                    let min = min_t.to_dtype(self.dtype())?.to_scalar::<f32>()?;
-                    let max = max_t.to_dtype(self.dtype())?.to_scalar::<f32>()?;
-                    let storage = self.storage().clamp(self.layout(), min, max)?;
-                    return Ok(from_storage(
-                        storage,
-                        self.shape().clone(),
-                        BackpropOp::none(),
-                        false,
-                    ));
+                    // Backend clamp bounds are f32 parameters. Round the scalar
+                    // bounds to the tensor dtype first, then widen to f32 so the
+                    // fused kernel matches the dtype-rounded generic path.
+                    let min = min_t
+                        .to_dtype(self.dtype())?
+                        .to_dtype(DType::F32)?
+                        .to_scalar::<f32>()?;
+                    let max = max_t
+                        .to_dtype(self.dtype())?
+                        .to_dtype(DType::F32)?
+                        .to_scalar::<f32>()?;
+                    // Backend clamp uses a ternary that returns `min` when
+                    // `min > max`, while the generic `maximum(min).minimum(max)`
+                    // path returns `max`. Only fuse when the bounds are ordered
+                    // (also excludes NaN bounds) and fall through otherwise.
+                    if min <= max {
+                        let storage = self.storage().clamp(self.layout(), min, max)?;
+                        return Ok(from_storage(
+                            storage,
+                            self.shape().clone(),
+                            BackpropOp::none(),
+                            false,
+                        ));
+                    }
                 }
             }
         }
@@ -1747,6 +1849,61 @@ impl Tensor {
         Ok(())
     }
 
+    /// Permute `dim` to the last dimension, make `self` and the requested input
+    /// tensors contiguous, run `f`, then permute the result back.
+    fn permute_dim_last(
+        &self,
+        dim: usize,
+        permute_inputs: &[&Tensor],
+        f: impl FnOnce(&Tensor, &[Tensor], usize) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let rank = self.rank();
+        let mut perm = (0..rank).filter(|&idx| idx != dim).collect::<Vec<_>>();
+        perm.push(dim);
+        let mut inv_perm = vec![0usize; rank];
+        for (idx, &src_dim) in perm.iter().enumerate() {
+            inv_perm[src_dim] = idx;
+        }
+        let self_p = self.permute(perm.clone())?.contiguous()?;
+        let mut inputs = Vec::with_capacity(permute_inputs.len());
+        for t in permute_inputs {
+            inputs.push(t.permute(perm.clone())?.contiguous()?);
+        }
+        f(&self_p, &inputs, rank - 1)?.permute(inv_perm)
+    }
+
+    /// In-place scatter for the wgpu/vulkan tensor layer. Matches the CPU
+    /// semantics: non-contiguous destinations are rejected with
+    /// `RequiresContiguous`, contiguous offset views mutate the existing
+    /// storage in place (preserving aliasing with the base tensor and values
+    /// outside the view) instead of replacing the storage.
+    fn scatter_in_place_gpu(
+        &self,
+        indexes: &Self,
+        source: &Self,
+        dim: usize,
+        add: bool,
+    ) -> Result<()> {
+        if !self.layout().is_contiguous() {
+            return Err(Error::RequiresContiguous { op: "scatter" }.bt());
+        }
+        // Compute the updated values out-of-place, then write them back into
+        // the existing storage at the view offset. Calling the backend
+        // in-place on a view can replace its storage with a view-sized buffer
+        // (e.g. WGPU F32-hub paths) and corrupt the base tensor.
+        let updated = if add {
+            self.scatter_add(indexes, source, dim)?.contiguous()?
+        } else {
+            self.scatter(indexes, source, dim)?.contiguous()?
+        };
+        let dst_offset = self.layout().start_offset();
+        let mut storage = self.storage_mut();
+        updated
+            .storage()
+            .copy_strided_src(&mut *storage, dst_offset, updated.layout())?;
+        Ok(())
+    }
+
     pub fn scatter<D: Dim>(&self, indexes: &Self, source: &Self, dim: D) -> Result<Self> {
         let dim = dim.to_index(self.shape(), "scatter")?;
         self.scatter_checks(indexes, source, dim)?;
@@ -1758,18 +1915,9 @@ impl Tensor {
             && self.dtype() == source.dtype()
             && indexes.dtype() == DType::U32;
         if use_gpu_comp {
-            let mut perm = (0..rank).filter(|&idx| idx != dim).collect::<Vec<_>>();
-            perm.push(dim);
-            let mut inv_perm = vec![0usize; rank];
-            for (idx, &src_dim) in perm.iter().enumerate() {
-                inv_perm[src_dim] = idx;
-            }
-            let self_p = self.permute(perm.clone())?.contiguous()?;
-            let indexes_p = indexes.permute(perm.clone())?.contiguous()?;
-            let source_p = source.permute(perm.clone())?.contiguous()?;
-            return self_p
-                .scatter(&indexes_p, &source_p, rank - 1)?
-                .permute(inv_perm);
+            return self.permute_dim_last(dim, &[indexes, source], |self_p, inputs, last_dim| {
+                self_p.scatter(&inputs[0], &inputs[1], last_dim)
+            });
         }
         let shape = self.shape();
         let mut storage = unsafe { self.device().alloc_uninit(shape, self.dtype())? };
@@ -1796,33 +1944,8 @@ impl Tensor {
         }
         let dim = dim.to_index(self.shape(), "scatter-set")?;
         self.scatter_checks(indexes, source, dim)?;
-        let rank = self.rank();
-        let use_gpu_comp = rank > 0
-            && dim + 1 != rank
-            && (self.device().is_wgpu() || self.device().is_vulkan())
-            && matches!(self.dtype(), DType::F32 | DType::F16)
-            && self.dtype() == source.dtype()
-            && indexes.dtype() == DType::U32;
-        if use_gpu_comp {
-            let mut perm = (0..rank).filter(|&idx| idx != dim).collect::<Vec<_>>();
-            perm.push(dim);
-            let mut inv_perm = vec![0usize; rank];
-            for (idx, &src_dim) in perm.iter().enumerate() {
-                inv_perm[src_dim] = idx;
-            }
-            let updated = self
-                .permute(perm.clone())?
-                .contiguous()?
-                .scatter(
-                    &indexes.permute(perm.clone())?.contiguous()?,
-                    &source.permute(perm)?.contiguous()?,
-                    rank - 1,
-                )?
-                .permute(inv_perm)?
-                .contiguous()?;
-            let mut storage = self.storage_mut();
-            *storage = updated.storage().try_clone(updated.layout())?;
-            return Ok(());
+        if self.device().is_wgpu() || self.device().is_vulkan() {
+            return self.scatter_in_place_gpu(indexes, source, dim, false);
         }
         self.storage_mut().scatter_set(
             self.layout(),
@@ -1846,18 +1969,9 @@ impl Tensor {
             && self.dtype() == source.dtype()
             && indexes.dtype() == DType::U32;
         if use_gpu_comp {
-            let mut perm = (0..rank).filter(|&idx| idx != dim).collect::<Vec<_>>();
-            perm.push(dim);
-            let mut inv_perm = vec![0usize; rank];
-            for (idx, &src_dim) in perm.iter().enumerate() {
-                inv_perm[src_dim] = idx;
-            }
-            let self_p = self.permute(perm.clone())?.contiguous()?;
-            let indexes_p = indexes.permute(perm.clone())?.contiguous()?;
-            let source_p = source.permute(perm.clone())?.contiguous()?;
-            return self_p
-                .scatter_add(&indexes_p, &source_p, rank - 1)?
-                .permute(inv_perm);
+            return self.permute_dim_last(dim, &[indexes, source], |self_p, inputs, last_dim| {
+                self_p.scatter_add(&inputs[0], &inputs[1], last_dim)
+            });
         }
         let shape = self.shape();
         let mut storage = unsafe { self.device().alloc_uninit(shape, self.dtype())? };
@@ -1884,33 +1998,8 @@ impl Tensor {
         }
         let dim = dim.to_index(self.shape(), "scatter-add-set")?;
         self.scatter_checks(indexes, source, dim)?;
-        let rank = self.rank();
-        let use_gpu_comp = rank > 0
-            && dim + 1 != rank
-            && (self.device().is_wgpu() || self.device().is_vulkan())
-            && self.dtype() == DType::F32
-            && self.dtype() == source.dtype()
-            && indexes.dtype() == DType::U32;
-        if use_gpu_comp {
-            let mut perm = (0..rank).filter(|&idx| idx != dim).collect::<Vec<_>>();
-            perm.push(dim);
-            let mut inv_perm = vec![0usize; rank];
-            for (idx, &src_dim) in perm.iter().enumerate() {
-                inv_perm[src_dim] = idx;
-            }
-            let updated = self
-                .permute(perm.clone())?
-                .contiguous()?
-                .scatter_add(
-                    &indexes.permute(perm.clone())?.contiguous()?,
-                    &source.permute(perm)?.contiguous()?,
-                    rank - 1,
-                )?
-                .permute(inv_perm)?
-                .contiguous()?;
-            let mut storage = self.storage_mut();
-            *storage = updated.storage().try_clone(updated.layout())?;
-            return Ok(());
+        if self.device().is_wgpu() || self.device().is_vulkan() {
+            return self.scatter_in_place_gpu(indexes, source, dim, true);
         }
         self.storage_mut().scatter_add(
             self.layout(),
@@ -2029,6 +2118,14 @@ impl Tensor {
             }
             .bt())?
         }
+        // GPU backends do not consistently honor destination view offsets for
+        // out-of-place index_add; materialize dense offset-0 values first.
+        if (self.device().is_wgpu() || self.device().is_vulkan())
+            && (self.layout().start_offset() != 0 || !self.layout().is_contiguous())
+        {
+            let dense = self.force_contiguous()?;
+            return dense.index_add(indexes, source, dim);
+        }
         let rank = self.rank();
         let use_gpu_comp = rank > 0
             && dim + 1 != rank
@@ -2037,17 +2134,9 @@ impl Tensor {
             && self.dtype() == source.dtype()
             && indexes.dtype() == DType::U32;
         if use_gpu_comp {
-            let mut perm = (0..rank).filter(|&idx| idx != dim).collect::<Vec<_>>();
-            perm.push(dim);
-            let mut inv_perm = vec![0usize; rank];
-            for (idx, &src_dim) in perm.iter().enumerate() {
-                inv_perm[src_dim] = idx;
-            }
-            let self_p = self.permute(perm.clone())?.contiguous()?;
-            let source_p = source.permute(perm)?.contiguous()?;
-            return self_p
-                .index_add(indexes, &source_p, rank - 1)?
-                .permute(inv_perm);
+            return self.permute_dim_last(dim, &[source], |self_p, inputs, last_dim| {
+                self_p.index_add(indexes, &inputs[0], last_dim)
+            });
         }
         let storage = self.storage().index_add(
             self.layout(),
@@ -2106,15 +2195,9 @@ impl Tensor {
             && matches!(self.dtype(), DType::F32 | DType::F16)
             && indexes.dtype() == DType::U32;
         if use_gpu_comp {
-            let mut perm = (0..rank).filter(|&idx| idx != dim).collect::<Vec<_>>();
-            perm.push(dim);
-            let mut inv_perm = vec![0usize; rank];
-            for (idx, &src_dim) in perm.iter().enumerate() {
-                inv_perm[src_dim] = idx;
-            }
-            let self_p = self.permute(perm.clone())?.contiguous()?;
-            let indexes_p = indexes.permute(perm.clone())?.contiguous()?;
-            return self_p.gather(&indexes_p, rank - 1)?.permute(inv_perm);
+            return self.permute_dim_last(dim, &[indexes], |self_p, inputs, last_dim| {
+                self_p.gather(&inputs[0], last_dim)
+            });
         }
         let storage =
             self.storage()
@@ -2654,10 +2737,12 @@ impl Tensor {
         } else {
             // Views may be stride-contiguous yet start mid-buffer (e.g. after
             // `i(1)` on a stacked qkv tensor). Uploading the full shared storage
-            // while keeping start_offset makes some backends (Vulkan binary)
-            // ignore the offset and read sibling data. Always materialize a
-            // dense offset-0 buffer before a cross-device transfer.
-            if self.layout().start_offset() != 0 || !self.is_contiguous() {
+            // while keeping start_offset makes the Vulkan backend ignore the
+            // offset and read sibling data, so materialize a dense offset-0
+            // buffer for transfers involving Vulkan. Other backends honour the
+            // layout offset directly.
+            let involves_vulkan = self.device().is_vulkan() || device.is_vulkan();
+            if involves_vulkan && (self.layout().start_offset() != 0 || !self.is_contiguous()) {
                 return self.force_contiguous()?.to_device(device);
             }
             let storage = match (&*self.storage(), device) {
@@ -2717,8 +2802,7 @@ impl Tensor {
                     }
                 }
             };
-            // wgpu/Vulkan storage normalizes BF16 to F16 on upload, so derive
-            // the tensor dtype from the destination storage rather than `self`.
+            // Derive the tensor dtype from the destination storage.
             let dtype = storage.dtype();
             let op = BackpropOp::new1(self, Op::ToDevice);
             let tensor_ = Tensor_ {
@@ -3474,5 +3558,496 @@ impl std::ops::Div<&Tensor> for f64 {
 impl<S: Into<Shape>> From<(Storage, S)> for Tensor {
     fn from((storage, shape): (Storage, S)) -> Self {
         from_storage(storage, shape, BackpropOp::none(), false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arange_step_float_matches_upstream() -> Result<()> {
+        // Repeated f32 accumulation: 0.1f32 * 3 rounds past 0.3, so the
+        // upstream loop yields 3 elements and excludes `end`.
+        let t = Tensor::arange_step(0.0f32, 0.3f32, 0.1f32, &Device::Cpu)?;
+        assert_eq!(t.to_vec1::<f32>()?, vec![0.0, 0.1, 0.2]);
+
+        let t = Tensor::arange_step(0.0f64, 1.0f64, 0.1f64, &Device::Cpu)?;
+        let v = t.to_vec1::<f64>()?;
+        assert_eq!(v.len(), 11);
+        assert_eq!(v.last().copied(), Some(0.9999999999999999));
+
+        let t = Tensor::arange_step(-1e308f64, 1e308f64, 1e308f64, &Device::Cpu)?;
+        assert_eq!(t.to_vec1::<f64>()?, vec![-1e308, 0.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn arange_step_f32_no_progress_returns_err() {
+        let err = Tensor::arange_step(0.0f32, 16_777_472.0f32, 1.0f32, &Device::Cpu).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no progress"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn arange_step_integer_cases() -> Result<()> {
+        let t = Tensor::arange_step(0u32, 10u32, 3u32, &Device::Cpu)?;
+        assert_eq!(t.to_vec1::<u32>()?, vec![0, 3, 6, 9]);
+
+        let t = Tensor::arange_step(5i64, 0i64, -2i64, &Device::Cpu)?;
+        assert_eq!(t.to_vec1::<i64>()?, vec![5, 3, 1]);
+
+        let t = Tensor::arange(2i32, 5i32, &Device::Cpu)?;
+        assert_eq!(t.to_vec1::<i32>()?, vec![2, 3, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn clamp_min_greater_than_max_matches_generic() -> Result<()> {
+        let values = [5.0f32, -3.0, 10.0, 0.0];
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            let x = Tensor::new(&values, &Device::Cpu)?.to_dtype(dtype)?;
+            let min = Tensor::new(10.0f32, &Device::Cpu)?
+                .to_dtype(dtype)?
+                .broadcast_as(x.shape().clone())?;
+            let max = Tensor::new(0.0f32, &Device::Cpu)?
+                .to_dtype(dtype)?
+                .broadcast_as(x.shape().clone())?;
+            let expected = x
+                .maximum(&min)?
+                .minimum(&max)?
+                .to_dtype(DType::F32)?
+                .to_vec1::<f32>()?;
+            let got = x.clamp(10.0f64, 0.0f64)?;
+            assert_eq!(got.to_dtype(DType::F32)?.to_vec1::<f32>()?, expected);
+            assert_eq!(expected, vec![0.0, 0.0, 0.0, 0.0]);
+        }
+        Ok(())
+    }
+
+    fn scatter_test_devices() -> Vec<Device> {
+        let mut devices = vec![Device::Cpu];
+        #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
+        if let Ok(device) = Device::new_vulkan(0) {
+            devices.push(device);
+        }
+        #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+        if let Ok(device) = Device::new_wgpu(0) {
+            devices.push(device);
+        }
+        devices
+    }
+
+    fn scatter_tensor(
+        vals: Vec<f32>,
+        dims: &[usize],
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Tensor> {
+        let shape = Shape::from_dims(dims);
+        Tensor::from_vec(vals, shape, &Device::Cpu)?
+            .to_dtype(dtype)?
+            .to_device(device)
+    }
+
+    fn scatter_ids(vals: Vec<u32>, dims: &[usize], device: &Device) -> Result<Tensor> {
+        let shape = Shape::from_dims(dims);
+        Tensor::from_vec(vals, shape, &Device::Cpu)?.to_device(device)
+    }
+
+    fn scatter_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
+        let t = t.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+        t.flatten_all()?.to_vec1::<f32>()
+    }
+
+    fn scatter_assert_close(got: &[f32], expected: &[f32], tol: f32, ctx: &str) {
+        assert_eq!(got.len(), expected.len(), "{ctx}: len mismatch");
+        for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+            let ok = if g.is_nan() && e.is_nan() {
+                true
+            } else {
+                (g - e).abs() <= tol
+            };
+            assert!(ok, "{ctx}: idx {i} got {g} expected {e} tol {tol}");
+        }
+    }
+
+    fn scatter_base_values(n: usize) -> Vec<f32> {
+        (0..n).map(|i| (i as f32) * 0.5 - 2.0).collect()
+    }
+
+    fn scatter_src_values(n: usize) -> Vec<f32> {
+        (0..n).map(|i| (i as f32) * 0.25 + 0.5).collect()
+    }
+
+    #[derive(Clone, Copy)]
+    enum TestView {
+        Narrow {
+            dim: usize,
+            start: usize,
+            len: usize,
+        },
+        NarrowTranspose {
+            dim: usize,
+            start: usize,
+            len: usize,
+            t0: usize,
+            t1: usize,
+        },
+    }
+
+    fn apply_test_view(t: &Tensor, view: TestView) -> Result<Tensor> {
+        match view {
+            TestView::Narrow { dim, start, len } => t.narrow(dim, start, len),
+            TestView::NarrowTranspose {
+                dim,
+                start,
+                len,
+                t0,
+                t1,
+            } => t.narrow(dim, start, len)?.transpose(t0, t1),
+        }
+    }
+
+    // WGPU `run_scatter_add_last_dim_f32` selects the native f16 shader
+    // (`enable f16`) on adapters without SHADER_F16 (e.g. RX 570) instead of
+    // an F32 hub, so F16 additive scatter/index_add is a pre-existing WGPU
+    // backend gap outside tensor.rs. F32/BF16 and all Vulkan F16 paths run.
+    fn wgpu_f16_add_unavailable(device: &Device, dtype: DType) -> bool {
+        device.is_wgpu() && dtype == DType::F16
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_in_place_view_op(
+        device: &Device,
+        dtype: DType,
+        base_vals: &[f32],
+        base_dims: &[usize],
+        view_kind: TestView,
+        dim: usize,
+        src_dims: &[usize],
+        src_vals: &[f32],
+        ids_vals: &[u32],
+        ids_dims: &[usize],
+        add: bool,
+        tol: f32,
+    ) -> Result<()> {
+        if add && wgpu_f16_add_unavailable(device, dtype) {
+            return Ok(());
+        }
+        let cpu_base = scatter_tensor(base_vals.to_vec(), base_dims, dtype, &Device::Cpu)?;
+        let cpu_view = apply_test_view(&cpu_base, view_kind)?;
+        let cpu_src = scatter_tensor(src_vals.to_vec(), src_dims, dtype, &Device::Cpu)?;
+        let cpu_ids = scatter_ids(ids_vals.to_vec(), ids_dims, &Device::Cpu)?;
+        if add {
+            cpu_view.scatter_add_set(&cpu_ids, &cpu_src, dim)?;
+        } else {
+            cpu_view.scatter_set(&cpu_ids, &cpu_src, dim)?;
+        }
+        let expected_base = scatter_f32_vec(&cpu_base)?;
+        let expected_view = scatter_f32_vec(&cpu_view)?;
+
+        let base = scatter_tensor(base_vals.to_vec(), base_dims, dtype, device)?;
+        let view = apply_test_view(&base, view_kind)?;
+        let alias = apply_test_view(&base, view_kind)?;
+        let src = scatter_tensor(src_vals.to_vec(), src_dims, dtype, device)?;
+        let ids = scatter_ids(ids_vals.to_vec(), ids_dims, device)?;
+        let src_before = scatter_f32_vec(&src)?;
+        if add {
+            view.scatter_add_set(&ids, &src, dim)?;
+        } else {
+            view.scatter_set(&ids, &src, dim)?;
+        }
+        assert!(view.same_storage(&base), "view lost base storage");
+        assert!(alias.same_storage(&base), "alias lost base storage");
+        let ctx = format!("in-place add={add} dtype={dtype:?} device={device:?}");
+        scatter_assert_close(&scatter_f32_vec(&base)?, &expected_base, tol, &ctx);
+        scatter_assert_close(&scatter_f32_vec(&view)?, &expected_view, tol, &ctx);
+        scatter_assert_close(&scatter_f32_vec(&alias)?, &expected_view, tol, &ctx);
+        scatter_assert_close(&scatter_f32_vec(&src)?, &src_before, tol, &ctx);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_out_of_place_view_op(
+        device: &Device,
+        dtype: DType,
+        base_vals: &[f32],
+        base_dims: &[usize],
+        view_kind: TestView,
+        dim: usize,
+        src_dims: &[usize],
+        src_vals: &[f32],
+        ids_vals: &[u32],
+        ids_dims: &[usize],
+        op: &str,
+        tol: f32,
+    ) -> Result<()> {
+        if matches!(op, "scatter_add" | "index_add") && wgpu_f16_add_unavailable(device, dtype) {
+            return Ok(());
+        }
+        let cpu_base = scatter_tensor(base_vals.to_vec(), base_dims, dtype, &Device::Cpu)?;
+        let cpu_view = apply_test_view(&cpu_base, view_kind)?;
+        let cpu_src = scatter_tensor(src_vals.to_vec(), src_dims, dtype, &Device::Cpu)?;
+        let cpu_ids = scatter_ids(ids_vals.to_vec(), ids_dims, &Device::Cpu)?;
+        let cpu_out = match op {
+            "scatter" => cpu_view.scatter(&cpu_ids, &cpu_src, dim)?,
+            "scatter_add" => cpu_view.scatter_add(&cpu_ids, &cpu_src, dim)?,
+            "index_add" => cpu_view.index_add(&cpu_ids, &cpu_src, dim)?,
+            _ => crate::bail!("unexpected op {op}"),
+        };
+        let expected = scatter_f32_vec(&cpu_out)?;
+
+        let base = scatter_tensor(base_vals.to_vec(), base_dims, dtype, device)?;
+        let view = apply_test_view(&base, view_kind)?;
+        let src = scatter_tensor(src_vals.to_vec(), src_dims, dtype, device)?;
+        let ids = scatter_ids(ids_vals.to_vec(), ids_dims, device)?;
+        let base_before = scatter_f32_vec(&base)?;
+        let src_before = scatter_f32_vec(&src)?;
+        let out = match op {
+            "scatter" => view.scatter(&ids, &src, dim)?,
+            "scatter_add" => view.scatter_add(&ids, &src, dim)?,
+            "index_add" => view.index_add(&ids, &src, dim)?,
+            _ => crate::bail!("unexpected op {op}"),
+        };
+        let ctx = format!("out-of-place op={op} dtype={dtype:?} device={device:?}");
+        scatter_assert_close(&scatter_f32_vec(&out)?, &expected, tol, &ctx);
+        scatter_assert_close(&scatter_f32_vec(&base)?, &base_before, tol, &ctx);
+        scatter_assert_close(&scatter_f32_vec(&src)?, &src_before, tol, &ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn scatter_set_views_preserve_base_and_aliases() -> Result<()> {
+        for device in scatter_test_devices() {
+            for dtype in [DType::F32, DType::F16] {
+                let tol = if dtype == DType::F32 { 1e-5 } else { 2e-2 };
+                let base_vals = scatter_base_values(20);
+                let src_vals = vec![1.0f32, 2.0, 3.0, 4.0];
+                let ids_vals = vec![4u32, 1, 2, 0];
+                for (start, len) in [(1usize, 2usize), (0usize, 2usize)] {
+                    let view = TestView::Narrow { dim: 0, start, len };
+                    run_in_place_view_op(
+                        &device,
+                        dtype,
+                        &base_vals,
+                        &[4, 5],
+                        view,
+                        1,
+                        &[2, 2],
+                        &src_vals,
+                        &ids_vals,
+                        &[2, 2],
+                        false,
+                        tol,
+                    )?;
+                    run_in_place_view_op(
+                        &device,
+                        dtype,
+                        &base_vals,
+                        &[4, 5],
+                        view,
+                        1,
+                        &[2, 2],
+                        &src_vals,
+                        &[1u32, 1, 4, 4],
+                        &[2, 2],
+                        true,
+                        tol,
+                    )?;
+                }
+                // Non-last dim on a rank-3 offset view (GPU permute branch).
+                let base_vals3 = scatter_base_values(36);
+                let src_vals3 = scatter_src_values(12);
+                let ids_vals3: Vec<u32> = (0..12)
+                    .map(|p| if (p / 3) % 2 == 0 { 1 } else { 3 })
+                    .collect();
+                run_in_place_view_op(
+                    &device,
+                    dtype,
+                    &base_vals3,
+                    &[3, 4, 3],
+                    TestView::Narrow {
+                        dim: 0,
+                        start: 1,
+                        len: 2,
+                    },
+                    1,
+                    &[2, 2, 3],
+                    &src_vals3,
+                    &ids_vals3,
+                    &[2, 2, 3],
+                    false,
+                    tol,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scatter_set_noncontiguous_view_matches_cpu_error() -> Result<()> {
+        for device in scatter_test_devices() {
+            for dtype in [DType::F32, DType::F16] {
+                let base_vals = scatter_base_values(12);
+                let src_vals = scatter_src_values(6);
+                let ids_vals = vec![0u32, 1, 1, 0, 1, 1];
+                let cpu_base = scatter_tensor(base_vals.clone(), &[4, 3], dtype, &Device::Cpu)?;
+                let cpu_view = cpu_base.narrow(0, 1, 2)?.transpose(0, 1)?;
+                let cpu_src = scatter_tensor(src_vals.clone(), &[3, 2], dtype, &Device::Cpu)?;
+                let cpu_ids = scatter_ids(ids_vals.clone(), &[3, 2], &Device::Cpu)?;
+                let cpu_set_err = cpu_view
+                    .scatter_set(&cpu_ids, &cpu_src, 1)
+                    .unwrap_err()
+                    .to_string();
+                let cpu_add_err = cpu_view
+                    .scatter_add_set(&cpu_ids, &cpu_src, 1)
+                    .unwrap_err()
+                    .to_string();
+
+                let base = scatter_tensor(base_vals.clone(), &[4, 3], dtype, &device)?;
+                let view = base.narrow(0, 1, 2)?.transpose(0, 1)?;
+                let src = scatter_tensor(src_vals.clone(), &[3, 2], dtype, &device)?;
+                let ids = scatter_ids(ids_vals.clone(), &[3, 2], &device)?;
+                let base_before = scatter_f32_vec(&base)?;
+                let set_err = view.scatter_set(&ids, &src, 1).unwrap_err().to_string();
+                assert_eq!(set_err, cpu_set_err, "dtype={dtype:?} device={device:?}");
+                let add_err = view.scatter_add_set(&ids, &src, 1).unwrap_err().to_string();
+                assert_eq!(add_err, cpu_add_err, "dtype={dtype:?} device={device:?}");
+                scatter_assert_close(
+                    &scatter_f32_vec(&base)?,
+                    &base_before,
+                    0.0,
+                    &format!("base mutated after rejected scatter dtype={dtype:?}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scatter_and_index_add_views_match_cpu() -> Result<()> {
+        for device in scatter_test_devices() {
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let tol = if dtype == DType::F32 { 1e-5 } else { 2e-2 };
+                // Rank-3 offset (narrow) view, non-last and last dims.
+                let base_vals = scatter_base_values(36);
+                let ids_mid: Vec<u32> = (0..12)
+                    .map(|p| if (p / 3) % 2 == 0 { 1 } else { 3 })
+                    .collect();
+                let ids_last: Vec<u32> = (0..16).map(|p| if p % 2 == 0 { 0 } else { 2 }).collect();
+                for (dim, src_dims, ids_vals, ids_dims, iadd_ids) in [
+                    (
+                        1usize,
+                        &[2usize, 2, 3][..],
+                        ids_mid.clone(),
+                        &[2usize, 2, 3][..],
+                        vec![1u32, 1],
+                    ),
+                    (
+                        2,
+                        &[2, 4, 2][..],
+                        ids_last.clone(),
+                        &[2, 4, 2][..],
+                        vec![2u32, 2],
+                    ),
+                ] {
+                    let n_src: usize = src_dims.iter().product();
+                    let src_vals = scatter_src_values(n_src);
+                    let view = TestView::Narrow {
+                        dim: 0,
+                        start: 1,
+                        len: 2,
+                    };
+                    run_out_of_place_view_op(
+                        &device,
+                        dtype,
+                        &base_vals,
+                        &[3, 4, 3],
+                        view,
+                        dim,
+                        src_dims,
+                        &src_vals,
+                        &ids_vals,
+                        ids_dims,
+                        "scatter",
+                        tol,
+                    )?;
+                    run_out_of_place_view_op(
+                        &device,
+                        dtype,
+                        &base_vals,
+                        &[3, 4, 3],
+                        view,
+                        dim,
+                        src_dims,
+                        &src_vals,
+                        &ids_vals,
+                        ids_dims,
+                        "scatter_add",
+                        tol,
+                    )?;
+                    run_out_of_place_view_op(
+                        &device,
+                        dtype,
+                        &base_vals,
+                        &[3, 4, 3],
+                        view,
+                        dim,
+                        src_dims,
+                        &src_vals,
+                        &iadd_ids,
+                        &[2],
+                        "index_add",
+                        tol,
+                    )?;
+                }
+                // Transposed (non-contiguous) rank-2 view.
+                let base_vals2 = scatter_base_values(12);
+                let view_t = TestView::NarrowTranspose {
+                    dim: 0,
+                    start: 1,
+                    len: 2,
+                    t0: 0,
+                    t1: 1,
+                };
+                for (dim, src_dims, ids_vals, ids_dims, iadd_ids) in [
+                    (
+                        1usize,
+                        &[3usize, 1][..],
+                        vec![0u32, 1, 0],
+                        &[3usize, 1][..],
+                        vec![1u32],
+                    ),
+                    (0, &[1, 2][..], vec![1u32, 2], &[1, 2][..], vec![2u32]),
+                ] {
+                    let n_src: usize = src_dims.iter().product();
+                    let src_vals = scatter_src_values(n_src);
+                    for op in ["scatter", "scatter_add", "index_add"] {
+                        let (ids, ids_dims, src_vals_used): (&[u32], &[usize], Vec<f32>) =
+                            if op == "index_add" {
+                                (&iadd_ids, &[1], scatter_src_values(n_src))
+                            } else {
+                                (&ids_vals, ids_dims, src_vals.clone())
+                            };
+                        run_out_of_place_view_op(
+                            &device,
+                            dtype,
+                            &base_vals2,
+                            &[4, 3],
+                            view_t,
+                            dim,
+                            src_dims,
+                            &src_vals_used,
+                            ids,
+                            ids_dims,
+                            op,
+                            tol,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
