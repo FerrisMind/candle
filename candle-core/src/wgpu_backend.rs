@@ -13990,7 +13990,7 @@ fn main(
         let shader_storage = candle_wgpu_kernels::gemv_kmajor_shader(kind)
             .ok_or_else(|| Error::Msg("wgpu shader gemv_kmajor.wgsl not embedded".into()).bt())?;
         let shader = shader_storage.as_str();
-        // One warp per output row; 8 rows per workgroup.
+        // One 64-lane group per output row; 4 rows per 256-thread workgroup.
         let total_wg = n.div_ceil(candle_wgpu_kernels::GEMV_KMAJOR_ROWS_PER_WG as usize);
         let (wg_x, wg_y) =
             compute_2d_workgroups(total_wg.try_into()?, wgpu_dispatch_wg_cap(&self.device));

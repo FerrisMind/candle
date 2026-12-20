@@ -2910,6 +2910,11 @@ mod tests {
             assert!(!any_directive(&s), "gemv {dtype:?}: directives resolved");
             assert!(!s.contains("SRC_TYPE"), "gemv {dtype:?}: SRC_TYPE replaced");
             assert!(!s.contains("DST_TYPE"), "gemv {dtype:?}: DST_TYPE replaced");
+            assert!(
+                s.contains("@builtin(num_workgroups)")
+                    && s.contains("wg_id.y * num_wg.x + wg_id.x"),
+                "gemv {dtype:?}: 2D workgroup grid must be linearized"
+            );
             match kind {
                 0 => {
                     assert!(s.contains("array<f32>"), "gemv f32 array");

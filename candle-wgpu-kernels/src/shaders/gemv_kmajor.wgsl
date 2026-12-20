@@ -201,11 +201,15 @@ fn store_dst(idx: u32, v: f32) {
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
     let tid = lid.x;
     let warp = tid / LANES;
     let lane = tid % LANES;
-    let row = wg_id.x * ROWS_PER_WG + warp;
+    // Flatten the 2D grid (x capped per dimension by the host dispatcher) so the
+    // dispatch can split total workgroups under the workgroup-per-dimension cap.
+    let wg_linear = wg_id.y * num_wg.x + wg_id.x;
+    let row = wg_linear * ROWS_PER_WG + warp;
 
     var acc = 0.0f;
     if (row < params.n) {
