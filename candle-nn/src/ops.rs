@@ -491,7 +491,17 @@ impl candle::CustomOp1 for SoftmaxLastDimScaled {
     }
 
     fn cpu_fwd(&self, _storage: &CpuStorage, _layout: &Layout) -> Result<(CpuStorage, Shape)> {
-        candle::bail!("softmax-last-dim-scaled is only implemented for Vulkan")
+        candle::bail!("softmax-last-dim-scaled is only implemented for Vulkan and WGPU")
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn wgpu_fwd(
+        &self,
+        storage: &candle::WgpuStorage,
+        layout: &Layout,
+    ) -> Result<(candle::WgpuStorage, Shape)> {
+        let storage = storage.softmax_last_dim_scaled(layout, self.scale)?;
+        Ok((storage, layout.shape().clone()))
     }
 
     #[cfg(feature = "vulkan")]
@@ -507,14 +517,14 @@ impl candle::CustomOp1 for SoftmaxLastDimScaled {
 
 /// Softmax over the last dimension with `xs * scale` folded into the kernel.
 ///
-/// On Vulkan with an F32 input this runs one scaled-softmax pass instead of an
-/// explicit `affine(scale, 0.0)` pass plus softmax; the multiply is applied in
-/// the same place as the separate affine (one f32 multiply before max/exp) so
-/// accuracy is unchanged. Other dtypes and backends keep the explicit affine +
-/// softmax sequence, preserving intermediate-dtype rounding and not mutating
-/// the input tensor.
+/// On Vulkan and WGPU with an F32 input this runs one scaled-softmax pass
+/// instead of an explicit `affine(scale, 0.0)` pass plus softmax; the multiply
+/// is applied in the same place as the separate affine (one f32 multiply before
+/// max/exp) so accuracy is unchanged. Other dtypes and backends keep the
+/// explicit affine + softmax sequence, preserving intermediate-dtype rounding
+/// and not mutating the input tensor.
 pub fn softmax_last_dim_scaled(xs: &Tensor, scale: f64) -> Result<Tensor> {
-    if xs.device().is_vulkan() && xs.dtype() == DType::F32 {
+    if (xs.device().is_vulkan() || xs.device().is_wgpu()) && xs.dtype() == DType::F32 {
         xs.apply_op1_no_bwd(&SoftmaxLastDimScaled {
             scale: scale as f32,
         })

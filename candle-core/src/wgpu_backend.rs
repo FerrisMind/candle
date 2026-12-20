@@ -11416,6 +11416,16 @@ fn main(
     }
 
     pub fn softmax_last_dim(&self, layout: &Layout) -> Result<Self> {
+        self.softmax_last_dim_scaled(layout, 1.0)
+    }
+
+    /// Softmax over the last dim with the input multiplied by `scale` folded
+    /// into the kernel's existing `params.scale` slot. The multiply is applied
+    /// in the same place as `x.affine(scale, 0.0)` followed by softmax (one f32
+    /// multiply before max/exp), so the result is bit-identical to the
+    /// separate affine + softmax passes while saving a full read+write of the
+    /// score tensor.
+    pub fn softmax_last_dim_scaled(&self, layout: &Layout, scale: f32) -> Result<Self> {
         // Softmax spans only the last dim; flattening any rank>4 leading dims
         // into [rows, last_dim] preserves CPU semantics (W12 rank>4 consistency
         // with rms_norm/layer_norm/reduce).
@@ -11431,18 +11441,18 @@ fn main(
             let last = layout.dims()[layout.dims().len() - 1];
             let rows = layout.shape().elem_count() / last;
             let flat = Layout::contiguous_with_offset(Shape::from(vec![rows, last]), flat_offset);
-            return src.softmax_last_dim(&flat);
+            return src.softmax_last_dim_scaled(&flat, scale);
         }
         if !layout.is_contiguous() {
             let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
             let mat_layout = Layout::contiguous(layout.shape());
-            return materialized.softmax_last_dim(&mat_layout);
+            return materialized.softmax_last_dim_scaled(&mat_layout, scale);
         }
         if self.dtype == DType::F16 {
             let src_f32 = self.to_dtype(layout, DType::F32)?;
             let src_f32_layout = Layout::contiguous(layout.shape().clone());
-            let out_f32 = src_f32.softmax_last_dim(&src_f32_layout)?;
+            let out_f32 = src_f32.softmax_last_dim_scaled(&src_f32_layout, scale)?;
             return out_f32.to_dtype(&src_f32_layout, self.dtype);
         }
         if self.dtype == DType::BF16 {
@@ -11471,7 +11481,7 @@ fn main(
                 ne2: dims[2],
                 ne12: 1,
                 ne13: 1,
-                scale: 1.0,
+                scale,
                 max_bias: 0.0,
                 n_head_log2: 0.0,
                 m0: 0.0,
@@ -11539,7 +11549,7 @@ fn main(
             ne2: dims[2],
             ne12: 1,
             ne13: 1,
-            scale: 1.0,
+            scale,
             max_bias: 0.0,
             n_head_log2: 0.0,
             m0: 0.0,
