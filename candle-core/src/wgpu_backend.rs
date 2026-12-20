@@ -2,6 +2,7 @@ use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, Mul, ReduceOp, UnaryOpT};
 use crate::quantized::GgmlDType;
 use crate::{CpuStorage, DType, Error, Layout, Result, Shape, WithDType};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,10 +18,33 @@ const WGPU_DISPATCH_WG_CAP: u32 = 65535;
 /// and exhaust a 12 GiB card. 512 MiB matches the measured-optimal vulkan
 /// value on the same WDDM system. Override via `CANDLE_WGPU_INFLIGHT_MAX_BYTES`.
 fn wgpu_inflight_byte_budget() -> u64 {
-    std::env::var("CANDLE_WGPU_INFLIGHT_MAX_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(512 * 1024 * 1024)
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CANDLE_WGPU_INFLIGHT_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(512 * 1024 * 1024)
+    })
+}
+
+fn wgpu_no_pressure() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("CANDLE_WGPU_NO_PRESSURE").is_ok())
+}
+
+fn wgpu_pass_folding_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("CANDLE_WGPU_PASS_FOLDING").as_deref() != Ok("0"))
+}
+
+fn wgpu_bg_cache_max_bytes() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CANDLE_WGPU_BG_CACHE_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(16 * 1024 * 1024)
+    })
 }
 
 /// Allocation size that forces the active batch to submit.
@@ -571,9 +595,9 @@ const _: () = assert!(size_of::<EmulatedStridedCopyParams>() <= 256);
 #[derive(Clone, Copy)]
 struct F64CastParams {
     ne: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    wg_base: u32,
+    chunk_wi: u32,
+    offset_src: u32,
 }
 
 #[repr(C)]
@@ -864,6 +888,12 @@ struct WgpuElemBgKey {
     /// carries the binding range of its first use. Keying by the binding size
     /// makes the cache correct across cross-size reuse.
     storage_sizes: Vec<u64>,
+    /// Static binding offset (bytes) of each storage buffer, aligned with
+    /// `storage_ptrs`. Offset views bind an aligned sub-range of the same
+    /// backing buffer; without the offset in the key, a cached bind group for
+    /// one view offset is reused for another view of the same buffer/size and
+    /// reads the wrong elements.
+    storage_offsets: Vec<u64>,
 }
 
 /// GPU-timestamp profiler (CANDLE_WGPU_GPU_PROFILE=1): every batched
@@ -1023,6 +1053,54 @@ thread_local! {
         std::sync::Mutex::new(HashMap::new());
 }
 
+/// Optional lightweight host-side counters (`wgpu_cpu_profile_*`) used by
+/// scratch probes to prove a path's allocation/copy/dispatch counts (e.g. no
+/// full-size F32 materialization for native F16/BF16 ops). Off by default: a
+/// single relaxed load guards each increment.
+static WGPU_CPU_PROFILE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WGPU_CPU_PROFILE_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WGPU_CPU_PROFILE_DISPATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WGPU_CPU_PROFILE_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn wgpu_cpu_profile_bump(counter: &std::sync::atomic::AtomicU64) {
+    if WGPU_CPU_PROFILE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Turn on the host-side allocation/dispatch/copy counters.
+pub fn wgpu_cpu_profile_enable() {
+    WGPU_CPU_PROFILE_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Reset the host-side counters to zero.
+pub fn wgpu_cpu_profile_reset() {
+    WGPU_CPU_PROFILE_ALLOCS.store(0, std::sync::atomic::Ordering::Relaxed);
+    WGPU_CPU_PROFILE_DISPATCHES.store(0, std::sync::atomic::Ordering::Relaxed);
+    WGPU_CPU_PROFILE_COPIES.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Host-side counters since the last reset: (alloc_uninit, dispatch, copy).
+pub fn wgpu_cpu_profile_report() -> [(&'static str, u64); 3] {
+    [
+        (
+            "alloc_uninit",
+            WGPU_CPU_PROFILE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed),
+        ),
+        (
+            "dispatch",
+            WGPU_CPU_PROFILE_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed),
+        ),
+        (
+            "copy",
+            WGPU_CPU_PROFILE_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+        ),
+    ]
+}
+
 struct WgpuPendingDispatch {
     pipeline: Arc<WgpuCachedPipeline>,
     label: &'static str,
@@ -1145,20 +1223,73 @@ struct WgpuPipelineCacheKey {
 }
 
 fn wgpu_shader_cache_key(shader: &str) -> (u64, usize) {
-    use std::hash::{Hash, Hasher};
-    // Hash the FULL shader content. The previous implementation hashed only a
-    // head/mid/tail sample of shaders longer than 512 bytes, so two DIFFERENT
-    // shaders of the same length with identical sampled regions collided on the
-    // same cache key and a dispatch could reuse a pipeline compiled for a
-    // DIFFERENT shader — silently corrupting results (a wgpu-only divergence
-    // that looked history-dependent: whichever shader got cached first won the
-    // slot). Hashing the whole WGSL string is ~µs, negligible next to pipeline
-    // creation, and correctness wins over the sampling shortcut.
-    let len = shader.len();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    len.hash(&mut hasher);
-    shader.hash(&mut hasher);
-    (hasher.finish(), len)
+    // Hash the FULL shader content (see candle_wgpu_kernels::shader_cache_key).
+    // Hot-path callers pass a ShaderRef carrying a precomputed key so the WGSL
+    // text is hashed once at source creation, never per dispatch.
+    candle_wgpu_kernels::shader_cache_key(shader)
+}
+
+/// A WGSL source plus its full-content cache key. Constructed from an interned
+/// `ShaderSource` (precomputed key) or converted from `&str` (cold-path
+/// fallback that hashes on demand).
+#[derive(Clone, Copy)]
+struct ShaderRef<'a> {
+    source: &'a str,
+    hash: u64,
+    len: usize,
+}
+
+impl<'a> ShaderRef<'a> {
+    fn from_str(source: &'a str) -> Self {
+        let (hash, len) = wgpu_shader_cache_key(source);
+        Self { source, hash, len }
+    }
+}
+
+impl<'a> From<&'a str> for ShaderRef<'a> {
+    fn from(source: &'a str) -> Self {
+        Self::from_str(source)
+    }
+}
+
+impl<'a, 'b: 'a> From<&'a &'b str> for ShaderRef<'a> {
+    fn from(source: &'a &'b str) -> Self {
+        Self::from_str(source)
+    }
+}
+
+impl<'a> From<&'a String> for ShaderRef<'a> {
+    fn from(source: &'a String) -> Self {
+        Self::from_str(source.as_str())
+    }
+}
+
+impl<'a> From<&'a Arc<str>> for ShaderRef<'a> {
+    fn from(source: &'a Arc<str>) -> Self {
+        Self::from_str(source)
+    }
+}
+
+impl<'a> From<&'a candle_wgpu_kernels::ShaderSource> for ShaderRef<'a> {
+    fn from(source: &'a candle_wgpu_kernels::ShaderSource) -> Self {
+        let (hash, len) = source.cache_key();
+        Self {
+            source: source.as_str(),
+            hash,
+            len,
+        }
+    }
+}
+
+impl<'a> From<&'a Arc<candle_wgpu_kernels::ShaderSource>> for ShaderRef<'a> {
+    fn from(source: &'a Arc<candle_wgpu_kernels::ShaderSource>) -> Self {
+        let (hash, len) = source.cache_key();
+        Self {
+            source: source.as_str(),
+            hash,
+            len,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1175,6 +1306,12 @@ pub struct WgpuStorage {
     device: WgpuDevice,
     count: usize,
     dtype: DType,
+    /// Shared by every handle over the same logical allocation (owning clones
+    /// and zero-copy views). Only the handle that drops last returns a
+    /// hot-ring buffer to its ring; a cloned owner therefore cannot release
+    /// twice, and a zero-copy handle that outlives its owner still releases
+    /// when it is dropped last.
+    lifecycle: Arc<()>,
 }
 
 // Fields are genuinely Send+Sync (Arc<wgpu::Buffer> + WgpuDevice). See the note
@@ -1185,8 +1322,12 @@ unsafe impl Sync for WgpuStorage {}
 impl Drop for WgpuStorage {
     fn drop(&mut self) {
         // Hot-ring: schedule for reuse after next synchronize (GPU may still
-        // hold the buffer via retained batch / bind-group cache).
-        self.device.release_hot_ring_buffer(&self.buffer);
+        // hold the buffer via retained batch / bind-group cache). Only the
+        // last storage handle over this allocation releases; non-ring buffers
+        // are a no-op inside release_hot_ring_buffer.
+        if Arc::strong_count(&self.lifecycle) == 1 {
+            self.device.release_hot_ring_buffer(&self.buffer);
+        }
         // Recycle only when this is the last owner (not retained by a batch).
         if Arc::strong_count(&self.buffer) == 1 {
             self.device.recycle_storage_buffer(&self.buffer);
@@ -1305,7 +1446,7 @@ impl WgpuDevice {
         &self,
         shape: &Shape,
         kernel_dtype: DType,
-        shader: String,
+        shader: candle_wgpu_kernels::ShaderSource,
         params_bytes: &[u8],
         label: &'static str,
     ) -> Result<WgpuStorage> {
@@ -1423,6 +1564,23 @@ fn wgpu_f16_emulates_f32(device: &WgpuDevice, dtype: DType) -> bool {
     dtype == DType::F16 && !wgpu_shader_f16_enabled(device)
 }
 
+/// Select the flash-attention shader family for `dtype`: native `array<f16>`
+/// only when the adapter exposes `SHADER_F16`; otherwise F16 uses the packed
+/// u16 emulation (no `enable f16`). BF16 is always packed u16.
+fn wgpu_flash_attn_dtype(
+    dtype: DType,
+    device: &WgpuDevice,
+) -> Result<candle_wgpu_kernels::FlashAttnDType> {
+    use candle_wgpu_kernels::FlashAttnDType;
+    match dtype {
+        DType::F32 => Ok(FlashAttnDType::F32),
+        DType::F16 if wgpu_shader_f16_enabled(device) => Ok(FlashAttnDType::F16),
+        DType::F16 => Ok(FlashAttnDType::F16Emulated),
+        DType::BF16 => Ok(FlashAttnDType::BF16),
+        _ => Err(Error::UnsupportedDTypeForOp(dtype, "wgpu flash_attn").bt()),
+    }
+}
+
 fn unsupported(op: &'static str) -> Error {
     Error::Msg(format!("wgpu backend op {op} not implemented")).bt()
 }
@@ -1438,6 +1596,14 @@ fn byte_len(dtype: DType, count: usize, op: &'static str) -> Result<usize> {
 
 fn wgpu_copy_size(size: usize) -> usize {
     size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize)
+}
+
+/// Storage-binding sizes must be a multiple of 4 bytes. A chunk split at an
+/// odd F16/BF16 element boundary leaves a raw byte length of 2 mod 4; the
+/// backing buffer is already 4-byte padded, so round the binding range up
+/// (the shader still only touches the chunk's element count).
+fn wgpu_binding_size_bytes(raw_bytes: usize) -> usize {
+    raw_bytes.next_multiple_of(4)
 }
 
 fn typed_as_bytes<T>(data: &[T]) -> &[u8] {
@@ -1713,7 +1879,7 @@ impl WgpuDevice {
         // Poll-only: never `wait_indefinitely` here (the 32-in-flight cap in
         // flush_active_batch already does the blocking wait). Env-gated so the
         // pre-fix behavior is reproducible (CANDLE_WGPU_NO_PRESSURE=1).
-        if std::env::var("CANDLE_WGPU_NO_PRESSURE").is_err() {
+        if !wgpu_no_pressure() {
             let _ = self.cleanup_pending_submissions(false);
             // On wasm32, PollType::Poll cannot confirm completion, so a dropped
             // buffer may still be in flight. Only promote pending -> free pool
@@ -2465,8 +2631,7 @@ impl WgpuDevice {
         // new group exactly as before. Disabled while the timestamp profiler
         // is active (it keys on per-dispatch passes) and by
         // CANDLE_WGPU_PASS_FOLDING=0.
-        let folding =
-            profiler.is_none() && std::env::var("CANDLE_WGPU_PASS_FOLDING").as_deref() != Ok("0");
+        let folding = profiler.is_none() && wgpu_pass_folding_enabled();
         if !folding {
             for i in 0..batch.pending_dispatches.len() {
                 let label = batch.pending_dispatches[i].label;
@@ -3065,9 +3230,9 @@ impl WgpuDevice {
         Ok(())
     }
 
-    fn run_compute(
+    fn run_compute<'s>(
         &self,
-        shader: &str,
+        shader: impl Into<ShaderRef<'s>>,
         entries: &[wgpu::BindGroupLayoutEntry],
         bindings: &[wgpu::BindGroupEntry<'_>],
         workgroups: u32,
@@ -3078,9 +3243,9 @@ impl WgpuDevice {
         self.run_compute_xyz(shader, entries, bindings, (wg_x, wg_y, 1), &[], None, label)
     }
 
-    fn run_compute_linear(
+    fn run_compute_linear<'s>(
         &self,
-        shader: &str,
+        shader: impl Into<ShaderRef<'s>>,
         entries: &[wgpu::BindGroupLayoutEntry],
         bindings: &[wgpu::BindGroupEntry<'_>],
         total_items: u32,
@@ -3091,9 +3256,9 @@ impl WgpuDevice {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_compute_xyz(
+    fn run_compute_xyz<'s>(
         &self,
-        shader: &str,
+        shader: impl Into<ShaderRef<'s>>,
         entries: &[wgpu::BindGroupLayoutEntry],
         bindings: &[wgpu::BindGroupEntry<'_>],
         workgroups: (u32, u32, u32),
@@ -3102,7 +3267,7 @@ impl WgpuDevice {
         label: &'static str,
     ) -> Result<()> {
         self.run_compute_xyz_ex(
-            shader,
+            shader.into(),
             entries,
             bindings,
             workgroups,
@@ -3117,7 +3282,7 @@ impl WgpuDevice {
     #[allow(clippy::too_many_arguments)]
     fn run_compute_xyz_ex(
         &self,
-        shader: &str,
+        shader: ShaderRef<'_>,
         entries: &[wgpu::BindGroupLayoutEntry],
         bindings: &[wgpu::BindGroupEntry<'_>],
         workgroups: (u32, u32, u32),
@@ -3127,7 +3292,12 @@ impl WgpuDevice {
         use_immediates: bool,
         label: &'static str,
     ) -> Result<()> {
-        let (shader_hash, shader_len) = wgpu_shader_cache_key(shader);
+        let ShaderRef {
+            source: shader,
+            hash: shader_hash,
+            len: shader_len,
+        } = shader;
+        wgpu_cpu_profile_bump(&WGPU_CPU_PROFILE_DISPATCHES);
         let entry_keys: Vec<(u32, WgpuBindingKindKey)> = entries
             .iter()
             .map(|entry| {
@@ -3233,7 +3403,7 @@ impl WgpuDevice {
         let cacheable = (use_immediates || (!dynamic_offsets.is_empty() && bindings.len() >= 3))
             && !bindings_exceed_cache_bytes(bindings);
         let bind_group = if cacheable {
-            let ptrs: Vec<(usize, u64)> = bindings
+            let ptrs: Vec<(usize, u64, u64)> = bindings
                 .iter()
                 .filter_map(|e| match &e.resource {
                     wgpu::BindingResource::Buffer(bb) => {
@@ -3242,7 +3412,7 @@ impl WgpuDevice {
                         // as_entire_binding (size=None). Included in the cache key so
                         // cross-size reuse never aliases a stale bind-group range.
                         let size = bb.size.map(|s| s.get()).unwrap_or_else(|| bb.buffer.size());
-                        Some((self.buffer_oid(bb.buffer) as usize, size))
+                        Some((self.buffer_oid(bb.buffer) as usize, bb.offset, size))
                     }
                     other => {
                         let _ = other;
@@ -3251,22 +3421,32 @@ impl WgpuDevice {
                 })
                 .collect();
             let storage_ptrs = if use_immediates {
-                ptrs.iter().map(|(o, _)| *o).collect::<Vec<_>>()
+                ptrs.iter().map(|(o, _, _)| *o).collect::<Vec<_>>()
             } else if ptrs.len() >= 3 {
                 // Last ptr is the uniform params buffer; rest are storage.
                 ptrs[..ptrs.len() - 1]
                     .iter()
-                    .map(|(o, _)| *o)
+                    .map(|(o, _, _)| *o)
                     .collect::<Vec<_>>()
             } else {
                 Vec::new()
             };
             let storage_sizes = if use_immediates {
-                ptrs.iter().map(|(_, s)| *s).collect::<Vec<_>>()
+                ptrs.iter().map(|(_, _, s)| *s).collect::<Vec<_>>()
             } else if ptrs.len() >= 3 {
                 ptrs[..ptrs.len() - 1]
                     .iter()
-                    .map(|(_, s)| *s)
+                    .map(|(_, _, s)| *s)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let storage_offsets = if use_immediates {
+                ptrs.iter().map(|(_, off, _)| *off).collect::<Vec<_>>()
+            } else if ptrs.len() >= 3 {
+                ptrs[..ptrs.len() - 1]
+                    .iter()
+                    .map(|(_, off, _)| *off)
                     .collect::<Vec<_>>()
             } else {
                 Vec::new()
@@ -3277,6 +3457,7 @@ impl WgpuDevice {
                     shader_len,
                     storage_ptrs,
                     storage_sizes,
+                    storage_offsets,
                 };
                 let mut cache = self
                     .inner
@@ -3412,9 +3593,9 @@ impl WgpuDevice {
 
     /// Elementwise hot path with `var<immediate>` params (no uniform buffer).
     #[allow(clippy::too_many_arguments)]
-    fn run_compute_linear_immediates(
+    fn run_compute_linear_immediates<'s>(
         &self,
-        shader: &str,
+        shader: impl Into<ShaderRef<'s>>,
         entries: &[wgpu::BindGroupLayoutEntry],
         bindings: &[wgpu::BindGroupEntry<'_>],
         total_items: u32,
@@ -3424,7 +3605,7 @@ impl WgpuDevice {
     ) -> Result<()> {
         let (wg_x, wg_y) = linear_dispatch_workgroups(self, total_items);
         self.run_compute_xyz_ex(
-            shader,
+            shader.into(),
             entries,
             bindings,
             (wg_x, wg_y, 1),
@@ -3437,15 +3618,16 @@ impl WgpuDevice {
     }
 
     /// Elementwise hot path: reserve uniform slot, defer the write until encode.
-    fn run_compute_linear_deferred_uniform(
+    fn run_compute_linear_deferred_uniform<'s>(
         &self,
-        shader: &str,
+        shader: impl Into<ShaderRef<'s>>,
         entries: &[wgpu::BindGroupLayoutEntry],
         bindings: &[wgpu::BindGroupEntry<'_>],
         total_items: u32,
         uniform_bytes: &[u8],
         label: &'static str,
     ) -> Result<()> {
+        let shader = shader.into();
         let slot_size = self.inner.uniform_dyn_slot;
         if uniform_bytes.len() as u64 > slot_size {
             let (buf, off) = self.write_uniform_slot(uniform_bytes)?;
@@ -3667,10 +3849,10 @@ fn cached_shader_source(
     op: &str,
     dtype: DType,
     build: impl FnOnce() -> Result<String>,
-) -> Result<Arc<str>> {
+) -> Result<candle_wgpu_kernels::ShaderSource> {
     use std::hash::{Hash, Hasher};
     type ShaderCacheKey = (u8, u64, u8);
-    type ShaderCache = Mutex<HashMap<ShaderCacheKey, Arc<str>>>;
+    type ShaderCache = Mutex<HashMap<ShaderCacheKey, candle_wgpu_kernels::ShaderSource>>;
     static CACHE: OnceLock<ShaderCache> = OnceLock::new();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     op.hash(&mut hasher);
@@ -3678,14 +3860,38 @@ fn cached_shader_source(
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some(s) = guard.get(&key) {
-            return Ok(Arc::clone(s));
+            return Ok(s.clone());
         }
     }
-    let s: Arc<str> = build()?.into();
+    let s = candle_wgpu_kernels::ShaderSource::new(build()?);
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, Arc::clone(&s));
+        guard.insert(key, s.clone());
     }
     Ok(s)
+}
+
+/// Return the `var<immediate>` variant of a shader, cached per interned
+/// `ShaderSource` identity (unique id) so per-dispatch rewrites/clones vanish.
+fn immediate_shader_variant(
+    shader: &candle_wgpu_kernels::ShaderSource,
+) -> candle_wgpu_kernels::ShaderSource {
+    if !shader.contains("var<uniform> params") {
+        return shader.clone();
+    }
+    type RewriteCache = Mutex<HashMap<u64, candle_wgpu_kernels::ShaderSource>>;
+    static CACHE: OnceLock<RewriteCache> = OnceLock::new();
+    let key = shader.id();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(imm) = guard.get(&key) {
+            return imm.clone();
+        }
+    }
+    let imm = candle_wgpu_kernels::ShaderSource::new(rewrite_params_to_immediate(shader.as_str()));
+    if let Ok(mut guard) = cache.lock() {
+        guard.entry(key).or_insert_with(|| imm.clone());
+    }
+    imm
 }
 
 fn rewrite_params_to_immediate(source: &str) -> String {
@@ -3717,7 +3923,7 @@ fn rewrite_params_to_immediate(source: &str) -> String {
     out
 }
 
-fn unary_shader(op: &str, dtype: DType) -> Result<Arc<str>> {
+fn unary_shader(op: &str, dtype: DType) -> Result<candle_wgpu_kernels::ShaderSource> {
     cached_shader_source(0, op, dtype, || {
         if op == "recip" {
             return Ok(custom_unary_wgsl("1.0 / x"));
@@ -3756,14 +3962,18 @@ fn unary_shader(op: &str, dtype: DType) -> Result<Arc<str>> {
     })
 }
 
-fn unary_shader_immediate(op: &str, dtype: DType) -> Result<Arc<str>> {
+fn unary_shader_immediate(op: &str, dtype: DType) -> Result<candle_wgpu_kernels::ShaderSource> {
     cached_shader_source(2, op, dtype, || {
         let base = unary_shader(op, dtype)?;
-        Ok(rewrite_params_to_immediate(&base))
+        Ok(rewrite_params_to_immediate(base.as_str()))
     })
 }
 
-fn binary_shader_ex(op: &str, dtype: DType, contig: bool) -> Result<Arc<str>> {
+fn binary_shader_ex(
+    op: &str,
+    dtype: DType,
+    contig: bool,
+) -> Result<candle_wgpu_kernels::ShaderSource> {
     let kind = if contig { 6u8 } else { 1u8 };
     cached_shader_source(kind, op, dtype, || {
         if dtype == DType::BF16 {
@@ -3775,17 +3985,19 @@ fn binary_shader_ex(op: &str, dtype: DType, contig: bool) -> Result<Arc<str>> {
         ) {
             return custom_int_binary_wgsl(op, dtype);
         }
-        if op == "maximum" {
-            if !matches!(dtype, DType::F32 | DType::F16) {
-                return Err(Error::UnsupportedDTypeForOp(dtype, "wgpu maximum").bt());
-            }
-            return custom_binary_wgsl("max(a, b)", dtype);
-        }
-        if op == "minimum" {
-            if !matches!(dtype, DType::F32 | DType::F16) {
-                return Err(Error::UnsupportedDTypeForOp(dtype, "wgpu minimum").bt());
-            }
-            return custom_binary_wgsl("min(a, b)", dtype);
+        if op == "maximum" || op == "minimum" {
+            return match dtype {
+                DType::F32 => Ok(f32_minmax_wgsl(op)),
+                DType::F16 => Ok(f16_binary_wgsl(op)?.into()),
+                _ => {
+                    let name = if op == "maximum" {
+                        "wgpu maximum"
+                    } else {
+                        "wgpu minimum"
+                    };
+                    Err(Error::UnsupportedDTypeForOp(dtype, name).bt())
+                }
+            };
         }
         let op = match op {
             "add" => candle_wgpu_kernels::BinaryOp::Add,
@@ -3800,6 +4012,18 @@ fn binary_shader_ex(op: &str, dtype: DType, contig: bool) -> Result<Arc<str>> {
             WG_SIZE,
             contig,
         ))
+    })
+}
+
+fn binary_shader_ex_immediate(
+    op: &str,
+    dtype: DType,
+    contig: bool,
+) -> Result<candle_wgpu_kernels::ShaderSource> {
+    let kind = if contig { 7u8 } else { 3u8 };
+    cached_shader_source(kind, op, dtype, || {
+        let base = binary_shader_ex(op, dtype, contig)?;
+        Ok(rewrite_params_to_immediate(base.as_str()))
     })
 }
 
@@ -3989,8 +4213,11 @@ struct Params {{ rows: u32, kx: u32, }};
 @group(0) @binding(2) var<uniform> params: Params;
 
 @compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let r = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let r = gid.x + gid.y * num_wg.x * {WG_SIZE};
     if (r >= params.rows) {{ return; }}
 {body}
 }}
@@ -4055,8 +4282,11 @@ struct Params {{ rows: u32, kx: u32, }};
 @group(0) @binding(2) var<uniform> params: Params;
 
 @compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let r = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let r = gid.x + gid.y * num_wg.x * {WG_SIZE};
     if (r >= params.rows) {{ return; }}
 {body}
 }}
@@ -4097,8 +4327,11 @@ struct Params {{ rows: u32, kx: u32, }};
 @group(0) @binding(2) var<uniform> params: Params;
 
 @compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let word = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let word = gid.x + gid.y * num_wg.x * {WG_SIZE};
     let base = word * 4u;
     if (base >= params.rows) {{ return; }}
     var out: u32 = 0u;
@@ -4145,8 +4378,12 @@ struct Params {{
 @group(0) @binding(3) var<uniform> params: Params;
 
 @compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let base = gid.x * 4u;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    let base = linear * 4u;
     let ne = params.n_rows * params.ne2;
     if (base >= ne) {{
         return;
@@ -4166,7 +4403,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         }}
         w = w | (b << (8u * lane));
     }}
-    dst[params.offset_dst / 4u + gid.x] = w;
+    dst[params.offset_dst / 4u + linear] = w;
 }}
 "#
     )
@@ -4265,8 +4502,12 @@ struct Params {{
 @group(0) @binding(3) var<uniform> params: Params;
 
 @compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let base = gid.x * 2u;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    let base = linear * 2u;
     let ne = params.n_rows * params.ne2;
     if (base >= ne) {{
         return;
@@ -4286,7 +4527,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         }}
         w = w | (h << (16u * lane));
     }}
-    dst[params.offset_dst / 2u + gid.x] = w;
+    dst[params.offset_dst / 2u + linear] = w;
 }}
 "#
     )
@@ -4323,8 +4564,11 @@ struct Params {{
 @group(0) @binding(3) var<uniform> params: Params;
 
 @compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let logical = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let logical = gid.x + gid.y * num_wg.x * {WG_SIZE};
     let ne = params.n_rows * params.ne2;
     if (logical >= ne) {{
         return;
@@ -5077,11 +5321,15 @@ struct Params {
             };
             format!(
                 r#"@compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= params.ne) {{ return; }}
-    let a = src0[params.offset_src0 + src0_index(gid.x)];
-    let b = src1[params.offset_src1 + src1_index(gid.x)];
-    dst[params.offset_dst + gid.x] = {expr};
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    if (linear >= params.ne) {{ return; }}
+    let a = src0[params.offset_src0 + src0_index(linear)];
+    let b = src1[params.offset_src1 + src1_index(linear)];
+    dst[params.offset_dst + linear] = {expr};
 }}"#
             )
         }
@@ -5097,8 +5345,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             };
             format!(
                 r#"@compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let base = gid.x * 4u;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    let base = linear * 4u;
     if (base >= params.ne) {{ return; }}
     var w: u32 = 0u;
     for (var lane: u32 = 0u; lane < 4u; lane = lane + 1u) {{
@@ -5111,7 +5363,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let r = ({expr}) & 0xffu;
         w = w | (r << (8u * lane));
     }}
-    dst[params.offset_dst / 4u + gid.x] = w;
+    dst[params.offset_dst / 4u + linear] = w;
 }}"#
             )
         }
@@ -5127,8 +5379,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             };
             format!(
                 r#"@compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let base = gid.x * 2u;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    let base = linear * 2u;
     if (base >= params.ne) {{ return; }}
     var w: u32 = 0u;
     for (var lane: u32 = 0u; lane < 2u; lane = lane + 1u) {{
@@ -5143,7 +5399,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let r = {expr};
         w = w | ((u32(r) & 0xffffu) << (16u * lane));
     }}
-    dst[params.offset_dst / 2u + gid.x] = w;
+    dst[params.offset_dst / 2u + linear] = w;
 }}"#
             )
         }
@@ -5193,16 +5449,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                         r#"{params_struct}
 {indexing}
 @compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= params.ne) {{ return; }}
-    let ea = params.offset_src0 + src0_index(gid.x);
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    if (linear >= params.ne) {{ return; }}
+    let ea = params.offset_src0 + src0_index(linear);
     let a_lo = src0[2u * ea]; let a_hi = src0[2u * ea + 1u];
-    let eb = params.offset_src1 + src1_index(gid.x);
+    let eb = params.offset_src1 + src1_index(linear);
     let b_lo = src1[2u * eb]; let b_hi = src1[2u * eb + 1u];
     let a_gt_b = (bitcast<i32>(a_hi) > bitcast<i32>(b_hi)) || ((a_hi == b_hi) && (a_lo > b_lo));
     let lo = select(b_lo, a_lo, {pick_a});
     let hi = select(b_hi, a_hi, {pick_a});
-    let d = params.offset_dst + gid.x;
+    let d = params.offset_dst + linear;
     dst[2u * d] = lo;
     dst[2u * d + 1u] = hi;
 }}
@@ -5213,14 +5473,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             };
             format!(
                 r#"@compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= params.ne) {{ return; }}
-    let ea = params.offset_src0 + src0_index(gid.x);
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    if (linear >= params.ne) {{ return; }}
+    let ea = params.offset_src0 + src0_index(linear);
     let a_lo = src0[2u * ea]; let a_hi = src0[2u * ea + 1u];
-    let eb = params.offset_src1 + src1_index(gid.x);
+    let eb = params.offset_src1 + src1_index(linear);
     let b_lo = src1[2u * eb]; let b_hi = src1[2u * eb + 1u];
     {compute}
-    let d = params.offset_dst + gid.x;
+    let d = params.offset_dst + linear;
     dst[2u * d] = lo;
     dst[2u * d + 1u] = hi;
 }}"#
@@ -5238,11 +5502,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             };
             format!(
                 r#"@compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= params.ne) {{ return; }}
-    let a = bitcast<i32>(src0[params.offset_src0 + src0_index(gid.x)]);
-    let b = bitcast<i32>(src1[params.offset_src1 + src1_index(gid.x)]);
-    dst[params.offset_dst + gid.x] = bitcast<u32>({expr});
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    if (linear >= params.ne) {{ return; }}
+    let a = bitcast<i32>(src0[params.offset_src0 + src0_index(linear)]);
+    let b = bitcast<i32>(src1[params.offset_src1 + src1_index(linear)]);
+    dst[params.offset_dst + linear] = bitcast<u32>({expr});
 }}"#
             )
         }
@@ -5260,12 +5528,12 @@ fn copy_shader(src: DType, dst: DType) -> Result<String> {
     let defines: &[&str] = match (src, dst) {
         (DType::F32, DType::F32) => &["SRC_F32", "DST_F32"],
         (DType::F32, DType::F16) => &["SRC_F32", "DST_F16", "F32_TO_F16_EXACT"],
-        (DType::F32, DType::I32) => &["SRC_F32", "DST_I32"],
-        (DType::F32, DType::U32) => &["SRC_F32", "DST_U32"],
+        (DType::F32, DType::I32) => &["SRC_F32", "DST_I32", "FLOAT_TO_INT_SAT_I32"],
+        (DType::F32, DType::U32) => &["SRC_F32", "DST_U32", "FLOAT_TO_INT_SAT_U32"],
         (DType::F16, DType::F32) => &["SRC_F16", "DST_F32"],
         (DType::F16, DType::F16) => &["SRC_F16", "DST_F16"],
-        (DType::F16, DType::I32) => &["SRC_F16", "DST_I32"],
-        (DType::F16, DType::U32) => &["SRC_F16", "DST_U32"],
+        (DType::F16, DType::I32) => &["SRC_F16", "DST_I32", "FLOAT_TO_INT_SAT_I32"],
+        (DType::F16, DType::U32) => &["SRC_F16", "DST_U32", "FLOAT_TO_INT_SAT_U32"],
         (DType::U32, DType::F32) => &["SRC_U32", "DST_F32"],
         (DType::U32, DType::F16) => &["SRC_U32", "DST_F16"],
         (DType::U32, DType::I32) => &["SRC_U32", "DST_I32"],
@@ -5375,22 +5643,156 @@ fn f8e4m3_cast_shader(decode: bool) -> Result<String> {
     Ok(out)
 }
 
+// CPU `Minimum`/`Maximum` use `if v1 > v2 { v2 } else { v1 }` (and `<` for
+// max): the first operand wins on NaN or equality (including signed zeros),
+// and the selected operand's raw bits are returned unchanged. A bare
+// `select(a, b, a < b)` is pattern-matched to a hardware min/max by some
+// drivers (observed on the RTX 3060 Vulkan driver), which returns the non-NaN
+// operand instead. FP comparisons also flush subnormal operands to zero on
+// both test adapters (Vulkan DAZ/FTZ), and on the RTX 3060 even a subnormal
+// f32 bitcast compares as zero, so min/max operate on raw `u32` storage words
+// and compare via an order-preserving sign-magnitude -> unsigned key map,
+// detecting NaN from the bits (ordered `v != v` is unreliable too).
+const NAN_FIRST_F32_BITS_WGSL_HELPERS: &str = r#"
+fn nan_first_f32_bits_is_nan(bits: u32) -> bool {
+    return (bits & 0x7fffffffu) > 0x7f800000u;
+}
+fn nan_first_f32_bits_order_key(bits: u32) -> u32 {
+    if ((bits & 0x7fffffffu) == 0u) { return 0x80000000u; }
+    if ((bits & 0x80000000u) != 0u) { return ~bits; }
+    return bits ^ 0x80000000u;
+}
+fn nan_first_f32_bits_max(a: u32, b: u32) -> u32 {
+    if (nan_first_f32_bits_is_nan(a) || nan_first_f32_bits_is_nan(b)) { return a; }
+    if (nan_first_f32_bits_order_key(a) < nan_first_f32_bits_order_key(b)) { return b; }
+    return a;
+}
+fn nan_first_f32_bits_min(a: u32, b: u32) -> u32 {
+    if (nan_first_f32_bits_is_nan(a) || nan_first_f32_bits_is_nan(b)) { return a; }
+    if (nan_first_f32_bits_order_key(a) > nan_first_f32_bits_order_key(b)) { return b; }
+    return a;
+}
+"#;
+
+// Raw 16-bit float min/max helpers for packed u16 BF16/F16 lanes. Operate on
+// the lane bits directly so subnormals compare exactly and the selected
+// operand's raw pattern (including signaling-NaN payloads) is stored without
+// round-trip quieting through the shared f32 -> f16/bf16 encoders.
+const NAN_FIRST_BF16_BITS_WGSL_HELPERS: &str = r#"
+fn nan_first_bf16_bits_is_nan(bits: u32) -> bool {
+    return (bits & 0x7fffu) > 0x7f80u;
+}
+fn nan_first_bf16_bits_order_key(bits: u32) -> u32 {
+    if ((bits & 0x7fffu) == 0u) { return 0x8000u; }
+    if ((bits & 0x8000u) != 0u) { return (~bits) & 0xffffu; }
+    return (bits ^ 0x8000u) & 0xffffu;
+}
+fn nan_first_bf16_bits_max(a: u32, b: u32) -> u32 {
+    if (nan_first_bf16_bits_is_nan(a) || nan_first_bf16_bits_is_nan(b)) { return a & 0xffffu; }
+    if (nan_first_bf16_bits_order_key(a) < nan_first_bf16_bits_order_key(b)) { return b & 0xffffu; }
+    return a & 0xffffu;
+}
+fn nan_first_bf16_bits_min(a: u32, b: u32) -> u32 {
+    if (nan_first_bf16_bits_is_nan(a) || nan_first_bf16_bits_is_nan(b)) { return a & 0xffffu; }
+    if (nan_first_bf16_bits_order_key(a) > nan_first_bf16_bits_order_key(b)) { return b & 0xffffu; }
+    return a & 0xffffu;
+}
+"#;
+
+const NAN_FIRST_F16_BITS_WGSL_HELPERS: &str = r#"
+fn nan_first_f16_bits_is_nan(bits: u32) -> bool {
+    return (bits & 0x7fffu) > 0x7c00u;
+}
+fn nan_first_f16_bits_order_key(bits: u32) -> u32 {
+    if ((bits & 0x7fffu) == 0u) { return 0x8000u; }
+    if ((bits & 0x8000u) != 0u) { return (~bits) & 0xffffu; }
+    return (bits ^ 0x8000u) & 0xffffu;
+}
+fn nan_first_f16_bits_max(a: u32, b: u32) -> u32 {
+    if (nan_first_f16_bits_is_nan(a) || nan_first_f16_bits_is_nan(b)) { return a & 0xffffu; }
+    if (nan_first_f16_bits_order_key(a) < nan_first_f16_bits_order_key(b)) { return b & 0xffffu; }
+    return a & 0xffffu;
+}
+fn nan_first_f16_bits_min(a: u32, b: u32) -> u32 {
+    if (nan_first_f16_bits_is_nan(a) || nan_first_f16_bits_is_nan(b)) { return a & 0xffffu; }
+    if (nan_first_f16_bits_order_key(a) > nan_first_f16_bits_order_key(b)) { return b & 0xffffu; }
+    return a & 0xffffu;
+}
+"#;
+
 fn bf16_binary_wgsl(op: &str) -> String {
+    let minmax = match op {
+        "maximum" => Some("nan_first_bf16_bits_max"),
+        "minimum" => Some("nan_first_bf16_bits_min"),
+        _ => None,
+    };
     let (ea, eb) = match op {
         "add" => ("a0 + b0", "a1 + b1"),
         "sub" => ("a0 - b0", "a1 - b1"),
         "mul" => ("a0 * b0", "a1 * b1"),
         "div" => ("a0 / b0", "a1 / b1"),
-        "maximum" => ("max(a0, b0)", "max(a1, b1)"),
-        "minimum" => ("min(a0, b0)", "min(a1, b1)"),
+        "maximum" | "minimum" => ("a0", "a1"),
         other => panic!("bf16_binary_wgsl: unsupported op {other}"),
     };
     let expr0 = ea;
     let expr1 = eb;
+    let extra_helpers = if minmax.is_some() {
+        NAN_FIRST_BF16_BITS_WGSL_HELPERS
+    } else {
+        ""
+    };
+    let body = if let Some(sel) = minmax {
+        format!(
+            r#"
+    let i0s = params.offset_src0 + src0_index(linear);
+    let i1s = params.offset_src1 + src1_index(linear);
+    let a0 = (src0[i0s / 2u] >> (16u * (i0s % 2u))) & 0xffffu;
+    let b0 = (src1[i1s / 2u] >> (16u * (i1s % 2u))) & 0xffffu;
+    let out0 = {sel}(a0, b0);
+    let out_i0 = params.offset_dst + linear;
+    var word = out0 << (16u * (out_i0 % 2u));
+    if (linear + 1u < params.ne) {{
+        let i0s1 = params.offset_src0 + src0_index(linear + 1u);
+        let i1s1 = params.offset_src1 + src1_index(linear + 1u);
+        let a1 = (src0[i0s1 / 2u] >> (16u * (i0s1 % 2u))) & 0xffffu;
+        let b1 = (src1[i1s1 / 2u] >> (16u * (i1s1 % 2u))) & 0xffffu;
+        let out1 = {sel}(a1, b1);
+        word = (word & 0xffffu) | (out1 << 16u);
+    }}
+    dst[out_i0 / 2u] = word;
+"#
+        )
+    } else {
+        format!(
+            r#"
+    let i0s = params.offset_src0 + src0_index(linear);
+    let i1s = params.offset_src1 + src1_index(linear);
+    let a0 = bf16_to_f32(src0[i0s / 2u], i0s % 2u);
+    let b0 = bf16_to_f32(src1[i1s / 2u], i1s % 2u);
+    let out0 = {expr0};
+    let out_i0 = params.offset_dst + linear;
+    var word = bf16_store(0u, out_i0 % 2u, out0);
+    if (linear + 1u < params.ne) {{
+        let i0s1 = params.offset_src0 + src0_index(linear + 1u);
+        let i1s1 = params.offset_src1 + src1_index(linear + 1u);
+        let a1 = bf16_to_f32(src0[i0s1 / 2u], i0s1 % 2u);
+        let b1 = bf16_to_f32(src1[i1s1 / 2u], i1s1 % 2u);
+        let out1 = {expr1};
+        word = bf16_store(word, 1u, out1);
+    }}
+    dst[out_i0 / 2u] = word;
+"#
+        )
+    };
     format!(
         r#"
+{extra_helpers}
 fn bf16_bits(v: f32) -> u32 {{
-    return ((bitcast<u32>(v) + (0x7fffu + ((bitcast<u32>(v) >> 16u) & 1u))) >> 16u) & 0xffffu;
+    let bits = bitcast<u32>(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {{
+        return (bits >> 16u) | 0x0040u;
+    }}
+    return ((bits + (0x7fffu + ((bits >> 16u) & 1u))) >> 16u) & 0xffffu;
 }}
 fn bf16_to_f32(word: u32, half: u32) -> f32 {{
     let shift = half * 16u;
@@ -5467,31 +5869,18 @@ fn main(
 ) {{
     let pair = (wid.x + wid.y * num_wg.x) * {WG_SIZE}u + lid.x;
     let linear = pair * 2u;
-    if (linear >= params.ne) {{ return; }}
-    let i0s = params.offset_src0 + src0_index(linear);
-    let i1s = params.offset_src1 + src1_index(linear);
-    let a0 = bf16_to_f32(src0[i0s / 2u], i0s % 2u);
-    let b0 = bf16_to_f32(src1[i1s / 2u], i1s % 2u);
-    let out0 = {expr0};
-    let out_i0 = params.offset_dst + linear;
-    var word = bf16_store(0u, out_i0 % 2u, out0);
-    if (linear + 1u < params.ne) {{
-        let i0s1 = params.offset_src0 + src0_index(linear + 1u);
-        let i1s1 = params.offset_src1 + src1_index(linear + 1u);
-        let a1 = bf16_to_f32(src0[i0s1 / 2u], i0s1 % 2u);
-        let b1 = bf16_to_f32(src1[i1s1 / 2u], i1s1 % 2u);
-        let out1 = {expr1};
-        word = bf16_store(word, 1u, out1);
-    }}
-    dst[out_i0 / 2u] = word;
-}}
+    if (linear >= params.ne) {{ return; }}{body}}}
 "#
     )
 }
 
 const BF16_WGSL_HELPERS: &str = r#"
 fn bf16_bits(v: f32) -> u32 {
-    return ((bitcast<u32>(v) + (0x7fffu + ((bitcast<u32>(v) >> 16u) & 1u))) >> 16u) & 0xffffu;
+    let bits = bitcast<u32>(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return (bits >> 16u) | 0x0040u;
+    }
+    return ((bits + (0x7fffu + ((bits >> 16u) & 1u))) >> 16u) & 0xffffu;
 }
 fn bf16_to_f32(word: u32, half: u32) -> f32 {
     let shift = half * 16u;
@@ -5504,6 +5893,509 @@ fn bf16_store_half(word: u32, half: u32, v: f32) -> u32 {
     return (word & mask) | (p << shift);
 }
 "#;
+
+/// Packed-u16 F16 decode helper (core WGSL `unpack2x16float`, no `enable f16`).
+const F16_DECODE_WGSL_HELPER: &str = r#"
+fn f16_to_f32(word: u32, half: u32) -> f32 {
+    let p = unpack2x16float(word);
+    return select(p.x, p.y, half != 0u);
+}
+"#;
+
+/// Packed-u16 F16 helpers: decode with `unpack2x16float` and encode with the
+/// bit-exact RNE conversion (some drivers, e.g. Polaris, mis-round
+/// `pack2x16float` by 1 ulp). Mirrors the former f32-hub cast exactly.
+fn f16_wgsl_helpers() -> String {
+    format!(
+        r#"{F32_TO_F16_WGSL_HELPER}
+{F16_DECODE_WGSL_HELPER}
+fn f16_bits(v: f32) -> u32 {{
+    return f32_to_f16_bits(bitcast<u32>(v));
+}}
+fn f16_store_half(word: u32, half: u32, v: f32) -> u32 {{
+    let p = f16_bits(v);
+    let shift = half * 16u;
+    let mask = select(0x0000ffffu, 0xffff0000u, half == 0u);
+    return (word & mask) | (p << shift);
+}}
+"#
+    )
+}
+
+/// Port of libm::erff (musl / FreeBSD s_erff.c) for packed F16 GELU_ERF.
+const ERF_WGSL_HELPERS: &str = r#"
+const ERX: f32 = 8.4506291151e-01;
+const EFX8: f32 = 1.0270333290e+00;
+const PP0: f32 = 1.2837916613e-01;
+const PP1: f32 = -3.2504209876e-01;
+const PP2: f32 = -2.8481749818e-02;
+const PP3: f32 = -5.7702702470e-03;
+const PP4: f32 = -2.3763017452e-05;
+const QQ1: f32 = 3.9791721106e-01;
+const QQ2: f32 = 6.5022252500e-02;
+const QQ3: f32 = 5.0813062117e-03;
+const QQ4: f32 = 1.3249473704e-04;
+const QQ5: f32 = -3.9602282413e-06;
+const PA0: f32 = -2.3621185683e-03;
+const PA1: f32 = 4.1485610604e-01;
+const PA2: f32 = -3.7220788002e-01;
+const PA3: f32 = 3.1834661961e-01;
+const PA4: f32 = -1.1089469492e-01;
+const PA5: f32 = 3.5478305072e-02;
+const PA6: f32 = -2.1663755178e-03;
+const QA1: f32 = 1.0642088205e-01;
+const QA2: f32 = 5.4039794207e-01;
+const QA3: f32 = 7.1828655899e-02;
+const QA4: f32 = 1.2617121637e-01;
+const QA5: f32 = 1.3637083583e-02;
+const QA6: f32 = 1.1984500103e-02;
+const RA0: f32 = -9.8649440333e-03;
+const RA1: f32 = -6.9385856390e-01;
+const RA2: f32 = -1.0558626175e+01;
+const RA3: f32 = -6.2375331879e+01;
+const RA4: f32 = -1.6239666748e+02;
+const RA5: f32 = -1.8460508728e+02;
+const RA6: f32 = -8.1287437439e+01;
+const RA7: f32 = -9.8143291473e+00;
+const SA1: f32 = 1.9651271820e+01;
+const SA2: f32 = 1.3765776062e+02;
+const SA3: f32 = 4.3456588745e+02;
+const SA4: f32 = 6.4538726807e+02;
+const SA5: f32 = 4.2900814819e+02;
+const SA6: f32 = 1.0863500214e+02;
+const SA7: f32 = 6.5702495575e+00;
+const SA8: f32 = -6.0424413532e-02;
+const RB0: f32 = -9.8649431020e-03;
+const RB1: f32 = -7.9928326607e-01;
+const RB2: f32 = -1.7757955551e+01;
+const RB3: f32 = -1.6063638306e+02;
+const RB4: f32 = -6.3756646729e+02;
+const RB5: f32 = -1.0250950928e+03;
+const RB6: f32 = -4.8351919556e+02;
+const SB1: f32 = 3.0338060379e+01;
+const SB2: f32 = 3.2579251099e+02;
+const SB3: f32 = 1.5367296143e+03;
+const SB4: f32 = 3.1998581543e+03;
+const SB5: f32 = 2.5530502930e+03;
+const SB6: f32 = 4.7452853394e+02;
+const SB7: f32 = -2.2440952301e+01;
+
+fn erfc1(x: f32) -> f32 {
+    let s = abs(x) - 1.0;
+    let p = PA0 + s * (PA1 + s * (PA2 + s * (PA3 + s * (PA4 + s * (PA5 + s * PA6)))));
+    let q = 1.0 + s * (QA1 + s * (QA2 + s * (QA3 + s * (QA4 + s * (QA5 + s * QA6)))));
+    return 1.0 - ERX - p / q;
+}
+
+fn erfc2(ix_abs: u32, x: f32) -> f32 {
+    if ix_abs < 0x3fa00000u {
+        return erfc1(x);
+    }
+    let xa = abs(x);
+    let s = 1.0 / (xa * xa);
+    var r: f32;
+    var big_s: f32;
+    if ix_abs < 0x4036db6du {
+        r = RA0 + s * (RA1 + s * (RA2 + s * (RA3 + s * (RA4 + s * (RA5 + s * (RA6 + s * RA7))))));
+        big_s = 1.0 + s * (SA1 + s * (SA2 + s * (SA3 + s * (SA4 + s * (SA5 + s * (SA6 + s * (SA7 + s * SA8)))))));
+    } else {
+        r = RB0 + s * (RB1 + s * (RB2 + s * (RB3 + s * (RB4 + s * (RB5 + s * RB6)))));
+        big_s = 1.0 + s * (SB1 + s * (SB2 + s * (SB3 + s * (SB4 + s * (SB5 + s * (SB6 + s * SB7))))));
+    }
+    let z = bitcast<f32>(ix_abs & 0xffffe000u);
+    return exp(-z * z - 0.5625) * exp((z - xa) * (z + xa) + r / big_s) / xa;
+}
+
+fn erf(x: f32) -> f32 {
+    let ix = bitcast<u32>(x);
+    let neg = (ix >> 31u) != 0u;
+    let ix_abs = ix & 0x7fffffffu;
+    if ix_abs >= 0x7f800000u {
+        if neg {
+            return -1.0 + 1.0 / x;
+        }
+        return 1.0 + 1.0 / x;
+    }
+    if ix_abs < 0x3f580000u {
+        if ix_abs < 0x31800000u {
+            return 0.125 * (8.0 * x + EFX8 * x);
+        }
+        let z = x * x;
+        let r = PP0 + z * (PP1 + z * (PP2 + z * (PP3 + z * PP4)));
+        let s = 1.0 + z * (QQ1 + z * (QQ2 + z * (QQ3 + z * (QQ4 + z * QQ5))));
+        let y = r / s;
+        return x + x * y;
+    }
+    var y: f32;
+    if ix_abs < 0x40c00000u {
+        y = 1.0 - erfc2(ix_abs, x);
+    } else {
+        y = 1.0 - bitcast<f32>(0x03800000u);
+    }
+    if neg {
+        return -y;
+    }
+    return y;
+}
+"#;
+
+fn f16_binary_wgsl(op: &str) -> Result<String> {
+    let minmax = match op {
+        "maximum" => Some("nan_first_f16_bits_max"),
+        "minimum" => Some("nan_first_f16_bits_min"),
+        _ => None,
+    };
+    let (expr0, expr1) = match op {
+        "add" => ("a0 + b0", "a1 + b1"),
+        "sub" => ("a0 - b0", "a1 - b1"),
+        "mul" => ("a0 * b0", "a1 * b1"),
+        "div" => ("a0 / b0", "a1 / b1"),
+        "maximum" | "minimum" => ("a0", "a1"),
+        other => {
+            return Err(Error::Msg(format!("wgpu f16 binary op {other} not implemented")).bt())
+        }
+    };
+    let helpers = f16_wgsl_helpers();
+    let extra_helpers = if minmax.is_some() {
+        NAN_FIRST_F16_BITS_WGSL_HELPERS
+    } else {
+        ""
+    };
+    let body = if let Some(sel) = minmax {
+        format!(
+            r#"
+    let i0s = params.offset_src0 + src0_index(linear);
+    let i1s = params.offset_src1 + src1_index(linear);
+    let a0 = (src0[i0s / 2u] >> (16u * (i0s % 2u))) & 0xffffu;
+    let b0 = (src1[i1s / 2u] >> (16u * (i1s % 2u))) & 0xffffu;
+    let out0 = {sel}(a0, b0);
+    let out_i0 = params.offset_dst + linear;
+    var word = out0 << (16u * (out_i0 % 2u));
+    if (linear + 1u < params.ne) {{
+        let i0s1 = params.offset_src0 + src0_index(linear + 1u);
+        let i1s1 = params.offset_src1 + src1_index(linear + 1u);
+        let a1 = (src0[i0s1 / 2u] >> (16u * (i0s1 % 2u))) & 0xffffu;
+        let b1 = (src1[i1s1 / 2u] >> (16u * (i1s1 % 2u))) & 0xffffu;
+        let out1 = {sel}(a1, b1);
+        word = (word & 0xffffu) | (out1 << 16u);
+    }}
+    dst[out_i0 / 2u] = word;
+"#
+        )
+    } else {
+        format!(
+            r#"
+    let i0s = params.offset_src0 + src0_index(linear);
+    let i1s = params.offset_src1 + src1_index(linear);
+    let a0 = f16_to_f32(src0[i0s / 2u], i0s % 2u);
+    let b0 = f16_to_f32(src1[i1s / 2u], i1s % 2u);
+    let out0 = {expr0};
+    let out_i0 = params.offset_dst + linear;
+    var word = f16_store_half(0u, out_i0 % 2u, out0);
+    if (linear + 1u < params.ne) {{
+        let i0s1 = params.offset_src0 + src0_index(linear + 1u);
+        let i1s1 = params.offset_src1 + src1_index(linear + 1u);
+        let a1 = f16_to_f32(src0[i0s1 / 2u], i0s1 % 2u);
+        let b1 = f16_to_f32(src1[i1s1 / 2u], i1s1 % 2u);
+        let out1 = {expr1};
+        word = f16_store_half(word, 1u, out1);
+    }}
+    dst[out_i0 / 2u] = word;
+"#
+        )
+    };
+    Ok(format!(
+        r#"{helpers}
+{extra_helpers}
+struct Params {{
+    ne: u32,
+    offset_src0: u32,
+    offset_src1: u32,
+    offset_dst: u32,
+    stride_src0_0: u32,
+    stride_src0_1: u32,
+    stride_src0_2: u32,
+    stride_src0_3: u32,
+    stride_src1_0: u32,
+    stride_src1_1: u32,
+    stride_src1_2: u32,
+    stride_src1_3: u32,
+    a_ne0: u32,
+    a_ne1: u32,
+    a_ne2: u32,
+    b_ne0: u32,
+    b_ne1: u32,
+    b_ne2: u32,
+    b_ne3: u32,
+    _pad0: u32,
+}};
+
+@group(0) @binding(0) var<storage, read_write> src0: array<u32>;
+@group(0) @binding(1) var<storage, read_write> src1: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+fn src0_index(_i: u32) -> u32 {{
+    var i = _i;
+    let a_i3 = i / (params.a_ne2 * params.a_ne1 * params.a_ne0);
+    i = i % (params.a_ne2 * params.a_ne1 * params.a_ne0);
+    let a_i2 = i / (params.a_ne1 * params.a_ne0);
+    i = i % (params.a_ne1 * params.a_ne0);
+    let a_i1 = i / params.a_ne0;
+    let a_i0 = i % params.a_ne0;
+    return a_i0 * params.stride_src0_0 + a_i1 * params.stride_src0_1 +
+           a_i2 * params.stride_src0_2 + a_i3 * params.stride_src0_3;
+}}
+
+fn src1_index(_i: u32) -> u32 {{
+    var i = _i;
+    let a_i3 = i / (params.a_ne2 * params.a_ne1 * params.a_ne0);
+    i = i % (params.a_ne2 * params.a_ne1 * params.a_ne0);
+    let a_i2 = i / (params.a_ne1 * params.a_ne0);
+    i = i % (params.a_ne1 * params.a_ne0);
+    let a_i1 = i / params.a_ne0;
+    let a_i0 = i % params.a_ne0;
+    let b_i0 = a_i0 % params.b_ne0;
+    let b_i1 = a_i1 % params.b_ne1;
+    let b_i2 = a_i2 % params.b_ne2;
+    let b_i3 = a_i3 % params.b_ne3;
+    return b_i0 * params.stride_src1_0 + b_i1 * params.stride_src1_1 +
+           b_i2 * params.stride_src1_2 + b_i3 * params.stride_src1_3;
+}}
+
+@compute @workgroup_size({WG_SIZE})
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let pair = (wid.x + wid.y * num_wg.x) * {WG_SIZE}u + lid.x;
+    let linear = pair * 2u;
+    if (linear >= params.ne) {{ return; }}{body}}}
+"#
+    ))
+}
+
+fn f16_scale_shader() -> String {
+    let helpers = f16_wgsl_helpers();
+    inject_wg_size(format!(
+        r#"{helpers}
+struct Params {{
+    offset_src: u32,
+    offset_dst: u32,
+    stride_src1: u32,
+    stride_src2: u32,
+    stride_src3: u32,
+    stride_dst1: u32,
+    stride_dst2: u32,
+    stride_dst3: u32,
+    ne: u32,
+    ne0: u32,
+    ne1: u32,
+    ne2: u32,
+    scale: f32,
+    bias: f32,
+}};
+@group(0) @binding(0) var<storage, read_write> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> params: Params;
+@compute @workgroup_size(WG_SIZE)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let pair = (wid.x + wid.y * num_wg.x) * WG_SIZE + lid.x;
+    let i0 = pair * 2u;
+    if (i0 >= params.ne) {{ return; }}
+    let si0 = params.offset_src + i0;
+    let si1 = si0 + 1u;
+    let dst_wi = (params.offset_dst + i0) / 2u;
+    var word = 0u;
+    let v0 = f16_to_f32(src[si0 / 2u], si0 % 2u) * params.scale + params.bias;
+    // Destination elements i0/i0+1 are a fresh contiguous pair; the source
+    // offset may be odd (offset view), so only the *load* uses si0 % 2.
+    word = f16_store_half(word, (params.offset_dst + i0) % 2u, v0);
+    if (i0 + 1u < params.ne) {{
+        let v1 = f16_to_f32(src[si1 / 2u], si1 % 2u) * params.scale + params.bias;
+        word = f16_store_half(word, 1u, v1);
+    }}
+    dst[dst_wi] = word;
+}}
+"#
+    ))
+}
+
+fn f16_unary_wgsl_with(prelude: &str, body: &str) -> String {
+    let helpers = f16_wgsl_helpers();
+    inject_wg_size(format!(
+        r#"{helpers}
+{prelude}
+struct Params {{
+    ne: u32,
+    offset_src: u32,
+    offset_dst: u32,
+    stride_src0: u32,
+    stride_src1: u32,
+    stride_src2: u32,
+    stride_src3: u32,
+    ne0: u32,
+    ne1: u32,
+    ne2: u32,
+    _pad0: u32,
+    _pad1: u32,
+}};
+@group(0) @binding(0) var<storage, read_write> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> params: Params;
+
+fn src_index(_i: u32) -> u32 {{
+    var i = _i;
+    let i3 = i / (params.ne2 * params.ne1 * params.ne0);
+    i = i % (params.ne2 * params.ne1 * params.ne0);
+    let i2 = i / (params.ne1 * params.ne0);
+    i = i % (params.ne1 * params.ne0);
+    let i1 = i / params.ne0;
+    let i0 = i % params.ne0;
+    return i0 * params.stride_src0 + i1 * params.stride_src1 +
+           i2 * params.stride_src2 + i3 * params.stride_src3;
+}}
+
+fn apply(x: f32) -> f32 {{
+    {body}
+}}
+
+@compute @workgroup_size(WG_SIZE)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * WG_SIZE;
+    let i0 = linear * 2u;
+    if (i0 >= params.ne) {{ return; }}
+    let e0 = params.offset_src + src_index(i0);
+    let x0 = f16_to_f32(src[e0 / 2u], e0 % 2u);
+    var word = f16_store_half(0u, (params.offset_dst + i0) % 2u, apply(x0));
+    if (i0 + 1u < params.ne) {{
+        let e1 = params.offset_src + src_index(i0 + 1u);
+        let x1 = f16_to_f32(src[e1 / 2u], e1 % 2u);
+        word = f16_store_half(word, (params.offset_dst + i0 + 1u) % 2u, apply(x1));
+    }}
+    dst[(params.offset_dst + i0) / 2u] = word;
+}}
+"#
+    ))
+}
+
+fn f16_unary_wgsl(body: &str) -> String {
+    f16_unary_wgsl_with("", body)
+}
+
+/// WGSL `apply(x)` body for each f32 unary op; mirrors `unary.wgsl` so the
+/// packed-F16 result matches the former f32-hub chain.
+fn f16_unary_body(op: &str) -> Result<String> {
+    let body = match op {
+        "abs" => "return abs(x);",
+        "ceil" => "return ceil(x);",
+        "floor" => "return floor(x);",
+        "round" => "return select(ceil(x - 0.5), floor(x + 0.5), x >= 0.0);",
+        "neg" => "return -x;",
+        "relu" => "return select(0.0, x, x > 0.0);",
+        "sign" => "return select(select(0.0, -1.0, x < 0.0), 1.0, x > 0.0);",
+        "tanh" => "return tanh(clamp(x, -9.010913, 9.010913));",
+        "exp" => "return exp(x);",
+        "log" => "return log(x);",
+        "sin" => "return sin(x);",
+        "cos" => "return cos(x);",
+        "sqrt" => "return sqrt(x);",
+        "sqr" => "return x * x;",
+        "recip" => "return 1.0 / x;",
+        "gelu" => {
+            "return 0.5 * x * (1.0 + tanh(clamp(sqrt(2.0 / 3.14159265) * \
+             (x + 0.044715 * x * x * x), -9.010913, 9.010913)));"
+        }
+        "gelu_erf" => {
+            "let erf_x = erf(x * 0.7071067811865476);\n    return 0.5 * x * (1.0 + erf_x);"
+        }
+        "silu" => "return x / (1.0 + exp(-x));",
+        "erf" => {
+            "let ax = abs(x);\n    let t = 1.0 / (1.0 + 0.3275911 * ax);\n    \
+             let poly = (((((1.061405429 * t + -1.453152027) * t + 1.421413741) * t + \
+             -0.284496736) * t + 0.254829592) * t);\n    \
+             return sign(x) * (1.0 - poly * exp(-ax * ax));"
+        }
+        other => return Err(Error::Msg(format!("wgpu f16 unary op {other} not implemented")).bt()),
+    };
+    Ok(body.to_string())
+}
+
+fn f16_clamp_wgsl() -> String {
+    let helpers = f16_wgsl_helpers();
+    inject_wg_size(format!(
+        r#"{helpers}
+struct Params {{
+    ne: u32,
+    offset_src: u32,
+    offset_dst: u32,
+    stride_src0: u32,
+    stride_src1: u32,
+    stride_src2: u32,
+    stride_src3: u32,
+    ne0: u32,
+    ne1: u32,
+    ne2: u32,
+    clamp_min: f32,
+    clamp_max: f32,
+}};
+@group(0) @binding(0) var<storage, read_write> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> params: Params;
+
+fn src_index(_i: u32) -> u32 {{
+    var i = _i;
+    let i3 = i / (params.ne2 * params.ne1 * params.ne0);
+    i = i % (params.ne2 * params.ne1 * params.ne0);
+    let i2 = i / (params.ne1 * params.ne0);
+    i = i % (params.ne1 * params.ne0);
+    let i1 = i / params.ne0;
+    let i0 = i % params.ne0;
+    return i0 * params.stride_src0 + i1 * params.stride_src1 +
+           i2 * params.stride_src2 + i3 * params.stride_src3;
+}}
+
+@compute @workgroup_size(WG_SIZE)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * WG_SIZE;
+    let i0 = linear * 2u;
+    if (i0 >= params.ne) {{ return; }}
+    let e0 = params.offset_src + src_index(i0);
+    let v0 = clamp(f16_to_f32(src[e0 / 2u], e0 % 2u), params.clamp_min, params.clamp_max);
+    var word = f16_store_half(0u, (params.offset_dst + i0) % 2u, v0);
+    if (i0 + 1u < params.ne) {{
+        let e1 = params.offset_src + src_index(i0 + 1u);
+        let v1 = clamp(f16_to_f32(src[e1 / 2u], e1 % 2u), params.clamp_min, params.clamp_max);
+        word = f16_store_half(word, (params.offset_dst + i0 + 1u) % 2u, v1);
+    }}
+    dst[(params.offset_dst + i0) / 2u] = word;
+}}
+"#
+    ))
+}
+
+fn f16_binary_shader(op: &str, immediate: bool) -> Result<candle_wgpu_kernels::ShaderSource> {
+    let kind = if immediate { 15u8 } else { 14u8 };
+    cached_shader_source(kind, op, DType::F16, || {
+        let base = f16_binary_wgsl(op)?;
+        if immediate {
+            Ok(rewrite_params_to_immediate(&base))
+        } else {
+            Ok(base)
+        }
+    })
+}
 
 fn inject_wg_size(shader: String) -> String {
     shader.replace("WG_SIZE", &WG_SIZE.to_string())
@@ -5541,8 +6433,12 @@ struct Params {{
 }};
 @group(0) @binding(0) var<storage, read_write> src: array<atomic<u32>>;
 @group(0) @binding(1) var<uniform> params: Params;
+@group(0) @binding(2) var<storage, read_write> dst: array<atomic<u32>>;
 fn load_elem(i: u32) -> f32 {{
     return bf16_to_f32(atomicLoad(&src[i / 2u]), i % 2u);
+}}
+fn load_dst_elem(i: u32) -> f32 {{
+    return bf16_to_f32(atomicLoad(&dst[i / 2u]), i % 2u);
 }}
 // Elements are packed two-per-u32. For ODD row length the last element of a row
 // shares its u32 word with the FIRST element of the next row, and those rows are
@@ -5559,11 +6455,11 @@ fn store_pair(i0: u32, v0: f32, v1: f32, has_v1: bool) {{
     let sh0 = h0 * 16u;
     // keep the SIBLING half: half==0 owns the low bits -> keep high (0xffff0000).
     let keep0 = select(0x0000ffffu, 0xffff0000u, h0 == 0u);
-    var w = atomicLoad(&src[wi]);
+    var w = atomicLoad(&dst[wi]);
     loop {{
         let old = w;
         let desired = (old & keep0) | (p0 << sh0);
-        let res = atomicCompareExchangeWeak(&src[wi], old, desired);
+        let res = atomicCompareExchangeWeak(&dst[wi], old, desired);
         if res.exchanged {{ break; }}
         w = res.old_value;
     }}
@@ -5573,11 +6469,11 @@ fn store_pair(i0: u32, v0: f32, v1: f32, has_v1: bool) {{
         let p1 = bf16_bits(v1);
         let sh1 = h1 * 16u;
         let keep1 = select(0x0000ffffu, 0xffff0000u, h1 == 0u);
-        var w1 = atomicLoad(&src[wi1]);
+        var w1 = atomicLoad(&dst[wi1]);
         loop {{
             let old = w1;
             let desired = (old & keep1) | (p1 << sh1);
-            let res = atomicCompareExchangeWeak(&src[wi1], old, desired);
+            let res = atomicCompareExchangeWeak(&dst[wi1], old, desired);
             if res.exchanged {{ break; }}
             w1 = res.old_value;
         }}
@@ -5597,6 +6493,7 @@ fn main(
     let i2 = i / params.ne1;
     let i1 = i % params.ne1;
     let i_row = params.offset_src0 + i3 * params.stride_src03 + i2 * params.stride_src02 + i1 * params.stride_src01;
+    let i_dst_row = params.offset_dst + i3 * params.stride_dst3 + i2 * params.stride_dst2 + i1 * params.stride_dst1;
     let elems = (params.ne0 + WG_SIZE * 2u - 1u) / (WG_SIZE * 2u);
     var cache: array<f32, CACHE_SIZE>;
     var max_val = -1e30f;
@@ -5640,7 +6537,7 @@ fn main(
             cache[col] = ex0;
             if (has_v1) {{ cache[col + 1u] = ex1; }}
         }} else {{
-            store_pair(i0, ex0, ex1, has_v1);
+            store_pair(i_dst_row + col, ex0, ex1, has_v1);
         }}
         col += WG_SIZE * 2u;
     }}
@@ -5656,14 +6553,14 @@ fn main(
     col = lid.x * 2u;
     for (var j: u32 = 0u; j < elems; j++) {{
         if (col >= params.ne0) {{ break; }}
-        let i0 = i_row + col;
+        let id0 = i_dst_row + col;
         let has_v1 = col + 1u < params.ne0;
-        let out0 = select(load_elem(i0), cache[col], col < CACHE_SIZE) * sum_recip;
+        let out0 = select(load_dst_elem(id0), cache[col], col < CACHE_SIZE) * sum_recip;
         var out1 = 0.0f;
         if (has_v1) {{
-            out1 = select(load_elem(i0 + 1u), cache[col + 1u], col + 1u < CACHE_SIZE) * sum_recip;
+            out1 = select(load_dst_elem(id0 + 1u), cache[col + 1u], col + 1u < CACHE_SIZE) * sum_recip;
         }}
-        store_pair(i0, out0, out1, has_v1);
+        store_pair(id0, out0, out1, has_v1);
         col += WG_SIZE * 2u;
     }}
 }}
@@ -5801,7 +6698,8 @@ fn main(
     let dst_wi = (params.offset_dst + i0) / 2u;
     var word = 0u;
     let v0 = bf16_to_f32(src[si0 / 2u], si0 % 2u) * params.scale + params.bias;
-    word = bf16_store_half(word, si0 % 2u, v0);
+    // See f16_scale_shader: destination pair is contiguous, source may be odd.
+    word = bf16_store_half(word, (params.offset_dst + i0) % 2u, v0);
     if (i0 + 1u < params.ne) {{
         let v1 = bf16_to_f32(src[si1 / 2u], si1 % 2u) * params.scale + params.bias;
         word = bf16_store_half(word, 1u, v1);
@@ -5941,15 +6839,17 @@ fn main(
     ))
 }
 
-fn custom_binary_wgsl(expr: &str, dtype: DType) -> Result<String> {
-    let (enable, data_type) = match dtype {
-        DType::F32 => ("", "f32"),
-        DType::F16 => ("enable f16;\n", "f16"),
-        _ => return Err(Error::UnsupportedDTypeForOp(dtype, "wgpu binary").bt()),
+// F32 min/max reads raw u32 words and never touches f32 registers, so
+// subnormal operands compare and select bit-exactly on every driver.
+fn f32_minmax_wgsl(op: &str) -> String {
+    let sel = if op == "maximum" {
+        "nan_first_f32_bits_max"
+    } else {
+        "nan_first_f32_bits_min"
     };
-    Ok(format!(
+    format!(
         r#"
-{enable}
+{NAN_FIRST_F32_BITS_WGSL_HELPERS}
 struct Params {{
     ne: u32,
     offset_src0: u32,
@@ -5973,9 +6873,9 @@ struct Params {{
     _pad0: u32,
 }};
 
-@group(0) @binding(0) var<storage, read_write> src0: array<{data_type}>;
-@group(0) @binding(1) var<storage, read_write> src1: array<{data_type}>;
-@group(0) @binding(2) var<storage, read_write> dst: array<{data_type}>;
+@group(0) @binding(0) var<storage, read_write> src0: array<u32>;
+@group(0) @binding(1) var<storage, read_write> src1: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
 @group(0) @binding(3) var<uniform> params: Params;
 
 fn src0_index(_i: u32) -> u32 {{
@@ -6007,14 +6907,18 @@ fn src1_index(_i: u32) -> u32 {{
 }}
 
 @compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= params.ne) {{ return; }}
-    let a = src0[params.offset_src0 + src0_index(gid.x)];
-    let b = src1[params.offset_src1 + src1_index(gid.x)];
-    dst[params.offset_dst + gid.x] = {expr};
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    if (linear >= params.ne) {{ return; }}
+    let a = src0[params.offset_src0 + src0_index(linear)];
+    let b = src1[params.offset_src1 + src1_index(linear)];
+    dst[params.offset_dst + linear] = {sel}(a, b);
 }}
 "#
-    ))
+    )
 }
 
 fn wgpu_scalar_type(dtype: DType) -> Result<&'static str> {
@@ -6027,7 +6931,7 @@ fn wgpu_scalar_type(dtype: DType) -> Result<&'static str> {
     }
 }
 
-fn custom_cmp_wgsl(op: CmpOp, dtype: DType) -> Result<String> {
+fn custom_cmp_wgsl(op: CmpOp, dtype: DType, f16_packed: bool) -> Result<String> {
     // U8 and I64 have no native WGSL scalar: U8 elements live as packed bytes
     // in u32 words, I64 elements as lo/hi u32 word pairs (two's complement).
     let (ty, load) = match dtype {
@@ -6047,6 +6951,20 @@ fn custom_cmp_wgsl(op: CmpOp, dtype: DType) -> Result<String> {
         let ub = (src1[eb / 2u] >> (16u * (eb % 2u))) & 0xffffu;
         let b = select(i32(ub), i32(ub) - 65536, (ub & 0x8000u) != 0u);"#,
         ),
+        DType::BF16 => (
+            "u32",
+            r#"let ea = params.offset_src0 + src0_index(idx);
+        let a = bf16_to_f32(src0[ea / 2u], ea % 2u);
+        let eb = params.offset_src1 + src1_index(idx);
+        let b = bf16_to_f32(src1[eb / 2u], eb % 2u);"#,
+        ),
+        DType::F16 if f16_packed => (
+            "u32",
+            r#"let ea = params.offset_src0 + src0_index(idx);
+        let a = f16_to_f32(src0[ea / 2u], ea % 2u);
+        let eb = params.offset_src1 + src1_index(idx);
+        let b = f16_to_f32(src1[eb / 2u], eb % 2u);"#,
+        ),
         DType::I64 => (
             "u32",
             r#"let ea = params.offset_src0 + src0_index(idx);
@@ -6062,10 +6980,11 @@ fn custom_cmp_wgsl(op: CmpOp, dtype: DType) -> Result<String> {
         let b = src1[params.offset_src1 + src1_index(idx)];"#,
         ),
     };
-    let prelude = if dtype == DType::F16 {
-        "enable f16;\n"
-    } else {
-        ""
+    let prelude = match dtype {
+        DType::F16 if !f16_packed => "enable f16;\n",
+        DType::F16 => F16_DECODE_WGSL_HELPER,
+        DType::BF16 => BF16_WGSL_HELPERS,
+        _ => "",
     };
     let pred = if dtype == DType::I64 {
         match op {
@@ -6145,10 +7064,14 @@ fn src1_index(_i: u32) -> u32 {{
 }}
 
 @compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
     let packed_words = (params.ne + 3u) / 4u;
-    if (gid.x >= packed_words) {{ return; }}
-    let base = gid.x * 4u;
+    if (linear >= packed_words) {{ return; }}
+    let base = linear * 4u;
     var out_word: u32 = 0u;
     for (var lane: u32 = 0u; lane < 4u; lane = lane + 1u) {{
         let idx = base + lane;
@@ -6157,21 +7080,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let value = select(0u, 1u, {pred});
         out_word = out_word | (value << (lane * 8u));
     }}
-    dst[params.offset_dst + gid.x] = out_word;
+    dst[params.offset_dst + linear] = out_word;
 }}
 "#
     ))
 }
 
-fn custom_where_u8_wgsl(dtype: DType) -> Result<String> {
+fn custom_where_u8_wgsl(dtype: DType, f16_packed: bool) -> Result<String> {
     // U8 and I64 values have no native WGSL scalar; the value buffers are
     // u32 words (U8: four packed bytes per word, I64: lo/hi pair per element)
     // so element selection must address sub-word lanes explicitly.
     let standard_main = format!(
         r#"@compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= params.ne) {{ return; }}
-    let logical_idx = params.base + gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    if (linear >= params.ne) {{ return; }}
+    let logical_idx = params.base + linear;
     let coords = decompose_idx(logical_idx);
     let pred = cond_is_true(params.offset_cond + cond_index(coords));
     let t = on_true[params.offset_true + true_index(coords)];
@@ -6181,9 +7108,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     );
     let u8_main = format!(
         r#"@compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let lane0 = params.base + gid.x * 4u;
-    if (gid.x * 4u >= params.ne) {{ return; }}
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    let lane0 = params.base + linear * 4u;
+    if (linear * 4u >= params.ne) {{ return; }}
     var out_word: u32 = 0u;
     for (var lane: u32 = 0u; lane < 4u; lane = lane + 1u) {{
         let logical_idx = lane0 + lane;
@@ -6197,14 +7128,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let b = select(f_b, t_b, pred);
         out_word = out_word | (b << (8u * lane));
     }}
-    dst[params.offset_dst / 4u + gid.x] = out_word;
+    dst[params.offset_dst / 4u + linear] = out_word;
 }}"#
     );
     let i64_main = format!(
         r#"@compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= params.ne) {{ return; }}
-    let logical_idx = params.base + gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    if (linear >= params.ne) {{ return; }}
+    let logical_idx = params.base + linear;
     let coords = decompose_idx(logical_idx);
     let pred = cond_is_true(params.offset_cond + cond_index(coords));
     let t_idx = params.offset_true + true_index(coords);
@@ -6218,9 +7153,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     );
     let i16_main = format!(
         r#"@compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let lane0 = params.base + gid.x * 2u;
-    if (gid.x * 2u >= params.ne) {{ return; }}
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    let lane0 = params.base + linear * 2u;
+    if (linear * 2u >= params.ne) {{ return; }}
     var out_word: u32 = 0u;
     for (var lane: u32 = 0u; lane < 2u; lane = lane + 1u) {{
         let logical_idx = lane0 + lane;
@@ -6234,18 +7173,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let b = select(f_b, t_b, pred);
         out_word = out_word | (b << (16u * lane));
     }}
-    dst[params.offset_dst / 2u + gid.x] = out_word;
+    dst[params.offset_dst / 2u + linear] = out_word;
 }}"#
     );
     let (ty, main) = match dtype {
         DType::U8 => ("u32", u8_main),
         // BF16 has the same 16-bit layout as I16: the selection is done on
         // raw bit patterns (u32 pairs), so no decode/encode pass is needed.
+        // Packed-emulated F16 (no SHADER_F16) uses the same raw-bit select.
         DType::I16 | DType::BF16 => ("u32", i16_main),
+        DType::F16 if f16_packed => ("u32", i16_main),
         DType::I64 => ("u32", i64_main),
         _ => (wgpu_scalar_type(dtype)?, standard_main),
     };
-    let prelude = if dtype == DType::F16 {
+    let prelude = if dtype == DType::F16 && !f16_packed {
         "enable f16;\n"
     } else {
         ""
@@ -6320,7 +7261,184 @@ fn cond_is_true(idx: u32) -> bool {{
 }
 
 fn custom_unary_wgsl(expr: &str) -> String {
-    custom_unary_wgsl_body(&format!("dst[params.offset_dst + gid.x] = {expr};"))
+    custom_unary_wgsl_body(&format!("dst[params.offset_dst + linear] = {expr};"))
+}
+
+/// Format an f32 as a WGSL literal. Finite values use Rust's shortest
+/// round-trip decimal; non-finite values use a bitcast so `inf`/`NaN` never
+/// leak into WGSL source text.
+fn wgsl_f32_const(v: f32) -> String {
+    if v.is_finite() {
+        format!("{v:?}")
+    } else {
+        format!("bitcast<f32>(0x{:08x}u)", v.to_bits())
+    }
+}
+
+/// F16 variant of the custom unary shader: storage is `array<f16>` and the
+/// expression is evaluated in f32 (same numerics as the former f32 hub), then
+/// converted back to f16 on store.
+fn custom_unary_f16_wgsl(expr: &str) -> String {
+    format!(
+        r#"enable f16;
+struct Params {{
+    ne: u32,
+    offset_src: u32,
+    offset_dst: u32,
+    stride_src0: u32,
+    stride_src1: u32,
+    stride_src2: u32,
+    stride_src3: u32,
+    ne0: u32,
+    ne1: u32,
+    ne2: u32,
+    _pad0: u32,
+    _pad1: u32,
+}};
+@group(0) @binding(0) var<storage, read_write> src: array<f16>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f16>;
+@group(0) @binding(2) var<uniform> params: Params;
+@compute @workgroup_size({WG_SIZE})
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    if (linear >= params.ne) {{ return; }}
+    var i = linear;
+    let i3 = i / (params.ne2 * params.ne1 * params.ne0);
+    i = i % (params.ne2 * params.ne1 * params.ne0);
+    let i2 = i / (params.ne1 * params.ne0);
+    i = i % (params.ne1 * params.ne0);
+    let i1 = i / params.ne0;
+    let i0 = i % params.ne0;
+    let src_idx = i0 * params.stride_src0 + i1 * params.stride_src1 +
+                  i2 * params.stride_src2 + i3 * params.stride_src3;
+    let x = f32(src[params.offset_src + src_idx]);
+    dst[params.offset_dst + linear] = f16({expr});
+}}
+"#
+    )
+}
+
+/// Packed-u32 BF16 unary op. One thread per pair of elements: decode each
+/// half to f32, evaluate `expr` in f32 (identical to the former f32 hub), and
+/// RNE-encode back to bf16. Params mirror `UnaryParams` exactly; `offset_dst`
+/// must be even (always 0 from `run_unary_like_work`).
+fn bf16_unary_wgsl(expr: &str) -> String {
+    inject_wg_size(format!(
+        r#"{BF16_WGSL_HELPERS}
+struct Params {{
+    ne: u32,
+    offset_src: u32,
+    offset_dst: u32,
+    stride_src0: u32,
+    stride_src1: u32,
+    stride_src2: u32,
+    stride_src3: u32,
+    ne0: u32,
+    ne1: u32,
+    ne2: u32,
+    _pad0: u32,
+    _pad1: u32,
+}};
+@group(0) @binding(0) var<storage, read_write> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> params: Params;
+
+fn src_index(_i: u32) -> u32 {{
+    var i = _i;
+    let i3 = i / (params.ne2 * params.ne1 * params.ne0);
+    i = i % (params.ne2 * params.ne1 * params.ne0);
+    let i2 = i / (params.ne1 * params.ne0);
+    i = i % (params.ne1 * params.ne0);
+    let i1 = i / params.ne0;
+    let i0 = i % params.ne0;
+    return i0 * params.stride_src0 + i1 * params.stride_src1 +
+           i2 * params.stride_src2 + i3 * params.stride_src3;
+}}
+
+fn apply(x: f32) -> f32 {{
+    return {expr};
+}}
+
+@compute @workgroup_size(WG_SIZE)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * WG_SIZE;
+    let i0 = linear * 2u;
+    if (i0 >= params.ne) {{ return; }}
+    let e0 = params.offset_src + src_index(i0);
+    let x0 = bf16_to_f32(src[e0 / 2u], e0 % 2u);
+    var word = bf16_store_half(0u, (params.offset_dst + i0) % 2u, apply(x0));
+    if (i0 + 1u < params.ne) {{
+        let e1 = params.offset_src + src_index(i0 + 1u);
+        let x1 = bf16_to_f32(src[e1 / 2u], e1 % 2u);
+        word = bf16_store_half(word, (params.offset_dst + i0 + 1u) % 2u, apply(x1));
+    }}
+    dst[(params.offset_dst + i0) / 2u] = word;
+}}
+"#
+    ))
+}
+
+/// Packed-u32 BF16 clamp. Params mirror `ClampParams` exactly; `offset_dst`
+/// must be even (always 0 from `run_clamp`).
+fn bf16_clamp_wgsl() -> String {
+    inject_wg_size(format!(
+        r#"{BF16_WGSL_HELPERS}
+struct Params {{
+    ne: u32,
+    offset_src: u32,
+    offset_dst: u32,
+    stride_src0: u32,
+    stride_src1: u32,
+    stride_src2: u32,
+    stride_src3: u32,
+    ne0: u32,
+    ne1: u32,
+    ne2: u32,
+    clamp_min: f32,
+    clamp_max: f32,
+}};
+@group(0) @binding(0) var<storage, read_write> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> params: Params;
+
+fn src_index(_i: u32) -> u32 {{
+    var i = _i;
+    let i3 = i / (params.ne2 * params.ne1 * params.ne0);
+    i = i % (params.ne2 * params.ne1 * params.ne0);
+    let i2 = i / (params.ne1 * params.ne0);
+    i = i % (params.ne1 * params.ne0);
+    let i1 = i / params.ne0;
+    let i0 = i % params.ne0;
+    return i0 * params.stride_src0 + i1 * params.stride_src1 +
+           i2 * params.stride_src2 + i3 * params.stride_src3;
+}}
+
+@compute @workgroup_size(WG_SIZE)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * WG_SIZE;
+    let i0 = linear * 2u;
+    if (i0 >= params.ne) {{ return; }}
+    let e0 = params.offset_src + src_index(i0);
+    let v0 = clamp(bf16_to_f32(src[e0 / 2u], e0 % 2u), params.clamp_min, params.clamp_max);
+    var word = bf16_store_half(0u, (params.offset_dst + i0) % 2u, v0);
+    if (i0 + 1u < params.ne) {{
+        let e1 = params.offset_src + src_index(i0 + 1u);
+        let v1 = clamp(bf16_to_f32(src[e1 / 2u], e1 % 2u), params.clamp_min, params.clamp_max);
+        word = bf16_store_half(word, (params.offset_dst + i0 + 1u) % 2u, v1);
+    }}
+    dst[(params.offset_dst + i0) / 2u] = word;
+}}
+"#
+    ))
 }
 
 fn custom_unary_wgsl_body(body: &str) -> String {
@@ -6344,9 +7462,13 @@ struct Params {{
 @group(0) @binding(1) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(2) var<uniform> params: Params;
 @compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= params.ne) {{ return; }}
-    var i = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    if (linear >= params.ne) {{ return; }}
+    var i = linear;
     let i3 = i / (params.ne2 * params.ne1 * params.ne0);
     i = i % (params.ne2 * params.ne1 * params.ne0);
     let i2 = i / (params.ne1 * params.ne0);
@@ -6416,18 +7538,26 @@ struct Params {
     let main = match dtype {
         DType::I32 => format!(
             r#"@compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= params.ne) {{ return; }}
-    let e = params.offset_src + src_index(gid.x);
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    if (linear >= params.ne) {{ return; }}
+    let e = params.offset_src + src_index(linear);
     let x = bitcast<i32>(src[e]);
     let r = {expr};
-    dst[params.offset_dst + gid.x] = bitcast<u32>(r);
+    dst[params.offset_dst + linear] = bitcast<u32>(r);
 }}"#
         ),
         DType::I16 => format!(
             r#"@compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let base = gid.x * 2u;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    let base = linear * 2u;
     if (base >= params.ne) {{ return; }}
     var w: u32 = 0u;
     for (var lane: u32 = 0u; lane < 2u; lane = lane + 1u) {{
@@ -6439,7 +7569,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let r = {expr};
         w = w | ((u32(r) & 0xffffu) << (16u * lane));
     }}
-    dst[params.offset_dst / 2u + gid.x] = w;
+    dst[params.offset_dst / 2u + linear] = w;
 }}"#
         ),
         _ => return Err(Error::UnsupportedDTypeForOp(dtype, "wgpu int unary").bt()),
@@ -6452,7 +7582,7 @@ fn erf_unary_wgsl() -> String {
         r#"let ax = abs(x);
     let t = 1.0 / (1.0 + 0.3275911 * ax);
   let poly = (((((1.061405429 * t + -1.453152027) * t + 1.421413741) * t + -0.284496736) * t + 0.254829592) * t);
-    dst[params.offset_dst + gid.x] = sign(x) * (1.0 - poly * exp(-ax * ax));"#,
+    dst[params.offset_dst + linear] = sign(x) * (1.0 - poly * exp(-ax * ax));"#,
     )
 }
 
@@ -6526,10 +7656,7 @@ fn uniform_binding_dyn<'a>(
 /// holds strong refs) until LRU eviction, so huge attention-score matrices
 /// must NOT be cached — allocate those bind groups per dispatch instead.
 fn bindings_exceed_cache_bytes(bindings: &[wgpu::BindGroupEntry<'_>]) -> bool {
-    let max = std::env::var("CANDLE_WGPU_BG_CACHE_MAX_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(16 * 1024 * 1024);
+    let max = wgpu_bg_cache_max_bytes();
     let total: u64 = bindings
         .iter()
         .filter_map(|e| match &e.resource {
@@ -6631,6 +7758,82 @@ fn storage_layout_binding<'a>(
     )
 }
 
+/// Split an element start offset into the largest storage-binding-aligned byte
+/// base at or below it and the element residual the shader must add to its
+/// element index. Lets an offset view bind a range starting at an aligned byte
+/// offset instead of materializing a copy; the residual is smaller than
+/// `min_storage_buffer_offset_alignment / elem_size`.
+fn storage_view_aligned_offset(
+    device: &WgpuDevice,
+    dtype: DType,
+    start_elem: usize,
+) -> Result<(u64, u32)> {
+    let elem_size = dtype.size_in_bytes().max(1);
+    let align = device.inner.limits.min_storage_buffer_offset_alignment as usize;
+    let offset_bytes = start_elem
+        .checked_mul(elem_size)
+        .ok_or_else(|| Error::Msg("wgpu storage view byte offset overflow".into()).bt())?;
+    if align == 0 || !align.is_multiple_of(elem_size) {
+        return Err(Error::Msg(format!(
+            "wgpu storage view alignment {align} is not a multiple of dtype element size {elem_size}"
+        ))
+        .bt());
+    }
+    let base_bytes = (offset_bytes / align) * align;
+    let residual_elems = (offset_bytes - base_bytes) / elem_size;
+    Ok((base_bytes as u64, residual_elems.try_into()?))
+}
+
+/// Bind a contiguous view `[start_elem, start_elem + num_elems)` with an
+/// aligned storage-binding base and return the element residual for the
+/// shader's existing offset uniform. Avoids materializing offset views while
+/// keeping wgpu's static binding-offset alignment rule satisfied.
+fn storage_view_binding_with_offset<'a>(
+    device: &WgpuDevice,
+    binding: u32,
+    buffer: &'a wgpu::Buffer,
+    dtype: DType,
+    start_elem: usize,
+    num_elems: usize,
+) -> Result<(wgpu::BindGroupEntry<'a>, u32)> {
+    if num_elems == 0 {
+        return Ok((
+            buffer_binding_range(binding, buffer, 0, buffer.size().max(1))?,
+            0,
+        ));
+    }
+    let elem_size = dtype.size_in_bytes().max(1);
+    let (base_bytes, residual_elems) = storage_view_aligned_offset(device, dtype, start_elem)?;
+    let span_elems = (residual_elems as usize)
+        .checked_add(num_elems)
+        .ok_or_else(|| Error::Msg("wgpu storage view element span overflow".into()).bt())?;
+    let span_bytes = span_elems
+        .checked_mul(elem_size)
+        .ok_or_else(|| Error::Msg("wgpu storage view byte span overflow".into()).bt())?;
+    let align_bytes = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+    let mut size_bytes = span_bytes.next_multiple_of(align_bytes);
+    let available = buffer.size().saturating_sub(base_bytes) as usize;
+    if size_bytes > available {
+        let aligned_available = available - (available % align_bytes);
+        if aligned_available < span_bytes {
+            return Err(Error::Msg(format!(
+                "wgpu storage view binding exceeds buffer (base={base_bytes}, need={span_bytes}, available={available})"
+            ))
+            .bt());
+        }
+        size_bytes = aligned_available;
+    }
+    let max = device.inner.limits.max_storage_buffer_binding_size as usize;
+    if size_bytes > max {
+        return Err(Error::Msg(format!(
+            "wgpu storage view binding size {size_bytes} exceeds max {max}"
+        ))
+        .bt());
+    }
+    let entry = buffer_binding_range(binding, buffer, base_bytes, size_bytes as u64)?;
+    Ok((entry, residual_elems))
+}
+
 fn layout_binding_bytes(storage: &WgpuStorage, layout: &Layout) -> usize {
     let elem_size = storage.dtype.size_in_bytes().max(1);
     let start = layout.start_offset();
@@ -6699,10 +7902,401 @@ fn f32_to_f16_bits(x: u32) -> u32 {
 }
 "#;
 
+/// Exact round-to-nearest-even `i64 -> f32` from the lo/hi `u32` word pair.
+/// Mirrors Rust's `i64 as f32` for every input, including `i64::MIN/MAX`.
+const I64_TO_F32_WGSL_HELPER: &str = r#"
+fn i64_highest_bit(v: u32) -> u32 {
+    var x = v;
+    var r = 0u;
+    if ((x & 0xffff0000u) != 0u) { r += 16u; x = x >> 16u; }
+    if ((x & 0x0000ff00u) != 0u) { r += 8u; x = x >> 8u; }
+    if ((x & 0x000000f0u) != 0u) { r += 4u; x = x >> 4u; }
+    if ((x & 0x0000000cu) != 0u) { r += 2u; x = x >> 2u; }
+    if ((x & 0x00000002u) != 0u) { r += 1u; }
+    return r;
+}
+fn i64_to_f32(lo: u32, hi: u32) -> f32 {
+    let neg = (hi & 0x80000000u) != 0u;
+    var mlo = lo;
+    var mhi = hi;
+    if (neg) {
+        mlo = ~mlo + 1u;
+        mhi = ~mhi + select(0u, 1u, mlo == 0u);
+    }
+    if (mhi == 0u && mlo == 0u) {
+        return 0.0;
+    }
+    var p: u32;
+    if (mhi != 0u) {
+        p = 32u + i64_highest_bit(mhi);
+    } else {
+        p = i64_highest_bit(mlo);
+    }
+    var sig: u32;
+    var round_bit = false;
+    var sticky = false;
+    if (p <= 23u) {
+        sig = mlo << (23u - p);
+    } else {
+        let shift = p - 23u;
+        if (shift < 32u) {
+            sig = (mhi << (32u - shift)) | (mlo >> shift);
+            round_bit = ((mlo >> (shift - 1u)) & 1u) != 0u;
+            sticky = (mlo & ((1u << (shift - 1u)) - 1u)) != 0u;
+        } else {
+            let s = shift - 32u;
+            sig = mhi >> s;
+            if (s == 0u) {
+                round_bit = (mlo & 0x80000000u) != 0u;
+                sticky = (mlo & 0x7fffffffu) != 0u;
+            } else {
+                round_bit = ((mhi >> (s - 1u)) & 1u) != 0u;
+                sticky = ((mhi & ((1u << (s - 1u)) - 1u)) != 0u) || (mlo != 0u);
+            }
+        }
+    }
+    var e = p;
+    if (round_bit && (sticky || ((sig & 1u) != 0u))) {
+        sig = sig + 1u;
+        if (sig == (1u << 24u)) {
+            sig = 1u << 23u;
+            e = e + 1u;
+        }
+    }
+    let bits = select(0u, 0x80000000u, neg) | ((e + 127u) << 23u) | (sig & 0x7fffffu);
+    return bitcast<f32>(bits);
+}
+"#;
+
+/// Rust `as` float -> integer conversions: truncate toward zero, saturate at
+/// the destination bounds, NaN -> 0. WGSL/driver built-in conversions do not
+/// guarantee the saturating bound (they clamp to the largest f32-representable
+/// integer or produce the minimum on NaN), so all float -> int cast paths use
+/// these helpers.
+const FLOAT_TO_INT_SAT_WGSL_HELPERS: &str = r#"
+fn f32_is_nan(v: f32) -> bool {
+    return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u;
+}
+fn f32_to_u8_sat(v: f32) -> u32 {
+    if (f32_is_nan(v)) { return 0u; }
+    if (v <= 0.0) { return 0u; }
+    if (v >= 255.0) { return 255u; }
+    return u32(trunc(v));
+}
+fn f32_to_i16_sat(v: f32) -> i32 {
+    if (f32_is_nan(v)) { return 0; }
+    if (v >= 32767.0) { return 32767; }
+    if (v <= -32768.0) { return -32768; }
+    return i32(trunc(v));
+}
+fn f32_to_i32_sat(v: f32) -> i32 {
+    if (f32_is_nan(v)) { return 0; }
+    if (v >= 2147483648.0) { return 2147483647; }
+    if (v <= -2147483648.0) { return -2147483648; }
+    return i32(trunc(v));
+}
+fn f32_to_u32_sat(v: f32) -> u32 {
+    if (f32_is_nan(v)) { return 0u; }
+    if (v <= 0.0) { return 0u; }
+    if (v >= 4294967296.0) { return 4294967295u; }
+    return u32(trunc(v));
+}
+fn f32_to_i64_words(v: f32) -> vec2<u32> {
+    if (f32_is_nan(v)) { return vec2<u32>(0u, 0u); }
+    if (v >= 9223372036854775808.0) { return vec2<u32>(0xffffffffu, 0x7fffffffu); }
+    if (v <= -9223372036854775808.0) { return vec2<u32>(0u, 0x80000000u); }
+    let neg = v < 0.0;
+    let a = abs(trunc(v));
+    let hi_f = floor(a / 4294967296.0);
+    let lo_f = a - hi_f * 4294967296.0;
+    var out_hi = u32(hi_f);
+    var out_lo = u32(lo_f);
+    if (neg) {
+        out_lo = ~out_lo;
+        out_hi = ~out_hi;
+        if (out_lo == 0xffffffffu) {
+            out_lo = 0u;
+            out_hi = out_hi + 1u;
+        } else {
+            out_lo = out_lo + 1u;
+        }
+    }
+    return vec2<u32>(out_lo, out_hi);
+}
+"#;
+
+/// Build the WGSL for `run_emulated_cast` (dtypes WGSL cannot express
+/// directly: `U8` packed 4-per-word, `I16`/`BF16`/`F16` packed 2-per-word,
+/// `I64` as a lo/hi word pair). Kept free of device state so the generated
+/// source can be unit-tested.
+fn emulated_cast_wgsl(src: DType, dst: DType) -> Result<String> {
+    let src_is_float = matches!(src, DType::F32 | DType::F16 | DType::BF16);
+    let dst_is_float = matches!(dst, DType::F32 | DType::F16 | DType::BF16);
+    // `v` is only consumed by float destinations and by float-source -> int
+    // destinations; skip the exact i64 -> f32 conversion for integer targets.
+    let need_v = dst_is_float || src_is_float;
+    let load = match src {
+        DType::F32 => {
+            "let sidx = params.offset_src + i; let v = bitcast<f32>(src[sidx]); let lo = 0u; let hi = 0u;"
+        }
+        DType::F16 => {
+            "let sidx = params.offset_src + i; let v = unpack2x16float(src[sidx / 2u])[sidx % 2u]; let lo = 0u; let hi = 0u;"
+        }
+        DType::BF16 => {
+            "let sidx = params.offset_src + i; let v = bitcast<f32>(((src[sidx / 2u] >> (16u * (sidx % 2u))) & 0xffffu) << 16u); let lo = 0u; let hi = 0u;"
+        }
+        DType::U8 => {
+            "let sidx = params.offset_src + i; let b = (src[sidx / 4u] >> (8u * (sidx % 4u))) & 0xffu; let v = f32(b); let lo = b; let hi = 0u;"
+        }
+        DType::U32 => {
+            "let sidx = params.offset_src + i; let sw = src[sidx]; let v = f32(sw); let lo = sw; let hi = 0u;"
+        }
+        DType::I32 => {
+            "let sidx = params.offset_src + i; let sw = bitcast<i32>(src[sidx]); let v = f32(sw); let lo = src[sidx]; let hi = select(0u, 0xffffffffu, sw < 0);"
+        }
+        DType::I64 => {
+            if need_v {
+                "let sidx = params.offset_src + i; let lo = src[2u * sidx]; let hi = src[2u * sidx + 1u]; let v = i64_to_f32(lo, hi);"
+            } else {
+                "let sidx = params.offset_src + i; let lo = src[2u * sidx]; let hi = src[2u * sidx + 1u]; let v = 0.0;"
+            }
+        }
+        DType::I16 => {
+            // Sign-extend the lane into a 32-bit word: `lo`/`hi` then carry the
+            // Rust `as` results for U32/I64/U8/I16 and the exact f32 value.
+            "let sidx = params.offset_src + i; let u = (src[sidx / 2u] >> (16u * (sidx % 2u))) & 0xffffu; let sw = select(i32(u), i32(u) - 65536, (u & 0x8000u) != 0u); let v = f32(sw); let lo = bitcast<u32>(sw); let hi = select(0u, 0xffffffffu, sw < 0);"
+        }
+        other => return Err(Error::UnsupportedDTypeForOp(other, "wgpu emulated cast").bt()),
+    };
+    // Destination conversion snippets. Integer targets take direct low-word
+    // paths for integer sources and saturating helpers for float sources.
+    let conv_u8 = if src_is_float {
+        "f32_to_u8_sat(v)"
+    } else {
+        "lo & 0xffu"
+    };
+    let conv_u32 = if src_is_float {
+        "f32_to_u32_sat(v)"
+    } else {
+        "lo"
+    };
+    let conv_i32 = if src_is_float {
+        "f32_to_i32_sat(v)"
+    } else {
+        "bitcast<i32>(lo)"
+    };
+    let conv_i16 = if src_is_float {
+        "bitcast<u32>(f32_to_i16_sat(v))"
+    } else {
+        "lo"
+    };
+    let body = match dst {
+        DType::U8 => format!(
+            r#"
+    if (gid.x >= params.chunk_wi) {{ return; }}
+    let wi = params.wg_base + gid.x;
+    let base = wi * 4u;
+    if (base >= params.ne) {{ return; }}
+    var w: u32 = 0u;
+    for (var k: u32 = 0u; k < 4u; k++) {{
+        let i = base + k;
+        if (i < params.ne) {{
+            {load}
+            let out_b = {conv_u8};
+            w |= (out_b & 0xffu) << (8u * k);
+        }}
+    }}
+    dst[wi] = w;
+"#
+        ),
+        DType::F16 => format!(
+            r#"
+    if (gid.x >= params.chunk_wi) {{ return; }}
+    let wi = params.wg_base + gid.x;
+    let base = wi * 2u;
+    if (base >= params.ne) {{ return; }}
+    var v0: f32 = 0.0;
+    var v1: f32 = 0.0;
+    {{
+        let i = base;
+        {load}
+        v0 = v;
+    }}
+    if (base + 1u < params.ne) {{
+        let i = base + 1u;
+        {load}
+        v1 = v;
+    }}
+    let b0 = f32_to_f16_bits(bitcast<u32>(v0));
+    let b1 = f32_to_f16_bits(bitcast<u32>(v1));
+    dst[wi] = b0 | (b1 << 16u);
+"#
+        ),
+        DType::BF16 => format!(
+            r#"
+    if (gid.x >= params.chunk_wi) {{ return; }}
+    let wi = params.wg_base + gid.x;
+    let base = wi * 2u;
+    if (base >= params.ne) {{ return; }}
+    var w: u32 = 0u;
+    {{
+        let i = base;
+        {load}
+        let bf = bf16_bits(v);
+        w = w | bf;
+    }}
+    if (base + 1u < params.ne) {{
+        let i = base + 1u;
+        {load}
+        let bf = bf16_bits(v);
+        w = w | (bf << 16u);
+    }}
+    dst[wi] = w;
+"#
+        ),
+        DType::F32 => format!(
+            r#"
+    if (gid.x >= params.chunk_wi) {{ return; }}
+    let i = params.wg_base + gid.x;
+    if (i >= params.ne) {{ return; }}
+    {load}
+    dst[i] = bitcast<u32>(v);
+"#
+        ),
+        DType::U32 => format!(
+            r#"
+    if (gid.x >= params.chunk_wi) {{ return; }}
+    let i = params.wg_base + gid.x;
+    if (i >= params.ne) {{ return; }}
+    {load}
+    dst[i] = {conv_u32};
+"#
+        ),
+        DType::I64 => {
+            let split = if src_is_float {
+                r#"
+    let iw = f32_to_i64_words(v);
+    dst[2u * i] = iw.x;
+    dst[2u * i + 1u] = iw.y;
+"#
+            } else {
+                r#"
+    dst[2u * i] = lo;
+    dst[2u * i + 1u] = hi;
+"#
+            };
+            format!(
+                r#"
+    if (gid.x >= params.chunk_wi) {{ return; }}
+    let i = params.wg_base + gid.x;
+    if (i >= params.ne) {{ return; }}
+    {load}
+    {split}
+"#
+            )
+        }
+        DType::I16 => format!(
+            r#"
+    if (gid.x >= params.chunk_wi) {{ return; }}
+    let wi = params.wg_base + gid.x;
+    let base = wi * 2u;
+    if (base >= params.ne) {{ return; }}
+    var w: u32 = 0u;
+    {{
+        let i = base;
+        {load}
+        let lane = {conv_i16};
+        w = w | (lane & 0xffffu);
+    }}
+    if (base + 1u < params.ne) {{
+        let i = base + 1u;
+        {load}
+        let lane = {conv_i16};
+        w = w | ((lane & 0xffffu) << 16u);
+    }}
+    dst[wi] = w;
+"#
+        ),
+        DType::I32 => format!(
+            r#"
+    if (gid.x >= params.chunk_wi) {{ return; }}
+    let i = params.wg_base + gid.x;
+    if (i >= params.ne) {{ return; }}
+    {load}
+    let si = {conv_i32};
+    dst[i] = bitcast<u32>(si);
+"#
+        ),
+        other => return Err(Error::UnsupportedDTypeForOp(other, "wgpu emulated cast dst").bt()),
+    };
+    let mut dtype_helper = String::new();
+    match dst {
+        DType::F16 => dtype_helper.push_str(F32_TO_F16_WGSL_HELPER),
+        DType::BF16 => dtype_helper.push_str(BF16_WGSL_HELPERS),
+        _ => {}
+    }
+    if src == DType::I64 && need_v {
+        dtype_helper.push_str(I64_TO_F32_WGSL_HELPER);
+    }
+    if src_is_float && !dst_is_float {
+        dtype_helper.push_str(FLOAT_TO_INT_SAT_WGSL_HELPERS);
+    }
+    Ok(format!(
+        r#"
+struct Params {{
+    ne: u32,
+    wg_base: u32,
+    chunk_wi: u32,
+    offset_src: u32,
+}};
+@group(0) @binding(0) var<storage, read_write> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> params: Params;
+{dtype_helper}
+@compute @workgroup_size({WG_SIZE})
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+{body}
+}}
+"#
+    ))
+}
+
 impl WgpuStorage {
     /// Number of elements stored in this buffer (elements, not bytes).
     pub fn count(&self) -> usize {
         self.count
+    }
+
+    /// True when the device exposes `Features::SHADER_F16`, i.e. shaders that
+    /// declare `enable f16` (quantize/gather/matmul families) can run.
+    pub(crate) fn shader_f16_enabled(&self) -> bool {
+        wgpu_shader_f16_enabled(&self.device)
+    }
+
+    /// Zero-copy storage handle for a contiguous, offset-0 view over the same
+    /// GPU buffer. Returns `None` unless the view covers the whole logical
+    /// storage (`layout.shape().elem_count() == self.count`): a contiguous
+    /// prefix view (`narrow(0, 0, k)` on a larger table) shares the backing
+    /// buffer and would make whole-buffer bindings bind the full table, which
+    /// can exceed `max_storage_buffer_binding_size`. Callers fall back to a
+    /// copy producing an exact-size buffer.
+    ///
+    /// The returned handle shares the lifecycle token and is marked
+    /// non-owning for hot-ring release; whichever handle drops last returns a
+    /// hot-ring buffer to its ring.
+    fn share_contiguous(&self, layout: &Layout) -> Option<Self> {
+        debug_assert!(layout.is_contiguous() && layout.start_offset() == 0);
+        let count = layout.shape().elem_count();
+        if count != self.count {
+            return None;
+        }
+        Some(WgpuStorage {
+            buffer: self.buffer.clone(),
+            device: self.device.clone(),
+            count,
+            dtype: self.dtype,
+            lifecycle: Arc::clone(&self.lifecycle),
+        })
     }
 
     /// Async GPU→CPU download (required on `wasm32` / portable WebGPU).
@@ -6712,7 +8306,23 @@ impl WgpuStorage {
         bytes_to_cpu_storage(self.dtype, self.count, &bytes)
     }
 
-    fn run_unary_like(&self, layout: &Layout, shader: &str, label: &'static str) -> Result<Self> {
+    fn run_unary_like(
+        &self,
+        layout: &Layout,
+        shader: &candle_wgpu_kernels::ShaderSource,
+        label: &'static str,
+    ) -> Result<Self> {
+        let count = layout.shape().elem_count();
+        self.run_unary_like_work(layout, shader, count as u32, label)
+    }
+
+    fn run_unary_like_work(
+        &self,
+        layout: &Layout,
+        shader: &candle_wgpu_kernels::ShaderSource,
+        work_items: u32,
+        label: &'static str,
+    ) -> Result<Self> {
         let (dims, strides) = dims4(layout)?;
         let count = layout.shape().elem_count();
         let dst = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
@@ -6741,11 +8351,7 @@ impl WgpuStorage {
             && !label.contains("fill");
         if use_imm {
             // Immediate path: storage-only bind group + set_immediates.
-            let imm_shader = if shader.contains("var<uniform> params") {
-                rewrite_params_to_immediate(shader)
-            } else {
-                shader.to_string()
-            };
+            let imm_shader = immediate_shader_variant(shader);
             let imm_size = (param_bytes.len() as u32).next_multiple_of(4).max(16);
             let entries = [storage_entry(0, false), storage_entry(1, false)];
             let bindings = [
@@ -6756,7 +8362,7 @@ impl WgpuStorage {
                 &imm_shader,
                 &entries,
                 &bindings,
-                count as u32,
+                work_items,
                 param_bytes,
                 imm_size,
                 label,
@@ -6778,7 +8384,7 @@ impl WgpuStorage {
                 shader,
                 &entries,
                 &bindings,
-                count as u32,
+                work_items,
                 param_bytes,
                 label,
             )?;
@@ -6808,7 +8414,8 @@ impl WgpuStorage {
             DType::I16 => (count.div_ceil(2)).try_into()?,
             _ => count.try_into()?,
         };
-        let shader = custom_int_unary_wgsl(op, self.dtype)?;
+        let shader =
+            cached_shader_source(4, op, self.dtype, || custom_int_unary_wgsl(op, self.dtype))?;
         let param_bytes = any_as_bytes(&params);
         let use_imm = self
             .device
@@ -6817,11 +8424,7 @@ impl WgpuStorage {
             .contains(wgpu::Features::IMMEDIATES)
             && (param_bytes.len() as u32) <= self.device.inner.limits.max_immediate_size;
         if use_imm {
-            let imm_shader = if shader.contains("var<uniform> params") {
-                rewrite_params_to_immediate(&shader)
-            } else {
-                shader
-            };
+            let imm_shader = immediate_shader_variant(&shader);
             let imm_size = (param_bytes.len() as u32).next_multiple_of(4).max(16);
             let entries = [storage_entry(0, false), storage_entry(1, false)];
             let bindings = [
@@ -6863,13 +8466,9 @@ impl WgpuStorage {
     }
 
     fn run_scale(&self, layout: &Layout, scale: f32, bias: f32) -> Result<Self> {
-        // wgpu requires storage-binding offsets to be a multiple of the device's
-        // min_storage_buffer_offset_alignment. A strided or offset view can start
-        // at a byte offset that is not aligned, which cannot be represented as a
-        // single sub-range buffer binding. Materialize such a view into a
-        // contiguous buffer so the binding begins at offset 0 (always aligned).
-        let elem_size = self.dtype.size_in_bytes().max(1);
-        let align = self.device.inner.limits.min_storage_buffer_offset_alignment as usize;
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16) {
+            return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu scale").bt());
+        }
         // The scale/bias shader indexes a fixed 4D grid (`ne0/ne1/ne2` + 3
         // strides), so rank>4 inputs (video latents are [B,C,T,H,W]) cannot be
         // described directly. Scale is a flat elementwise op, so compact rank-5+
@@ -6880,9 +8479,11 @@ impl WgpuStorage {
             let (materialized, compact_l) = self.materialize_rank_gt4_compact(layout)?;
             return materialized.run_scale(&compact_l, scale, bias);
         }
-        let needs_materialize = !layout.is_contiguous()
-            || layout.start_offset() != 0
-            || !(layout.start_offset().saturating_mul(elem_size)).is_multiple_of(align);
+        // Contiguous offset views are addressed by the shader's offset_src
+        // uniform: the source binding is based at the aligned byte offset below
+        // the view start and the residual element offset goes into the params.
+        // Only genuinely strided layouts need materializing.
+        let needs_materialize = !layout.is_contiguous();
         if needs_materialize {
             let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
@@ -6911,8 +8512,9 @@ impl WgpuStorage {
             storage_entry(1, false),
             uniform_entry(2),
         ];
-        let dst = if self.dtype == DType::BF16 {
-            // Packed u32-pair bf16 scale (decode -> f32 math -> RNE encode):
+        let packed_f16 = self.dtype == DType::F16 && !wgpu_shader_f16_enabled(&self.device);
+        let dst = if self.dtype == DType::BF16 || packed_f16 {
+            // Packed u32-pair bf16/f16 scale (decode -> f32 math -> RNE encode):
             // one pass. The earlier in-place variant here mutated the input
             // storage and returned it, which is invalid for general callers
             // (affine must not alias its input).
@@ -6926,7 +8528,9 @@ impl WgpuStorage {
         dispatch_params.offset_src = 0;
         dispatch_params.offset_dst = 0;
         let shader = if self.dtype == DType::BF16 {
-            bf16_scale_shader()
+            cached_shader_source(5, "bf16_scale", DType::BF16, || Ok(bf16_scale_shader()))?
+        } else if packed_f16 {
+            cached_shader_source(12, "f16_scale", DType::F16, || Ok(f16_scale_shader()))?
         } else {
             let (dims, strides) = dims4(layout)?;
             dispatch_params.stride_src1 = strides[1];
@@ -6938,14 +8542,14 @@ impl WgpuStorage {
             dispatch_params.ne0 = dims[0];
             dispatch_params.ne1 = dims[1];
             dispatch_params.ne2 = dims[2];
-            candle_wgpu_kernels::scale_shader(WG_SIZE)
+            candle_wgpu_kernels::scale_shader_dtype(wgpu_kernel_dtype(self.dtype)?, WG_SIZE)
                 .ok_or_else(|| Error::Msg("wgpu shader scale.wgsl not embedded".into()).bt())?
         };
-        let elem_size = self.dtype.size_in_bytes();
+        let elem_size = self.dtype.size_in_bytes().max(1);
         let total_bytes = count * elem_size;
+        let align = self.device.inner.limits.min_storage_buffer_offset_alignment as usize;
         let max_binding_bytes = self.device.inner.limits.max_storage_buffer_binding_size as usize;
-        if layout.is_contiguous() && total_bytes > max_binding_bytes {
-            let align = self.device.inner.limits.min_storage_buffer_offset_alignment as usize;
+        if layout.is_contiguous() && total_bytes.saturating_add(align) > max_binding_bytes {
             let mut chunk_bytes_cap = max_binding_bytes;
             if chunk_bytes_cap > align {
                 chunk_bytes_cap = (chunk_bytes_cap / align) * align;
@@ -6953,16 +8557,38 @@ impl WgpuStorage {
             if chunk_bytes_cap == 0 {
                 return Err(Error::Msg("wgpu scale chunk size is zero".into()).bt());
             }
-            let start_bytes = layout.start_offset() * elem_size;
-            let mut base_bytes = 0usize;
-            while base_bytes < total_bytes {
-                let chunk_bytes = (total_bytes - base_bytes).min(chunk_bytes_cap);
-                let chunk_elems = chunk_bytes / elem_size;
+            let align_elems = (align / elem_size).max(1);
+            let mut chunk_elems_cap = (chunk_bytes_cap / elem_size).saturating_sub(align_elems);
+            if self.dtype == DType::BF16 || packed_f16 {
+                // Packed kernels write u32 pairs at an even destination element
+                // offset; keep chunk starts even so the residual stays even too.
+                chunk_elems_cap &= !1usize;
+            }
+            let chunk_elems_cap = chunk_elems_cap.max(1);
+            let mut base_elems = 0usize;
+            while base_elems < count {
+                let chunk_elems = (count - base_elems).min(chunk_elems_cap);
+                let (src_binding, src_residual) = storage_view_binding_with_offset(
+                    &self.device,
+                    0,
+                    &self.buffer,
+                    self.dtype,
+                    layout.start_offset() + base_elems,
+                    chunk_elems,
+                )?;
+                let (dst_binding, dst_residual) = storage_view_binding_with_offset(
+                    &self.device,
+                    1,
+                    &dst.buffer,
+                    self.dtype,
+                    base_elems,
+                    chunk_elems,
+                )?;
                 let mut chunk_params = dispatch_params;
-                chunk_params.offset_src = 0;
-                chunk_params.offset_dst = 0;
+                chunk_params.offset_src = src_residual;
+                chunk_params.offset_dst = dst_residual;
                 chunk_params.ne = chunk_elems.try_into()?;
-                if self.dtype != DType::BF16 {
+                if self.dtype != DType::BF16 && !packed_f16 {
                     chunk_params.stride_src1 = 0;
                     chunk_params.stride_src2 = 0;
                     chunk_params.stride_src3 = 0;
@@ -6978,17 +8604,8 @@ impl WgpuStorage {
                 let param_buffer = self
                     .device
                     .write_uniform_params(any_as_bytes(&chunk_params))?;
-                let chunk_bindings = [
-                    buffer_binding_range(
-                        0,
-                        &self.buffer,
-                        (start_bytes + base_bytes) as u64,
-                        chunk_bytes as u64,
-                    )?,
-                    buffer_binding_range(1, &dst.buffer, base_bytes as u64, chunk_bytes as u64)?,
-                    buffer_binding(2, &param_buffer),
-                ];
-                let work = if self.dtype == DType::BF16 {
+                let chunk_bindings = [src_binding, dst_binding, buffer_binding(2, &param_buffer)];
+                let work = if self.dtype == DType::BF16 || packed_f16 {
                     chunk_elems.div_ceil(2) as u32
                 } else {
                     chunk_elems as u32
@@ -7000,19 +8617,27 @@ impl WgpuStorage {
                     work,
                     "candle-wgpu-scale",
                 )?;
-                base_bytes += chunk_bytes;
+                base_elems += chunk_elems;
             }
             return Ok(dst);
         }
+        let (src_binding, src_residual) = storage_view_binding_with_offset(
+            &self.device,
+            0,
+            &self.buffer,
+            self.dtype,
+            layout.start_offset(),
+            count,
+        )?;
+        let (dst_binding, dst_residual) =
+            storage_view_binding_with_offset(&self.device, 1, &dst.buffer, self.dtype, 0, count)?;
+        dispatch_params.offset_src = src_residual;
+        dispatch_params.offset_dst = dst_residual;
         let param_buffer = self
             .device
             .write_uniform_params(any_as_bytes(&dispatch_params))?;
-        let bindings = [
-            storage_layout_binding(self, layout, 0)?,
-            storage_layout_binding(&dst, &Layout::contiguous(layout.shape()), 1)?,
-            buffer_binding(2, &param_buffer),
-        ];
-        let work = if self.dtype == DType::BF16 {
+        let bindings = [src_binding, dst_binding, buffer_binding(2, &param_buffer)];
+        let work = if self.dtype == DType::BF16 || packed_f16 {
             count.div_ceil(2) as u32
         } else {
             count as u32
@@ -7023,7 +8648,7 @@ impl WgpuStorage {
     }
 
     fn run_clamp(&self, layout: &Layout, min: f32, max: f32) -> Result<Self> {
-        if self.dtype != DType::F32 {
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16) {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu clamp").bt());
         }
         let (dims, strides) = dims4(layout)?;
@@ -7055,8 +8680,17 @@ impl WgpuStorage {
             buffer_binding(1, &dst.buffer),
             buffer_binding(2, &param_buffer),
         ];
-        let shader = unary_shader("clamp", self.dtype)?;
-        let workgroups = (count as u32).div_ceil(WG_SIZE);
+        let (shader, work_items) = if self.dtype == DType::BF16 {
+            let shader = cached_shader_source(11, "clamp", DType::BF16, || Ok(bf16_clamp_wgsl()))?;
+            (shader, count.div_ceil(2))
+        } else if self.dtype == DType::F16 && !wgpu_shader_f16_enabled(&self.device) {
+            let shader =
+                cached_shader_source(11, "f16_clamp_packed", DType::F16, || Ok(f16_clamp_wgsl()))?;
+            (shader, count.div_ceil(2))
+        } else {
+            (unary_shader("clamp", self.dtype)?, count)
+        };
+        let workgroups = (work_items as u32).div_ceil(WG_SIZE);
         self.device.run_compute(
             &shader,
             &entries,
@@ -7076,7 +8710,14 @@ impl WgpuStorage {
     ) -> Result<Self> {
         if !matches!(
             self.dtype,
-            DType::F32 | DType::F16 | DType::U8 | DType::U32 | DType::I16 | DType::I32 | DType::I64
+            DType::F32
+                | DType::F16
+                | DType::BF16
+                | DType::U8
+                | DType::U32
+                | DType::I16
+                | DType::I32
+                | DType::I64
         ) {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu cmp").bt());
         }
@@ -7098,18 +8739,12 @@ impl WgpuStorage {
             let (lhs, lhs_l) = if lhs_layout.dims().len() > 4 {
                 self.materialize_rank_gt4_compact(lhs_layout)?
             } else {
-                (
-                    self.try_clone(lhs_layout)?,
-                    Layout::contiguous(lhs_layout.shape()),
-                )
+                self.materialize_contiguous(lhs_layout)?
             };
             let (rhs, rhs_l) = if rhs_layout.dims().len() > 4 {
                 rhs.materialize_rank_gt4_compact(rhs_layout)?
             } else {
-                (
-                    rhs.try_clone(rhs_layout)?,
-                    Layout::contiguous(rhs_layout.shape()),
-                )
+                rhs.materialize_contiguous(rhs_layout)?
             };
             return lhs.run_cmp_u8(&rhs, &lhs_l, &rhs_l, op);
         }
@@ -7155,8 +8790,9 @@ impl WgpuStorage {
         ];
         let packed_words = count.div_ceil(4);
         let workgroups: u32 = packed_words.try_into().map(|v: u32| v.div_ceil(WG_SIZE))?;
+        let f16_packed = self.dtype == DType::F16 && !wgpu_shader_f16_enabled(&self.device);
         self.device.run_compute(
-            &custom_cmp_wgsl(op, self.dtype)?,
+            &custom_cmp_wgsl(op, self.dtype, f16_packed)?,
             &entries,
             &bindings,
             workgroups,
@@ -7218,18 +8854,34 @@ impl WgpuStorage {
             let (cond, cond_l) = if layout.dims().len() > 4 {
                 self.materialize_rank_gt4_compact(layout)?
             } else {
-                (self.try_clone(layout)?, Layout::contiguous(layout.shape()))
+                self.materialize_contiguous(layout)?
             };
             let (t, t_l) = if t_l.dims().len() > 4 {
                 t.materialize_rank_gt4_compact(t_l)?
             } else {
-                (t.try_clone(t_l)?, Layout::contiguous(t_l.shape()))
+                t.materialize_contiguous(t_l)?
             };
             let (f, f_l) = if f_l.dims().len() > 4 {
                 f.materialize_rank_gt4_compact(f_l)?
             } else {
-                (f.try_clone(f_l)?, Layout::contiguous(f_l.shape()))
+                f.materialize_contiguous(f_l)?
             };
+            return cond.run_where_u8_cond(&cond_l, &t, &t_l, &f, &f_l);
+        }
+        // The non-chunked bindings below use `storage_layout_binding`, which
+        // encodes each operand's start offset as the storage-binding offset.
+        // wgpu requires that byte offset to be a multiple of
+        // min_storage_buffer_offset_alignment (32); e.g. a narrow() view of an
+        // F16 tensor starting at element 1 has a 2-byte offset. Materialize any
+        // misaligned operand to a contiguous offset-0 buffer first.
+        let align = self.device.inner.limits.min_storage_buffer_offset_alignment as usize;
+        let misaligned = |l: &Layout, dt: DType| {
+            !(l.start_offset().saturating_mul(dt.size_in_bytes().max(1))).is_multiple_of(align)
+        };
+        if misaligned(layout, self.dtype) || misaligned(t_l, t.dtype) || misaligned(f_l, f.dtype) {
+            let (cond, cond_l) = self.materialize_contiguous(layout)?;
+            let (t, t_l) = t.materialize_contiguous(t_l)?;
+            let (f, f_l) = f.materialize_contiguous(f_l)?;
             return cond.run_where_u8_cond(&cond_l, &t, &t_l, &f, &f_l);
         }
         let (dims, cond_strides) = dims4(layout)?;
@@ -7321,8 +8973,9 @@ impl WgpuStorage {
                     buffer_binding(4, &chunk_param_buffer),
                 ];
                 let workgroups = (chunk_elems as u32).div_ceil(WG_SIZE);
+                let f16_packed = t.dtype == DType::F16 && !wgpu_shader_f16_enabled(&t.device);
                 t.device.run_compute(
-                    &custom_where_u8_wgsl(t.dtype)?,
+                    &custom_where_u8_wgsl(t.dtype, f16_packed)?,
                     &entries,
                     &chunk_bindings,
                     workgroups,
@@ -7340,8 +8993,9 @@ impl WgpuStorage {
             buffer_binding(4, &param_buffer),
         ];
         let workgroups = (count as u32).div_ceil(WG_SIZE);
+        let f16_packed = t.dtype == DType::F16 && !wgpu_shader_f16_enabled(&t.device);
         t.device.run_compute(
-            &custom_where_u8_wgsl(t.dtype)?,
+            &custom_where_u8_wgsl(t.dtype, f16_packed)?,
             &entries,
             &bindings,
             workgroups,
@@ -7377,7 +9031,8 @@ impl WgpuStorage {
             buffer_binding(1, &param_buffer),
         ];
         let shader =
-            candle_wgpu_kernels::fill_inplace_shader(wgpu_kernel_dtype(self.dtype)?, WG_SIZE);
+            candle_wgpu_kernels::fill_inplace_shader(wgpu_kernel_dtype(self.dtype)?, WG_SIZE)
+                .ok_or_else(|| Error::Msg("wgpu shader fill_inplace not embedded".into()).bt())?;
         let workgroups = (count as u32).div_ceil(WG_SIZE);
         self.device
             .run_compute(&shader, &entries, &bindings, workgroups, "candle-wgpu-fill")
@@ -7448,7 +9103,7 @@ impl WgpuStorage {
         let body = match self.dtype {
             DType::U8 | DType::F8E4M3 | DType::F8E8M0 => {
                 r#"
-    let word_idx = params.offset_dst / 4u + gid.x;
+    let word_idx = params.offset_dst / 4u + linear;
     let word_base = word_idx * 4u;
     if (word_base >= params.offset_dst + params.ne) { return; }
     var w: u32 = 0u;
@@ -7467,7 +9122,7 @@ impl WgpuStorage {
             }
             DType::I16 | DType::BF16 | DType::F16 => {
                 r#"
-    let word_idx = params.offset_dst / 2u + gid.x;
+    let word_idx = params.offset_dst / 2u + linear;
     let word_base = word_idx * 2u;
     if (word_base >= params.offset_dst + params.ne) { return; }
     var w: u32 = 0u;
@@ -7486,13 +9141,13 @@ impl WgpuStorage {
             }
             DType::U32 | DType::I32 | DType::F32 => {
                 r#"
-    let e = params.offset_dst + dst_index(gid.x);
+    let e = params.offset_dst + dst_index(linear);
     dst[e] = params.value0;
 "#
             }
             DType::I64 | DType::F64 => {
                 r#"
-    let e = params.offset_dst + dst_index(gid.x);
+    let e = params.offset_dst + dst_index(linear);
     dst[2u * e] = params.value0;
     dst[2u * e + 1u] = params.value1;
 "#
@@ -7532,8 +9187,12 @@ fn dst_index(_i: u32) -> u32 {{
 }}
 
 @compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= params.ne) {{ return; }}
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
+    if (linear >= params.ne) {{ return; }}
 {body}
 }}
 "#
@@ -7569,256 +9228,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     /// Float -> integer conversions follow Rust `as` semantics (saturating,
     /// NaN -> 0); integer -> integer conversions truncate like Rust `as`.
     fn run_emulated_cast(&self, layout: &Layout, dst_dtype: DType) -> Result<Self> {
-        if !layout.is_contiguous() || layout.start_offset() != 0 {
+        if !layout.is_contiguous() {
             let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             self.copy_strided_src(&mut materialized, 0, layout)?;
             let contiguous = Layout::contiguous(layout.shape());
             return materialized.run_emulated_cast(&contiguous, dst_dtype);
         }
         let ne = layout.shape().elem_count();
-        // Loads the source element `i` as an f32 `v` plus, for I64 sources,
-        // exact lo/hi words (`v` alone loses precision past 2^24).
-        let load = match self.dtype {
-            DType::F32 => "let v = bitcast<f32>(src[i]); let lo = 0u; let hi = 0u;",
-            DType::F16 => {
-                "let v = unpack2x16float(src[i / 2u])[i % 2u]; let lo = 0u; let hi = 0u;"
-            }
-            DType::BF16 => {
-                "let v = bitcast<f32>(((src[i / 2u] >> (16u * (i % 2u))) & 0xffffu) << 16u); let lo = 0u; let hi = 0u;"
-            }
-            DType::U8 => {
-                "let b = (src[i / 4u] >> (8u * (i % 4u))) & 0xffu; let v = f32(b); let lo = b; let hi = 0u;"
-            }
-            DType::U32 => "let sw = src[i]; let v = f32(sw); let lo = sw; let hi = 0u;",
-            DType::I32 => {
-                "let sw = bitcast<i32>(src[i]); let v = f32(sw); let lo = src[i]; let hi = select(0u, 0xffffffffu, sw < 0);"
-            }
-            DType::I64 => {
-                "let lo = src[2u * i]; let hi = src[2u * i + 1u]; let v = f32(bitcast<i32>(hi)) * 4294967296.0 + f32(lo);"
-            }
-            DType::I16 => {
-                "let u = (src[i / 2u] >> (16u * (i % 2u))) & 0xffffu; let sw = select(i32(u), i32(u) - 65536, (u & 0x8000u) != 0u); let v = f32(sw); let lo = src[i / 2u]; let hi = 0u;"
-            }
-            other => return Err(Error::UnsupportedDTypeForOp(other, "wgpu emulated cast").bt()),
-        };
-        let src_is_float = matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16);
-        // `conv_*` snippets produce the destination scalar from (v, lo, hi).
-        let conv_u8 = if src_is_float {
-            "select(u32(clamp(v, 0.0, 255.0)), 0u, v != v)"
-        } else {
-            "lo & 0xffu"
-        };
-        let conv_u32 = if src_is_float {
-            "select(select(u32(clamp(v, 0.0, 4294967040.0)), 0xffffffffu, v >= 4294967296.0), 0u, v != v || v <= 0.0)"
-        } else {
-            "lo"
-        };
-        let conv_f32 = "v";
-        let conv_bf16 =
-            "((bitcast<u32>(v) + (0x7fffu + ((bitcast<u32>(v) >> 16u) & 1u))) >> 16u) & 0xffffu";
-        let body = match dst_dtype {
-            DType::U8 => format!(
-                r#"
-    if (gid.x >= params.chunk_wi) {{ return; }}
-    let wi = params.wg_base + gid.x;
-    let base = wi * 4u;
-    if (base >= params.ne) {{ return; }}
-    var w: u32 = 0u;
-    for (var k: u32 = 0u; k < 4u; k++) {{
-        let i = base + k;
-        if (i < params.ne) {{
-            {load}
-            let b = {conv_u8};
-            w |= (b & 0xffu) << (8u * k);
-        }}
-    }}
-    dst[wi] = w;
-"#
-            ),
-            DType::F16 => format!(
-                r#"
-    if (gid.x >= params.chunk_wi) {{ return; }}
-    let wi = params.wg_base + gid.x;
-    let base = wi * 2u;
-    if (base >= params.ne) {{ return; }}
-    var v0: f32 = 0.0;
-    var v1: f32 = 0.0;
-    {{
-        let i = base;
-        {load}
-        v0 = {conv_f32};
-    }}
-    if (base + 1u < params.ne) {{
-        let i = base + 1u;
-        {load}
-        v1 = {conv_f32};
-    }}
-    let b0 = f32_to_f16_bits(bitcast<u32>(v0));
-    let b1 = f32_to_f16_bits(bitcast<u32>(v1));
-    dst[wi] = b0 | (b1 << 16u);
-"#
-            ),
-            DType::BF16 => format!(
-                r#"
-    if (gid.x >= params.chunk_wi) {{ return; }}
-    let wi = params.wg_base + gid.x;
-    let base = wi * 2u;
-    if (base >= params.ne) {{ return; }}
-    var w: u32 = 0u;
-    {{
-        let i = base;
-        {load}
-        let bf = {conv_bf16};
-        w = w | bf;
-    }}
-    if (base + 1u < params.ne) {{
-        let i = base + 1u;
-        {load}
-        let bf = {conv_bf16};
-        w = w | (bf << 16u);
-    }}
-    dst[wi] = w;
-"#
-            ),
-            DType::F32 => format!(
-                r#"
-    if (gid.x >= params.chunk_wi) {{ return; }}
-    let i = params.wg_base + gid.x;
-    if (i >= params.ne) {{ return; }}
-    {load}
-    dst[i] = bitcast<u32>({conv_f32});
-"#
-            ),
-            DType::U32 => format!(
-                r#"
-    if (gid.x >= params.chunk_wi) {{ return; }}
-    let i = params.wg_base + gid.x;
-    if (i >= params.ne) {{ return; }}
-    {load}
-    dst[i] = {conv_u32};
-"#
-            ),
-            DType::I64 => {
-                let split = if src_is_float {
-                    // Rust `as` saturates; f32 cannot exactly represent i64
-                    // bounds, so clamp on the f32 side before splitting.
-                    r#"
-    var out_lo: u32 = 0u;
-    var out_hi: u32 = 0u;
-    if (v == v) {
-        var x = clamp(v, -9223371487098961920.0, 9223371487098961920.0);
-        let neg = x < 0.0;
-        var a = abs(trunc(x));
-        let hi_f = floor(a / 4294967296.0);
-        let lo_f = a - hi_f * 4294967296.0;
-        out_hi = u32(hi_f);
-        out_lo = u32(lo_f);
-        if (neg) {
-            // two's complement negate
-            out_lo = ~out_lo;
-            out_hi = ~out_hi;
-            if (out_lo == 0xffffffffu) { out_lo = 0u; out_hi += 1u; } else { out_lo += 1u; }
-        }
-    }
-"#
-                } else {
-                    r#"
-    let out_lo = lo;
-    let out_hi = hi;
-"#
-                };
-                format!(
-                    r#"
-    if (gid.x >= params.chunk_wi) {{ return; }}
-    let i = params.wg_base + gid.x;
-    if (i >= params.ne) {{ return; }}
-    {load}
-    {split}
-    dst[2u * i] = out_lo;
-    dst[2u * i + 1u] = out_hi;
-"#
-                )
-            }
-            DType::I16 => format!(
-                r#"
-    if (gid.x >= params.chunk_wi) {{ return; }}
-    let wi = params.wg_base + gid.x;
-    let base = wi * 2u;
-    if (base >= params.ne) {{ return; }}
-    var w: u32 = 0u;
-    {{
-        let i = base;
-        {load}
-        let si = i32(trunc(clamp(v, f32(-32768), f32(32767))));
-        let u = bitcast<u32>(si) & 0xffffu;
-        w = w | u;
-    }}
-    if (base + 1u < params.ne) {{
-        let i = base + 1u;
-        {load}
-        let si = i32(trunc(clamp(v, f32(-32768), f32(32767))));
-        let u = bitcast<u32>(si) & 0xffffu;
-        w = w | (u << 16u);
-    }}
-    dst[wi] = w;
-"#
-            ),
-            DType::I32 => {
-                // For packed sub-word sources the load line drives the decode:
-                // i16 exposes the *containing word* via `lo` (decode the lane
-                // with `extra_pre` exactly like the load snippet), while u8
-                // exposes the already-extracted byte `lo = b` (0..255) so the
-                // I32 value is just the byte itself.
-                let (extra_pre, conv_i32) = match self.dtype {
-                    DType::U8 => ("", "i32(lo)"),
-                    DType::I16 => (
-                        "let u16v = (lo >> (16u * (i % 2u))) & 0xffffu;",
-                        "select(i32(u16v), i32(u16v) - 65536, (u16v & 0x8000u) != 0u)",
-                    ),
-                    DType::U32 => ("", "bitcast<i32>(lo)"),
-                    DType::I32 => ("", "bitcast<i32>(src[i])"),
-                    // Float sources: saturating convert like Rust `as`.
-                    _ => ("", "i32(trunc(clamp(v, -2147483648.0, 2147483520.0)))"),
-                };
-                format!(
-                    r#"
-    if (gid.x >= params.chunk_wi) {{ return; }}
-    let i = params.wg_base + gid.x;
-    if (i >= params.ne) {{ return; }}
-    {load}
-    {extra_pre}
-    let si = {conv_i32};
-    dst[i] = bitcast<u32>(si);
-"#
-                )
-            }
-            other => {
-                return Err(Error::UnsupportedDTypeForOp(other, "wgpu emulated cast dst").bt())
-            }
-        };
-        let f16_helper = if dst_dtype == DType::F16 {
-            F32_TO_F16_WGSL_HELPER
-        } else {
-            ""
-        };
-        let shader = format!(
-            r#"
-struct Params {{
-    ne: u32,
-    wg_base: u32,
-    chunk_wi: u32,
-    _pad2: u32,
-}};
-@group(0) @binding(0) var<storage, read_write> src: array<u32>;
-@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
-@group(0) @binding(2) var<uniform> params: Params;
-{f16_helper}
-@compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-{body}
-}}
-"#
-        );
+        let shader = emulated_cast_wgsl(self.dtype, dst_dtype)?;
         let dst = unsafe { self.device.alloc_uninit(layout.shape(), dst_dtype)? };
         let groups_of = match dst_dtype {
             DType::U8 => 4,
@@ -7839,9 +9256,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             let chunk_wi = (work_items - wg_base).min(max_work_items);
             let params = F64CastParams {
                 ne: ne_u32,
-                _pad0: wg_base.try_into()?,
-                _pad1: chunk_wi.try_into()?,
-                _pad2: 0,
+                wg_base: wg_base.try_into()?,
+                chunk_wi: chunk_wi.try_into()?,
+                offset_src: layout.start_offset().try_into()?,
             };
             // Per-chunk ring slot so in-flight dispatches never share a slot's last write.
             let param_buffer = self.device.write_uniform_params(any_as_bytes(&params))?;
@@ -7870,6 +9287,35 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }
 
     fn materialize_to_f32(&self, layout: &Layout) -> Result<Self> {
+        // Guard against cycles through `copy_strided_src` (e.g. an F16 copy
+        // that materializes to F32 and calls back into `copy_strided_src`).
+        // A bounded depth turns a future cycle into an Err instead of unbounded
+        // buffer allocation and a host stack overflow.
+        const MAX_MATERIALIZE_TO_F32_DEPTH: usize = 8;
+        thread_local! {
+            static MATERIALIZE_TO_F32_DEPTH: Cell<usize> = const { Cell::new(0) };
+        }
+        let depth = MATERIALIZE_TO_F32_DEPTH.with(|d| {
+            let next = d.get() + 1;
+            d.set(next);
+            next
+        });
+        if depth > MAX_MATERIALIZE_TO_F32_DEPTH {
+            MATERIALIZE_TO_F32_DEPTH.with(|d| d.set(depth - 1));
+            return Err(Error::Msg(format!(
+                "wgpu: materialize_to_f32 recursion depth exceeded ({MAX_MATERIALIZE_TO_F32_DEPTH}); \
+                 recursive non-contiguous copy of dtype {:?}",
+                self.dtype
+            ))
+            .bt());
+        }
+        struct MaterializeToF32DepthGuard;
+        impl Drop for MaterializeToF32DepthGuard {
+            fn drop(&mut self) {
+                MATERIALIZE_TO_F32_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let _depth_guard = MaterializeToF32DepthGuard;
         if self.dtype == DType::F32 {
             if layout.is_contiguous() && layout.start_offset() == 0 {
                 self.try_clone(layout)
@@ -7886,10 +9332,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             let (materialized, compact_l) = self.materialize_rank_gt4_compact(layout)?;
             materialized.to_dtype(&compact_l, DType::F32)
         } else {
-            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
-            self.copy_strided_src(&mut materialized, 0, layout)?;
-            let contiguous = Layout::contiguous(layout.shape());
-            materialized.to_dtype(&contiguous, DType::F32)
+            // Cast directly from the view (the cast kernels honor offset views)
+            // instead of copying the raw dtype first and converting the copy.
+            self.to_dtype(layout, DType::F32)
         }
     }
 
@@ -7958,7 +9403,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         // tiny copy (or dispatch, for unaligned F16 slices) per leading index;
         // casting a stored F16 3x3x3 conv weight issued O*I copies of 54 bytes.
         if layout.is_contiguous() && layout.start_offset() == 0 {
-            return Ok((self.try_clone(layout)?, compact_layout));
+            // Zero-copy: contiguous rank>4 input covering the whole storage is
+            // already in compact order. Prefix views take the copy path below.
+            if let Some(shared) = self.share_contiguous(&compact_layout) {
+                return Ok((shared, compact_layout));
+            }
         }
         let mut out = unsafe { self.device.alloc_uninit(&compact_shape, self.dtype)? };
         let rank = layout.dims().len();
@@ -8036,6 +9485,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             matrix_f32.copy_strided_src(&mut out, batch_idx * rows * cols, &matrix_contiguous)?;
         }
         Ok(out)
+    }
+
+    /// F32 hub fallback for F16/BF16 reduce on adapters/shapes where the
+    /// native kernels cannot run (F16 without shader-f16, or strided-kernel
+    /// shape limits). ArgMax/ArgMin already return U32 indices, so the result
+    /// is not converted back.
+    fn reduce_via_f32(&self, op: ReduceOp, layout: &Layout, reduce_dims: &[usize]) -> Result<Self> {
+        let src_f32 = self.materialize_to_f32(layout)?;
+        let contiguous = Layout::contiguous(layout.shape());
+        let reduced = src_f32.reduce_op(op, &contiguous, reduce_dims)?;
+        if matches!(op, ReduceOp::ArgMax | ReduceOp::ArgMin) {
+            return Ok(reduced);
+        }
+        let mut out_dims = layout.dims().to_vec();
+        for &dim in reduce_dims {
+            out_dims[dim] = 1;
+        }
+        let out_layout = Layout::contiguous(Shape::from(out_dims));
+        reduced.to_dtype(&out_layout, self.dtype)
     }
 
     fn bf16_unary_via_f32(
@@ -8144,42 +9612,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         out_f32.to_dtype(&lhs_contiguous, DType::F8E4M3)
     }
 
-    fn bf16_cmp_via_f32(
-        &self,
-        rhs: &Self,
-        lhs_layout: &Layout,
-        rhs_layout: &Layout,
-        op: CmpOp,
-    ) -> Result<Self> {
-        if rhs.dtype != DType::BF16 {
-            return Err(Error::UnsupportedDTypeForOp(rhs.dtype, "wgpu bf16 cmp").bt());
-        }
-        self.device
-            .same_device(&rhs.device)
-            .then_some(())
-            .ok_or_else(|| {
-                Error::DeviceMismatchBinaryOp {
-                    lhs: self.device.location(),
-                    rhs: rhs.device.location(),
-                    op: "bf16 cmp",
-                }
-                .bt()
-            })?;
-        let lhs_f32 = self.materialize_to_f32(lhs_layout)?;
-        let rhs_f32 = rhs.materialize_to_f32(rhs_layout)?;
-        let lhs_contiguous = if lhs_layout.dims().len() > 4 {
-            Layout::contiguous(Self::compact_rank_gt4_shape(lhs_layout))
-        } else {
-            Layout::contiguous(lhs_layout.shape())
-        };
-        let rhs_contiguous = if rhs_layout.dims().len() > 4 {
-            Layout::contiguous(Self::compact_rank_gt4_shape(rhs_layout))
-        } else {
-            Layout::contiguous(rhs_layout.shape())
-        };
-        lhs_f32.run_cmp_u8(&rhs_f32, &lhs_contiguous, &rhs_contiguous, op)
-    }
-
     fn gpu_resident_via_f32(
         &self,
         layout: &Layout,
@@ -8239,9 +9671,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }
 
     // Strided same-dtype copy for dtypes WGSL cannot address as scalars:
-    // U8 elements are packed four-per-u32-word, BF16/I16 two-per-u32-word,
-    // and I64/F64 elements are lo/hi word pairs. The destination is written
-    // contiguously starting at dst_offset.
+    // U8 elements are packed four-per-u32-word, F16/BF16/I16 two-per-u32-word,
+    // and I64/F64 elements are lo/hi word pairs. F16 is handled here as raw
+    // bits so it works on adapters without `SHADER_F16`. The destination is
+    // written contiguously starting at dst_offset.
     fn run_emulated_strided_copy_into(
         &self,
         layout: &Layout,
@@ -8254,7 +9687,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         }
         let (src_dims, src_strides) = dims4(layout)?;
         let body = match self.dtype {
-            DType::BF16 | DType::I16 => {
+            DType::F16 | DType::BF16 | DType::I16 => {
                 // One thread per packed 16-bit output word: gathers two strided
                 // source halfwords, so concurrent threads never share a word.
                 r#"
@@ -8365,7 +9798,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{{body}}}
             return Err(unsupported("emulated u8 copy with sub-word offset"));
         }
         let work_items = match self.dtype {
-            DType::BF16 | DType::I16 => (dst_offset % 2 + count).div_ceil(2),
+            DType::F16 | DType::BF16 | DType::I16 => (dst_offset % 2 + count).div_ceil(2),
             DType::U8 => count.div_ceil(4),
             _ => count,
         };
@@ -8484,7 +9917,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{{body}}}
         ) {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu f64 cast").bt());
         }
-        if !layout.is_contiguous() || layout.start_offset() != 0 {
+        if !layout.is_contiguous() {
             let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             self.copy_strided_src(&mut materialized, 0, layout)?;
             let contiguous = Layout::contiguous(layout.shape());
@@ -8495,23 +9928,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{{body}}}
         let body = match (self.dtype, dst_dtype) {
             (DType::F32, DType::F64) => {
                 r#"
-    if (gid.x >= params.ne) { return; }
-    let words = f32_to_f64_words(src[gid.x]);
-    dst[2u * gid.x] = words.x;
-    dst[2u * gid.x + 1u] = words.y;
+    if (linear >= params.ne) { return; }
+    let sidx = params.offset_src + linear;
+    let words = f32_to_f64_words(src[sidx]);
+    dst[2u * linear] = words.x;
+    dst[2u * linear + 1u] = words.y;
 "#
             }
             (DType::F64, DType::F32) => {
                 r#"
-    if (gid.x >= params.ne) { return; }
-    dst[gid.x] = f64_to_f32_bits(src[2u * gid.x], src[2u * gid.x + 1u]);
+    if (linear >= params.ne) { return; }
+    let sidx = params.offset_src + linear;
+    dst[linear] = f64_to_f32_bits(src[2u * sidx], src[2u * sidx + 1u]);
 "#
             }
             (DType::F64, DType::F64) => {
                 r#"
-    if (gid.x >= params.ne) { return; }
-    dst[2u * gid.x] = src[2u * gid.x];
-    dst[2u * gid.x + 1u] = src[2u * gid.x + 1u];
+    if (linear >= params.ne) { return; }
+    let sidx = params.offset_src + linear;
+    dst[2u * linear] = src[2u * sidx];
+    dst[2u * linear + 1u] = src[2u * sidx + 1u];
 "#
             }
             _ => unreachable!(),
@@ -8520,9 +9956,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{{body}}}
             r#"
 struct Params {{
     ne: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    wg_base: u32,
+    chunk_wi: u32,
+    offset_src: u32,
 }};
 
 @group(0) @binding(0) var<storage, read> src: array<u32>;
@@ -8637,16 +10073,20 @@ fn f64_to_f32_bits(lo: u32, hi: u32) -> u32 {{
 }}
 
 @compute @workgroup_size({WG_SIZE})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {{
+    let linear = gid.x + gid.y * num_wg.x * {WG_SIZE};
 {body}
 }}
 "#
         );
         let params = F64CastParams {
             ne: ne.try_into()?,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
+            wg_base: 0,
+            chunk_wi: 0,
+            offset_src: layout.start_offset().try_into()?,
         };
         let param_buffer = self.device.write_uniform_params(any_as_bytes(&params))?;
         let entries = [
@@ -9001,49 +10441,50 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             Ok(v) => v,
             Err(_) => return Ok(None),
         };
-        let (is_arg, mode, shader) = match op {
-            ReduceOp::Sum => (
-                false,
-                0u32,
-                candle_wgpu_kernels::reduce_rows_strided_shader(WG_SIZE).ok_or_else(|| {
-                    Error::Msg("wgpu shader reduce_rows_strided.wgsl not embedded".into()).bt()
-                })?,
-            ),
-            ReduceOp::Max => (
-                false,
-                1u32,
-                candle_wgpu_kernels::reduce_rows_strided_shader(WG_SIZE).ok_or_else(|| {
-                    Error::Msg("wgpu shader reduce_rows_strided.wgsl not embedded".into()).bt()
-                })?,
-            ),
-            ReduceOp::Min => (
-                false,
-                2u32,
-                candle_wgpu_kernels::reduce_rows_strided_shader(WG_SIZE).ok_or_else(|| {
-                    Error::Msg("wgpu shader reduce_rows_strided.wgsl not embedded".into()).bt()
-                })?,
-            ),
-            ReduceOp::ArgMax => (
-                true,
-                0u32,
-                candle_wgpu_kernels::arg_reduce_rows_strided_shader(WG_SIZE).ok_or_else(|| {
-                    Error::Msg("wgpu shader arg_reduce_rows_strided.wgsl not embedded".into()).bt()
-                })?,
-            ),
-            ReduceOp::ArgMin => (
-                true,
-                1u32,
-                candle_wgpu_kernels::arg_reduce_rows_strided_shader(WG_SIZE).ok_or_else(|| {
-                    Error::Msg("wgpu shader arg_reduce_rows_strided.wgsl not embedded".into()).bt()
-                })?,
-            ),
+        let (is_arg, mode) = match op {
+            ReduceOp::Sum => (false, 0u32),
+            ReduceOp::Max => (false, 1u32),
+            ReduceOp::Min => (false, 2u32),
+            ReduceOp::ArgMax => (true, 0u32),
+            ReduceOp::ArgMin => (true, 1u32),
         };
+        let f16_native = wgpu_shader_f16_enabled(&self.device);
+        let shader = if is_arg {
+            match self.dtype {
+                DType::F32 => candle_wgpu_kernels::arg_reduce_rows_strided_shader(WG_SIZE),
+                DType::F16 if f16_native => {
+                    candle_wgpu_kernels::arg_reduce_rows_strided_shader_dtype(
+                        candle_wgpu_kernels::DType::F16,
+                        WG_SIZE,
+                    )
+                }
+                DType::F16 => {
+                    candle_wgpu_kernels::arg_reduce_rows_strided_f16_emulated_shader(WG_SIZE)
+                }
+                DType::BF16 => candle_wgpu_kernels::arg_reduce_rows_strided_bf16_shader(WG_SIZE),
+                _ => None,
+            }
+        } else {
+            match self.dtype {
+                DType::F32 => candle_wgpu_kernels::reduce_rows_strided_shader(WG_SIZE),
+                DType::F16 if f16_native => candle_wgpu_kernels::reduce_rows_strided_shader_dtype(
+                    candle_wgpu_kernels::DType::F16,
+                    WG_SIZE,
+                ),
+                DType::F16 => candle_wgpu_kernels::reduce_rows_strided_f16_emulated_shader(WG_SIZE),
+                DType::BF16 => candle_wgpu_kernels::reduce_rows_strided_bf16_shader(WG_SIZE),
+                _ => None,
+            }
+        }
+        .ok_or_else(|| {
+            Error::Msg("wgpu shader reduce_rows_strided.wgsl not embedded".into()).bt()
+        })?;
         let mut dst_dims = layout.dims().to_vec();
         dst_dims[dim] = 1;
         let dst = unsafe {
             self.device.alloc_uninit(
                 &Shape::from(dst_dims),
-                if is_arg { DType::U32 } else { DType::F32 },
+                if is_arg { DType::U32 } else { self.dtype },
             )?
         };
         let entries = [
@@ -9276,8 +10717,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 .ok_or_else(|| {
                 Error::Msg("wgpu shader argsort.wgsl not embedded".into()).bt()
             })?,
-            WgpuArgsortDType::I64 => i64_argsort_wgsl(workgroup_size, asc),
-            WgpuArgsortDType::F64 => f64_argsort_wgsl(workgroup_size, asc),
+            WgpuArgsortDType::I64 => {
+                candle_wgpu_kernels::ShaderSource::new(i64_argsort_wgsl(workgroup_size, asc))
+            }
+            WgpuArgsortDType::F64 => {
+                candle_wgpu_kernels::ShaderSource::new(f64_argsort_wgsl(workgroup_size, asc))
+            }
             WgpuArgsortDType::I32 => candle_wgpu_kernels::argsort_i32_shader(workgroup_size, asc)
                 .ok_or_else(|| {
                 Error::Msg("wgpu shader argsort.wgsl not embedded".into()).bt()
@@ -9386,8 +10831,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 .ok_or_else(|| {
                     Error::Msg("wgpu shader argsort_merge.wgsl not embedded".into()).bt()
                 })?,
-            (DType::I64, _) => i64_argsort_merge_wgsl(asc),
-            (DType::F64, _) => f64_argsort_merge_wgsl(asc),
+            (DType::I64, _) => candle_wgpu_kernels::ShaderSource::new(i64_argsort_merge_wgsl(asc)),
+            (DType::F64, _) => candle_wgpu_kernels::ShaderSource::new(f64_argsort_merge_wgsl(asc)),
             (DType::I32, _) => candle_wgpu_kernels::argsort_i32_merge_shader(WG_SIZE, asc)
                 .ok_or_else(|| {
                     Error::Msg("wgpu shader argsort_merge.wgsl not embedded".into()).bt()
@@ -9407,10 +10852,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }
 
     fn run_cumsum_last_dim(&self, layout: &Layout) -> Result<Self> {
-        if self.dtype != DType::F32 {
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16) {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu cumsum").bt());
         }
-        if !(layout.is_contiguous() && layout.start_offset() == 0) {
+        if !layout.is_contiguous() {
             let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
             return materialized.run_cumsum_last_dim(&Layout::contiguous(layout.shape()));
@@ -9442,8 +10887,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             buffer_binding(1, &dst.buffer),
             buffer_binding(2, &param_buffer),
         ];
-        let shader = candle_wgpu_kernels::cumsum_shader(WG_SIZE)
-            .ok_or_else(|| Error::Msg("wgpu shader cumsum.wgsl not embedded".into()).bt())?;
+        let shader = match self.dtype {
+            DType::F32 => candle_wgpu_kernels::cumsum_shader(WG_SIZE),
+            DType::F16 if wgpu_shader_f16_enabled(&self.device) => {
+                candle_wgpu_kernels::cumsum_shader_dtype(candle_wgpu_kernels::DType::F16, WG_SIZE)
+            }
+            DType::F16 => candle_wgpu_kernels::cumsum_f16_emulated_shader(WG_SIZE),
+            DType::BF16 => candle_wgpu_kernels::cumsum_bf16_shader(WG_SIZE),
+            _ => None,
+        }
+        .ok_or_else(|| Error::Msg("wgpu shader cumsum.wgsl not embedded".into()).bt())?;
         self.device.run_compute(
             &shader,
             &entries,
@@ -9472,11 +10925,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             let count = layout.shape().elem_count();
             let dst_strides = contiguous_strides(dims);
             let offset = layout.start_offset().try_into()?;
+            let dst = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             let params = SoftmaxParams {
                 offset_src0: offset,
                 offset_src1: 0,
                 offset_sinks: 0,
-                offset_dst: offset,
+                offset_dst: 0,
                 stride_src01: strides[1],
                 stride_src02: strides[2],
                 stride_src03: strides[3],
@@ -9504,10 +10958,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             };
             const _: () = assert!(size_of::<SoftmaxParams>() <= 256);
             let param_buffer = self.device.write_uniform_params(any_as_bytes(&params))?;
-            let entries = [storage_entry(0, false), uniform_entry(1)];
+            let entries = [
+                storage_entry(0, false),
+                uniform_entry(1),
+                storage_entry(2, false),
+            ];
             let bindings = [
                 buffer_binding(0, &self.buffer),
                 buffer_binding(1, &param_buffer),
+                buffer_binding(2, &dst.buffer),
             ];
             let rows = count / layout.dims()[layout.dims().len() - 1];
             self.device.run_compute(
@@ -9517,12 +10976,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 rows.try_into()?,
                 "candle-wgpu-softmax-bf16",
             )?;
-            return Ok(WgpuStorage {
-                buffer: self.buffer.clone(),
-                device: self.device.clone(),
-                count,
-                dtype: self.dtype,
-            });
+            return Ok(dst);
         }
         if self.dtype != DType::F32 {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu softmax").bt());
@@ -9541,7 +10995,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let dst = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
         let dst_strides = contiguous_strides(dims);
         let params = SoftmaxParams {
-            offset_src0: layout.start_offset().try_into()?,
+            offset_src0: 0,
             offset_src1: 0,
             offset_sinks: 0,
             offset_dst: 0,
@@ -9582,10 +11036,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let elem_size = self.dtype.size_in_bytes();
         let row_bytes = row_elems * elem_size;
         let total_bytes = count * elem_size;
+        let align = self.device.inner.limits.min_storage_buffer_offset_alignment as usize;
         let max_binding_bytes = self.device.inner.limits.max_storage_buffer_binding_size as usize;
-        if total_bytes > max_binding_bytes {
-            let align = self.device.inner.limits.min_storage_buffer_offset_alignment as usize;
-            let mut row_bytes_cap = max_binding_bytes;
+        if total_bytes.saturating_add(align) > max_binding_bytes {
+            let mut row_bytes_cap = max_binding_bytes.saturating_sub(align);
             if row_bytes_cap > align {
                 row_bytes_cap = (row_bytes_cap / align) * align;
             }
@@ -9593,23 +11047,35 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             let mut row_base = 0usize;
             while row_base < rows {
                 let chunk_rows = (rows - row_base).min(rows_per_chunk);
-                let chunk_bytes = chunk_rows * row_bytes;
-                let src_byte_off = (layout.start_offset() + row_base * row_elems) * elem_size;
-                let dst_byte_off = row_base * row_elems * elem_size;
+                let chunk_elems = chunk_rows * row_elems;
+                let src_start = layout.start_offset() + row_base * row_elems;
+                let dst_start = row_base * row_elems;
+                let (src_binding, src_residual) = storage_view_binding_with_offset(
+                    &self.device,
+                    0,
+                    &self.buffer,
+                    self.dtype,
+                    src_start,
+                    chunk_elems,
+                )?;
+                let (dst_binding, dst_residual) = storage_view_binding_with_offset(
+                    &self.device,
+                    1,
+                    &dst.buffer,
+                    dst.dtype,
+                    dst_start,
+                    chunk_elems,
+                )?;
                 let mut chunk_params = params;
-                chunk_params.offset_src0 = 0;
-                chunk_params.offset_dst = 0;
-                chunk_params.row_base = row_base.try_into()?;
+                chunk_params.offset_src0 = src_residual;
+                chunk_params.offset_dst = dst_residual;
+                chunk_params.row_base = 0;
                 // Fresh ring slot per chunk so deferred multi-dispatch never
                 // shares one uniform's last write.
                 let param_buffer = self
                     .device
                     .write_uniform_params(any_as_bytes(&chunk_params))?;
-                let chunk_bindings = [
-                    buffer_binding_range(0, &self.buffer, src_byte_off as u64, chunk_bytes as u64)?,
-                    buffer_binding_range(1, &dst.buffer, dst_byte_off as u64, chunk_bytes as u64)?,
-                    buffer_binding(2, &param_buffer),
-                ];
+                let chunk_bindings = [src_binding, dst_binding, buffer_binding(2, &param_buffer)];
                 self.device.run_compute(
                     &shader,
                     &entries,
@@ -9621,17 +11087,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             }
             return Ok(dst);
         }
+        let (src_binding, src_residual) = storage_view_binding_with_offset(
+            &self.device,
+            0,
+            &self.buffer,
+            self.dtype,
+            layout.start_offset(),
+            count,
+        )?;
+        let (dst_binding, dst_residual) =
+            storage_view_binding_with_offset(&self.device, 1, &dst.buffer, dst.dtype, 0, count)?;
         let mut ranged_params = params;
-        ranged_params.offset_src0 = 0;
-        ranged_params.offset_dst = 0;
+        ranged_params.offset_src0 = src_residual;
+        ranged_params.offset_dst = dst_residual;
         let param_buffer = self
             .device
             .write_uniform_params(any_as_bytes(&ranged_params))?;
-        let bindings = [
-            storage_layout_binding(self, layout, 0)?,
-            storage_layout_binding(&dst, &Layout::contiguous(layout.shape()), 1)?,
-            buffer_binding(2, &param_buffer),
-        ];
+        let bindings = [src_binding, dst_binding, buffer_binding(2, &param_buffer)];
         self.device.run_compute(
             &shader,
             &entries,
@@ -9676,35 +11148,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         use crate::DType;
 
         let ensure_contiguous = |src: &WgpuStorage, l: &Layout| -> Result<(WgpuStorage, Layout)> {
-            if !l.is_contiguous() || l.start_offset() != 0 {
-                let shape_ref = l.shape();
-                let mut tmp = unsafe { src.device.alloc_uninit(shape_ref, src.dtype)? };
-                src.copy_strided_src(&mut tmp, 0, l)?;
-                Ok((tmp, Layout::contiguous(shape_ref.clone())))
-            } else {
-                Ok((src.try_clone(l)?, l.clone()))
+            if l.is_contiguous() && l.start_offset() == 0 {
+                if let Some(shared) = src.share_contiguous(l) {
+                    return Ok((shared, l.clone()));
+                }
             }
+            let shape_ref = l.shape();
+            let mut tmp = unsafe { src.device.alloc_uninit(shape_ref, src.dtype)? };
+            src.copy_strided_src(&mut tmp, 0, l)?;
+            Ok((tmp, Layout::contiguous(shape_ref.clone())))
         };
 
         let (q_buf, q_l) = ensure_contiguous(q, q_layout)?;
         let (k_buf, k_l) = ensure_contiguous(k, k_layout)?;
         let (v_buf, v_l) = ensure_contiguous(v, v_layout)?;
 
-        // F32 compute hub for non-F32 dtypes (F16/BF16 are exactly representable
-        // in F32; the accumulator stays F32 like CUDA flash-attn). The shader
-        // binds q/k/v as `array<f32>`, so F16/BF16 byte layouts cannot be
-        // reinterpreted directly. Output stays F32; the caller casts back.
-        let to_f32 = |src: WgpuStorage, l: &Layout| -> Result<(WgpuStorage, Layout)> {
-            if src.dtype == DType::F32 {
-                Ok((src, l.clone()))
-            } else {
-                let converted = src.to_dtype(l, DType::F32)?;
-                Ok((converted, Layout::contiguous(l.shape().clone())))
-            }
-        };
-        let (q_buf, q_l) = to_f32(q_buf, &q_l)?;
-        let (k_buf, k_l) = to_f32(k_buf, &k_l)?;
-        let (v_buf, v_l) = to_f32(v_buf, &v_l)?;
+        // Native-dtype kernels: Q/K/V are read in their own dtype (native f16
+        // on SHADER_F16 adapters, packed-u16 emulation for F16/BF16 otherwise)
+        // and O is written directly in the input dtype. Scores/softmax stay
+        // F32 in-kernel, so no full-size F32 materialization or output cast is
+        // needed. F32 keeps the exact previous shader path.
+        if q.dtype != k.dtype || q.dtype != v.dtype {
+            return Err(Error::Msg(format!(
+                "flash_attn_ext: q/k/v dtype mismatch ({:?}/{:?}/{:?})",
+                q.dtype, k.dtype, v.dtype
+            ))
+            .bt());
+        }
+        let fa_dtype = wgpu_flash_attn_dtype(q.dtype, &q.device)?;
 
         let dims_q = q_l.dims();
         let (b, h, seq_q, head_dim) = if dims_q.len() == 4 {
@@ -9716,7 +11187,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let head_dim_v = v_l.dims()[3];
 
         let out_shape = Shape::from_dims(&[b, h, seq_q, head_dim_v]);
-        let dst = unsafe { q.device.alloc_uninit(&out_shape, DType::F32)? };
+        let dst = unsafe { q.device.alloc_uninit(&out_shape, q.dtype)? };
 
         let alibi_storage = if let Some(alibi) = alibi_slopes {
             if alibi.dtype != DType::F32 {
@@ -9788,19 +11259,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         // 64-row Q block, K/V streamed through shared tiles — reads each
         // K/V element once per 64 rows instead of once per row. The naive
         // kernel re-reads all of K/V per row, which dominated pi3x decode.
-        // Fallbacks: head dims over the 64-wide shared tiles or adapters
-        // without 16 KiB of workgroup storage use the simple kernel.
-        let tiled_ok = head_dim <= 64
-            && head_dim_v <= 64
-            && q.device.inner.limits.max_compute_workgroup_storage_size >= 16384;
+        // DIM_MAX=64 (16 KiB shared tiles) covers head_dim/head_dim_v <= 64;
+        // DIM_MAX=128 (32 KiB shared tiles) extends the same tiled path to
+        // Llama/Qwen/SD3 head_dim 128. Fallbacks: head dims over 128 or
+        // adapters without the shared-tile workgroup storage use the simple
+        // kernel.
+        let dim_max = if head_dim <= 64 && head_dim_v <= 64 {
+            64u32
+        } else if head_dim <= 128 && head_dim_v <= 128 {
+            128u32
+        } else {
+            0u32
+        };
+        let required_wg_storage = if dim_max == 64 { 16384 } else { 32768 };
+        let tiled_ok = dim_max != 0
+            && q.device.inner.limits.max_compute_workgroup_storage_size >= required_wg_storage;
         let total_q_rows = (b * h * seq_q) as u32;
         if tiled_ok {
-            let shader_source = candle_wgpu_kernels::get("flash_attn_tiled.wgsl")
-                .ok_or_else(|| Error::Msg("wgpu flash_attn_tiled shader not found".into()).bt())?
-                .source();
+            let shader_source = candle_wgpu_kernels::flash_attn_tiled_shader(fa_dtype, dim_max)
+                .ok_or_else(|| Error::Msg("wgpu flash_attn_tiled shader not found".into()).bt())?;
             let q_tiles = (seq_q as u32).div_ceil(64);
             q.device.run_compute_xyz(
-                shader_source,
+                &shader_source,
                 &entries,
                 &bindings,
                 (q_tiles, h as u32, b as u32),
@@ -9809,11 +11289,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 "candle-wgpu-flash-attn-tiled",
             )?;
         } else {
-            let shader_source = candle_wgpu_kernels::get("flash_attn_simple.wgsl")
-                .ok_or_else(|| Error::Msg("wgpu flash_attn_simple shader not found".into()).bt())?
-                .source();
+            let shader_source = candle_wgpu_kernels::flash_attn_simple_shader(fa_dtype)
+                .ok_or_else(|| Error::Msg("wgpu flash_attn_simple shader not found".into()).bt())?;
             q.device.run_compute_linear(
-                shader_source,
+                &shader_source,
                 &entries,
                 &bindings,
                 total_q_rows,
@@ -9893,12 +11372,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             buffer_binding(4, &dst.buffer),
             buffer_binding(5, &param_buffer),
         ];
-        let shader = candle_wgpu_kernels::get("rope_layernorm.wgsl")
-            .ok_or_else(|| Error::Msg("wgpu rope_layernorm shader not found".into()).bt())?
-            .source();
+        let shader = candle_wgpu_kernels::get_shader("rope_layernorm.wgsl")
+            .ok_or_else(|| Error::Msg("wgpu rope_layernorm shader not found".into()).bt())?;
         let rows = b * heads * n;
         self.device.run_compute(
-            shader,
+            &shader,
             &entries,
             &bindings,
             rows.try_into()?,
@@ -10037,7 +11515,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let wg_x = n_q_heads.try_into()?;
         let (wg_x, wg_y) = compute_2d_workgroups(wg_x, wgpu_dispatch_wg_cap(&self.device));
         self.device.run_compute_xyz(
-            shader,
+            &shader,
             &entries,
             &bindings,
             (wg_x, wg_y, 1),
@@ -10089,36 +11567,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         // CUDA_reference invariants: layouts are contiguous. Copy strided or
         // offset views to contiguous buffers so the kernel can index densely.
         let ensure_contiguous = |src: &WgpuStorage, l: &Layout| -> Result<(WgpuStorage, Layout)> {
-            if !l.is_contiguous() || l.start_offset() != 0 {
-                let shape_ref = l.shape();
-                let mut tmp = unsafe { src.device.alloc_uninit(shape_ref, src.dtype)? };
-                src.copy_strided_src(&mut tmp, 0, l)?;
-                Ok((tmp, Layout::contiguous(shape_ref.clone())))
-            } else {
-                Ok((src.try_clone(l)?, l.clone()))
+            if l.is_contiguous() && l.start_offset() == 0 {
+                if let Some(shared) = src.share_contiguous(l) {
+                    return Ok((shared, l.clone()));
+                }
             }
+            let shape_ref = l.shape();
+            let mut tmp = unsafe { src.device.alloc_uninit(shape_ref, src.dtype)? };
+            src.copy_strided_src(&mut tmp, 0, l)?;
+            Ok((tmp, Layout::contiguous(shape_ref.clone())))
         };
         let (q_buf, q_l) = ensure_contiguous(self, layout)?;
         let (k_buf, k_l) = ensure_contiguous(k, k_l)?;
         let (v_buf, v_l) = ensure_contiguous(v, v_l)?;
 
-        // F32 compute hub for non-F32 dtypes (F16/BF16 are exactly representable
-        // in F32; accumulator stays F32 like CUDA flash-attn).
-        let to_f32 = |src: WgpuStorage, l: &Layout| -> Result<(WgpuStorage, Layout)> {
-            if src.dtype == DType::F32 {
-                Ok((src, l.clone()))
-            } else {
-                let converted = src.to_dtype(l, DType::F32)?;
-                Ok((converted, Layout::contiguous(l.shape().clone())))
-            }
-        };
-        let (q_c, q_c_l) = to_f32(q_buf, &q_l)?;
-        let (k_c, k_c_l) = to_f32(k_buf, &k_l)?;
-        let (v_c, v_c_l) = to_f32(v_buf, &v_l)?;
+        // Native-dtype kernel: Q/K/V loads and O stores use the input dtype
+        // (native f16 / packed-u16 F16 emulation / packed-u16 BF16); the
+        // accumulator and softmax stay F32 in-kernel. No F32 materialization
+        // or output cast pass.
+        let fa_dtype = wgpu_flash_attn_dtype(self.dtype, &self.device)?;
 
-        let q_dims = q_c_l.dims();
-        let k_dims = k_c_l.dims();
-        let v_dims = v_c_l.dims();
+        let q_dims = q_l.dims();
+        let k_dims = k_l.dims();
+        let v_dims = v_l.dims();
         let (total_q, num_heads, head_dim) = if q_dims.len() == 3 && q_dims[2] > 0 {
             (q_dims[0], q_dims[1], q_dims[2])
         } else {
@@ -10169,7 +11640,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         }
 
         let out_shape = Shape::from_dims(&[total_q, num_heads, head_dim_v]);
-        let out_f32 = unsafe { q_c.device.alloc_uninit(&out_shape, DType::F32)? };
+        let dst = unsafe { q_buf.device.alloc_uninit(&out_shape, self.dtype)? };
 
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -10199,13 +11670,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             uniform_entry(6),
         ];
 
-        let shader_source = candle_wgpu_kernels::get("flash_attn_varlen.wgsl")
-            .ok_or_else(|| Error::Msg("wgpu flash_attn_varlen shader not found".into()).bt())?
-            .source();
+        let shader_source = candle_wgpu_kernels::flash_attn_varlen_shader(fa_dtype)
+            .ok_or_else(|| Error::Msg("wgpu flash_attn_varlen shader not found".into()).bt())?;
 
         // Dispatched as a 2D grid: x = q rows (one thread per row in chunks to
         // respect the per-dimension workgroup cap), y = q heads.
-        let cap = wgpu_dispatch_wg_cap(&q_c.device);
+        let cap = wgpu_dispatch_wg_cap(&q_buf.device);
         let rows_per_dispatch = cap * WG_SIZE;
         let mut row_base = 0u32;
         while row_base < total_q as u32 {
@@ -10226,18 +11696,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 causal: if causal { 1 } else { 0 },
             };
             // Per-chunk ring slot so in-flight dispatches never share a slot's last write.
-            let param_buffer = q_c.device.write_uniform_params(any_as_bytes(&params))?;
+            let param_buffer = q_buf.device.write_uniform_params(any_as_bytes(&params))?;
             let bindings = [
-                buffer_binding(0, &q_c.buffer),
-                buffer_binding(1, &k_c.buffer),
-                buffer_binding(2, &v_c.buffer),
+                buffer_binding(0, &q_buf.buffer),
+                buffer_binding(1, &k_buf.buffer),
+                buffer_binding(2, &v_buf.buffer),
                 buffer_binding(3, &cu_seqlens_q.buffer),
                 buffer_binding(4, &cu_seqlens_k.buffer),
-                buffer_binding(5, &out_f32.buffer),
+                buffer_binding(5, &dst.buffer),
                 buffer_binding(6, &param_buffer),
             ];
-            q_c.device.run_compute_xyz(
-                shader_source,
+            q_buf.device.run_compute_xyz(
+                &shader_source,
                 &entries,
                 &bindings,
                 (wg_x, num_heads as u32, 1),
@@ -10248,11 +11718,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             row_base += chunk_rows;
         }
 
-        if self.dtype == DType::F32 {
-            return Ok(out_f32);
-        }
-        let out_layout = Layout::contiguous(out_shape);
-        out_f32.to_dtype(&out_layout, self.dtype)
+        Ok(dst)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10301,37 +11767,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         // CUDA_reference invariants: layouts are contiguous. Copy strided or
         // offset views to contiguous buffers so the kernel can index densely.
         let ensure_contiguous = |src: &WgpuStorage, l: &Layout| -> Result<(WgpuStorage, Layout)> {
-            if !l.is_contiguous() || l.start_offset() != 0 {
-                let shape_ref = l.shape();
-                let mut tmp = unsafe { src.device.alloc_uninit(shape_ref, src.dtype)? };
-                src.copy_strided_src(&mut tmp, 0, l)?;
-                Ok((tmp, Layout::contiguous(shape_ref.clone())))
-            } else {
-                Ok((src.try_clone(l)?, l.clone()))
+            if l.is_contiguous() && l.start_offset() == 0 {
+                if let Some(shared) = src.share_contiguous(l) {
+                    return Ok((shared, l.clone()));
+                }
             }
+            let shape_ref = l.shape();
+            let mut tmp = unsafe { src.device.alloc_uninit(shape_ref, src.dtype)? };
+            src.copy_strided_src(&mut tmp, 0, l)?;
+            Ok((tmp, Layout::contiguous(shape_ref.clone())))
         };
         let (q_buf, q_l) = ensure_contiguous(self, layout)?;
         let (k_buf, k_l) = ensure_contiguous(k, k_l)?;
         let (v_buf, v_l) = ensure_contiguous(v, v_l)?;
         let (bt_buf, bt_l) = ensure_contiguous(block_table, block_table_layout)?;
 
-        // F32 compute hub for non-F32 dtypes (F16/BF16 are exactly representable
-        // in F32; accumulator stays F32 like CUDA flash-attn).
-        let to_f32 = |src: WgpuStorage, l: &Layout| -> Result<(WgpuStorage, Layout)> {
-            if src.dtype == DType::F32 {
-                Ok((src, l.clone()))
-            } else {
-                let converted = src.to_dtype(l, DType::F32)?;
-                Ok((converted, Layout::contiguous(l.shape().clone())))
-            }
-        };
-        let (q_c, q_c_l) = to_f32(q_buf, &q_l)?;
-        let (k_c, k_c_l) = to_f32(k_buf, &k_l)?;
-        let (v_c, v_c_l) = to_f32(v_buf, &v_l)?;
+        // Native-dtype kernel: Q/K/V loads and O stores use the input dtype
+        // (native f16 / packed-u16 F16 emulation / packed-u16 BF16); the
+        // accumulator and softmax stay F32 in-kernel. No F32 materialization
+        // or output cast pass.
+        let fa_dtype = wgpu_flash_attn_dtype(self.dtype, &self.device)?;
 
-        let q_dims = q_c_l.dims();
-        let k_dims = k_c_l.dims();
-        let v_dims = v_c_l.dims();
+        let q_dims = q_l.dims();
+        let k_dims = k_l.dims();
+        let v_dims = v_l.dims();
         let (total_q, num_heads, head_dim) = if q_dims.len() == 3 && q_dims[2] > 0 {
             (q_dims[0], q_dims[1], q_dims[2])
         } else {
@@ -10411,7 +11870,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         }
 
         let out_shape = Shape::from_dims(&[total_q, num_heads, head_dim_v]);
-        let out_f32 = unsafe { q_c.device.alloc_uninit(&out_shape, DType::F32)? };
+        let dst = unsafe { q_buf.device.alloc_uninit(&out_shape, self.dtype)? };
 
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -10447,13 +11906,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             uniform_entry(7),
         ];
 
-        let shader_source = candle_wgpu_kernels::get("flash_attn_paged.wgsl")
-            .ok_or_else(|| Error::Msg("wgpu flash_attn_paged shader not found".into()).bt())?
-            .source();
+        let shader_source = candle_wgpu_kernels::flash_attn_paged_shader(fa_dtype)
+            .ok_or_else(|| Error::Msg("wgpu flash_attn_paged shader not found".into()).bt())?;
 
         // Dispatched as a 2D grid: x = q rows (one thread per row in chunks to
         // respect the per-dimension workgroup cap), y = q heads.
-        let cap = wgpu_dispatch_wg_cap(&q_c.device);
+        let cap = wgpu_dispatch_wg_cap(&q_buf.device);
         let rows_per_dispatch = cap * WG_SIZE;
         let mut row_base = 0u32;
         while row_base < total_q as u32 {
@@ -10482,19 +11940,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             // could read the last chunk's params (latent overwrite hazard).
             // Eager write_buffer into a distinct slot keeps each dispatch's
             // params stable without per-call allocations.
-            let param_buffer = q_c.device.write_uniform_params(any_as_bytes(&params))?;
+            let param_buffer = q_buf.device.write_uniform_params(any_as_bytes(&params))?;
             let bindings = [
-                buffer_binding(0, &q_c.buffer),
-                buffer_binding(1, &k_c.buffer),
-                buffer_binding(2, &v_c.buffer),
+                buffer_binding(0, &q_buf.buffer),
+                buffer_binding(1, &k_buf.buffer),
+                buffer_binding(2, &v_buf.buffer),
                 buffer_binding(3, &cu_seqlens_q.buffer),
                 buffer_binding(4, &cu_seqlens_k.buffer),
                 buffer_binding(5, &bt_buf.buffer),
-                buffer_binding(6, &out_f32.buffer),
+                buffer_binding(6, &dst.buffer),
                 buffer_binding(7, &param_buffer),
             ];
-            q_c.device.run_compute_xyz(
-                shader_source,
+            q_buf.device.run_compute_xyz(
+                &shader_source,
                 &entries,
                 &bindings,
                 (wg_x, num_heads as u32, 1),
@@ -10505,11 +11963,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             row_base += chunk_rows;
         }
 
-        if self.dtype == DType::F32 {
-            return Ok(out_f32);
-        }
-        let out_layout = Layout::contiguous(out_shape);
-        out_f32.to_dtype(&out_layout, self.dtype)
+        Ok(dst)
     }
 
     pub fn ggml_rope(
@@ -10541,20 +11995,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         }
         let (dims, strides) = dims4(layout)?;
         let count = layout.shape().elem_count();
-        let in_place = layout.is_contiguous();
+        // The rope kernels process element pairs (one pair per thread), so an
+        // odd element count would leave the final dst element uninitialized.
+        if count % 2 != 0 {
+            return Err(Error::Msg(format!(
+                "wgpu rope requires an even element count, got {count} for shape {:?}",
+                layout.shape()
+            ))
+            .bt());
+        }
+        // Always out-of-place: candle ops never mutate their inputs, and even a
+        // contiguous offset-0 tensor may be a view whose buffer is shared with
+        // other tensors (fused qkv, residual, caller reuse). Vulkan's B15 fix
+        // only guarded non-zero offsets; writing to a fresh dst is the safe
+        // invariant on both backends.
         let offset_src0: u32 = layout.start_offset().try_into()?;
         let dst_strides = contiguous_strides(dims);
-        let dst = if in_place {
-            WgpuStorage {
-                buffer: self.buffer.clone(),
-                device: self.device.clone(),
-                count,
-                dtype: self.dtype,
-            }
-        } else {
-            unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? }
-        };
-        let offset_dst = if in_place { offset_src0 } else { 0 };
+        let dst = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+        let offset_dst = 0u32;
         let theta_scale = freq_base.powf(-2.0 / n_dims as f32);
         let params = WgpuRopeParams {
             offset_src0,
@@ -10599,7 +12057,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             buffer_binding(3, &param_buffer),
         ];
         let shader = if self.dtype == DType::BF16 {
-            bf16_rope_shader()
+            cached_shader_source(8, "bf16_rope", DType::BF16, || Ok(bf16_rope_shader()))?
         } else {
             candle_wgpu_kernels::rope_shader(wgpu_kernel_dtype(self.dtype)?, WG_SIZE)
                 .ok_or_else(|| Error::Msg("wgpu shader rope.wgsl not embedded".into()).bt())?
@@ -10641,6 +12099,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         }
         if sin_layout.shape() != cos_layout.shape() {
             return Err(Error::Msg("wgpu rope cos/sin cos/sin shape mismatch".into()).bt());
+        }
+        if wgpu_f16_emulates_f32(&self.device, self.dtype) {
+            // Adapters without SHADER_F16 (e.g. Polaris/RX 570) cannot compile
+            // the native f16 rope kernel. Run the F32 kernel on offset-aware
+            // F32 casts and round the result back to F16.
+            let x_f32 = self.to_dtype(layout, DType::F32)?;
+            let cos_f32 = cos.to_dtype(cos_layout, DType::F32)?;
+            let sin_f32 = sin.to_dtype(sin_layout, DType::F32)?;
+            let x_l = Layout::contiguous(layout.shape().clone());
+            let cos_l = Layout::contiguous(cos_layout.shape().clone());
+            let sin_l = Layout::contiguous(sin_layout.shape().clone());
+            let out_f32 = x_f32.cos_sin_rope(&x_l, &cos_f32, &cos_l, &sin_f32, &sin_l)?;
+            let out_l = Layout::contiguous(layout.shape().clone());
+            return out_f32.to_dtype(&out_l, DType::F16);
         }
         let half = d / 2;
         let n_threads = b * h * t * half;
@@ -10701,16 +12173,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         // view [rows, hidden] computes the identical result. Re-enter with it.
         if layout.dims().len() > 4 {
             let mut materialized;
-            let src: &Self = if layout.is_contiguous() && layout.start_offset() == 0 {
-                self
+            let (src, flat_offset): (&Self, usize) = if layout.is_contiguous() {
+                (self, layout.start_offset())
             } else {
                 materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
                 <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
-                &materialized
+                (&materialized, 0)
             };
             let hidden = layout.dims()[layout.dims().len() - 1];
             let rows = layout.shape().elem_count() / hidden;
-            let flat = Layout::contiguous(Shape::from(vec![rows, hidden]));
+            let flat = Layout::contiguous_with_offset(Shape::from(vec![rows, hidden]), flat_offset);
             return src.rms_norm(&flat, alpha, alpha_layout, eps);
         }
         // CUDA parity: mixed dtypes and F16 use a GPU-resident F32 hub.
@@ -10730,11 +12202,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         if self.dtype == DType::BF16 && alpha.dtype != DType::BF16 {
             return Err(Error::UnsupportedDTypeForOp(alpha.dtype, "wgpu rms_norm").bt());
         }
-        if !layout.is_contiguous()
-            || layout.start_offset() != 0
-            || !alpha_layout.is_contiguous()
-            || alpha_layout.start_offset() != 0
-        {
+        if !layout.is_contiguous() || !alpha_layout.is_contiguous() {
             let src_shape = layout.shape().clone();
             let alpha_shape = alpha_layout.shape().clone();
             let mut src = unsafe { self.device.alloc_uninit(&src_shape, self.dtype)? };
@@ -10848,16 +12316,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         // the norm spans the last dim and element order is preserved.
         if layout.dims().len() > 4 {
             let mut materialized;
-            let src: &Self = if layout.is_contiguous() && layout.start_offset() == 0 {
-                self
+            let (src, flat_offset): (&Self, usize) = if layout.is_contiguous() {
+                (self, layout.start_offset())
             } else {
                 materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
                 <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
-                &materialized
+                (&materialized, 0)
             };
             let hidden = layout.dims()[layout.dims().len() - 1];
             let rows = layout.shape().elem_count() / hidden;
-            let flat = Layout::contiguous(Shape::from(vec![rows, hidden]));
+            let flat = Layout::contiguous_with_offset(Shape::from(vec![rows, hidden]), flat_offset);
             return src.layer_norm(&flat, alpha, alpha_layout, beta, beta_layout, eps);
         }
         if self.dtype != DType::F32 || alpha.dtype != DType::F32 || beta.dtype != DType::F32 {
@@ -10881,12 +12349,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             }
             return out_f32.to_dtype(&src_f32_layout, out_dtype);
         }
-        if !layout.is_contiguous()
-            || layout.start_offset() != 0
-            || !alpha_layout.is_contiguous()
-            || alpha_layout.start_offset() != 0
-            || !beta_layout.is_contiguous()
-            || beta_layout.start_offset() != 0
+        if !layout.is_contiguous() || !alpha_layout.is_contiguous() || !beta_layout.is_contiguous()
         {
             let src_shape = layout.shape().clone();
             let alpha_shape = alpha_layout.shape().clone();
@@ -11014,19 +12477,36 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         if !matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16) {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu sigmoid").bt());
         }
-        // BF16 isn't a native wgpu shader dtype: compute in F32 (exactly
-        // representable) and cast back, mirroring the F16 emulation below.
-        if self.dtype == DType::BF16 {
-            let src_f32 = self.materialize_to_f32(layout)?;
-            let src_l = Layout::contiguous(layout.shape());
-            let out_f32 = src_f32.sigmoid(&src_l)?;
-            return out_f32.to_dtype(&src_l, DType::BF16);
+        if layout.dims().len() > 4 {
+            let (src, src_l) = self.materialize_rank_gt4_compact(layout)?;
+            return src.sigmoid(&src_l);
         }
-        if wgpu_f16_emulates_f32(&self.device, self.dtype) {
-            let src_f32 = self.materialize_to_f32(layout)?;
-            let src_l = Layout::contiguous(layout.shape());
-            let out_f32 = src_f32.sigmoid(&src_l)?;
-            return out_f32.to_dtype(&src_l, DType::F16);
+        if self.dtype == DType::BF16 {
+            // Packed bf16 sigmoid: decode -> f32 sigmoid -> RNE encode, one pass.
+            let shader = cached_shader_source(10, "sigmoid", DType::BF16, || {
+                Ok(bf16_unary_wgsl("1.0 / (1.0 + exp(-x))"))
+            })?;
+            let count = layout.shape().elem_count();
+            return self.run_unary_like_work(
+                layout,
+                &shader,
+                count.div_ceil(2) as u32,
+                "candle-wgpu-sigmoid-bf16",
+            );
+        }
+        if self.dtype == DType::F16 && !wgpu_shader_f16_enabled(&self.device) {
+            // Packed-u16 f16 sigmoid (decode -> f32 sigmoid -> exact RNE
+            // encode), one pass, no f32 hub.
+            let shader = cached_shader_source(13, "sigmoid", DType::F16, || {
+                Ok(f16_unary_wgsl("return 1.0 / (1.0 + exp(-x));"))
+            })?;
+            let count = layout.shape().elem_count();
+            return self.run_unary_like_work(
+                layout,
+                &shader,
+                count.div_ceil(2) as u32,
+                "candle-wgpu-sigmoid-f16",
+            );
         }
         let shader = unary_shader("sigmoid", self.dtype)?;
         self.run_unary_like(layout, &shader, "candle-wgpu-sigmoid")
@@ -11034,7 +12514,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 
     fn materialize_contiguous(&self, layout: &Layout) -> Result<(Self, Layout)> {
         if layout.is_contiguous() && layout.start_offset() == 0 {
-            return Ok((self.try_clone(layout)?, layout.clone()));
+            // Zero-copy: a contiguous offset-0 view covering the whole storage
+            // already has the dense layout the kernels expect. Cloning the Arc
+            // buffer avoids a full GPU copy plus standalone submit per call
+            // (index_select/gather/scatter/flash-attn/quantized-moe). Prefix
+            // views fall through to the exact-size copy path.
+            if let Some(shared) = self.share_contiguous(layout) {
+                return Ok((shared, layout.clone()));
+            }
         }
         let mut compact = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
         self.copy_strided_src(&mut compact, 0, layout)?;
@@ -11136,11 +12623,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let shader = match src.dtype {
             DType::F32 => candle_wgpu_kernels::get_rows_f32_shader(WG_SIZE),
             DType::F16 => candle_wgpu_kernels::get_rows_f16_shader(WG_SIZE),
-            DType::BF16 => Some(bf16_gather_last_dim_wgsl()),
-            DType::U8 => Some(u8_gather_last_dim_wgsl()),
+            DType::BF16 => Some(candle_wgpu_kernels::ShaderSource::new(
+                bf16_gather_last_dim_wgsl(),
+            )),
+            DType::U8 => Some(candle_wgpu_kernels::ShaderSource::new(
+                u8_gather_last_dim_wgsl(),
+            )),
             DType::U32 => candle_wgpu_kernels::get_rows_u32_shader(WG_SIZE),
-            DType::I64 => Some(i64_gather_last_dim_wgsl()),
-            DType::F64 => Some(f64_gather_last_dim_wgsl()),
+            DType::I64 => Some(candle_wgpu_kernels::ShaderSource::new(
+                i64_gather_last_dim_wgsl(),
+            )),
+            DType::F64 => Some(candle_wgpu_kernels::ShaderSource::new(
+                f64_gather_last_dim_wgsl(),
+            )),
             _ => None,
         }
         .ok_or_else(|| Error::Msg("wgpu shader get_rows.wgsl not embedded".into()).bt())?;
@@ -11354,11 +12849,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let shader = match src.dtype {
             DType::F32 => candle_wgpu_kernels::get_rows_f32_shader(WG_SIZE),
             DType::F16 => candle_wgpu_kernels::get_rows_f16_shader(WG_SIZE),
-            DType::BF16 => Some(bf16_gather_last_dim_wgsl()),
-            DType::U8 => Some(u8_gather_last_dim_wgsl()),
+            DType::BF16 => Some(candle_wgpu_kernels::ShaderSource::new(
+                bf16_gather_last_dim_wgsl(),
+            )),
+            DType::U8 => Some(candle_wgpu_kernels::ShaderSource::new(
+                u8_gather_last_dim_wgsl(),
+            )),
             DType::U32 => candle_wgpu_kernels::get_rows_u32_shader(WG_SIZE),
-            DType::I64 => Some(i64_gather_last_dim_wgsl()),
-            DType::F64 => Some(f64_gather_last_dim_wgsl()),
+            DType::I64 => Some(candle_wgpu_kernels::ShaderSource::new(
+                i64_gather_last_dim_wgsl(),
+            )),
+            DType::F64 => Some(candle_wgpu_kernels::ShaderSource::new(
+                f64_gather_last_dim_wgsl(),
+            )),
             _ => None,
         }
         .ok_or_else(|| Error::Msg("wgpu shader get_rows.wgsl not embedded".into()).bt())?;
@@ -11394,6 +12897,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     ) -> Result<()> {
         let (ids, ids_l) = ids.normalize_index_ids(ids_l)?;
         let (src, src_l) = src.materialize_contiguous(src_l)?;
+        // Zero-copy materialization shares the source Arc. If ids/src alias the
+        // destination buffer (in-place scatter from a view of itself), take a
+        // real copy so the kernel does not read the values it overwrites.
+        let ids = if Arc::ptr_eq(&ids.buffer, &self.buffer) {
+            let mut copy = unsafe { self.device.alloc_uninit(ids_l.shape(), ids.dtype)? };
+            ids.copy_strided_src(&mut copy, 0, &ids_l)?;
+            copy
+        } else {
+            ids
+        };
+        let src = if Arc::ptr_eq(&src.buffer, &self.buffer) {
+            let mut copy = unsafe { self.device.alloc_uninit(src_l.shape(), src.dtype)? };
+            src.copy_strided_src(&mut copy, 0, &src_l)?;
+            copy
+        } else {
+            src
+        };
         if !dst_l.is_contiguous() || dst_l.start_offset() != 0 {
             let mut compact = unsafe { self.device.alloc_uninit(dst_l.shape(), self.dtype)? };
             self.copy_strided_src(&mut compact, 0, dst_l)?;
@@ -11518,6 +13038,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     ) -> Result<()> {
         let (ids, ids_l) = ids.normalize_index_ids(ids_l)?;
         let (src, src_l) = src.materialize_contiguous(src_l)?;
+        // Same aliasing guard as scatter_set: shared zero-copy inputs must not
+        // overlap the destination buffer the kernel updates in place.
+        let ids = if Arc::ptr_eq(&ids.buffer, &self.buffer) {
+            let mut copy = unsafe { self.device.alloc_uninit(ids_l.shape(), ids.dtype)? };
+            ids.copy_strided_src(&mut copy, 0, &ids_l)?;
+            copy
+        } else {
+            ids
+        };
+        let src = if Arc::ptr_eq(&src.buffer, &self.buffer) {
+            let mut copy = unsafe { self.device.alloc_uninit(src_l.shape(), src.dtype)? };
+            src.copy_strided_src(&mut copy, 0, &src_l)?;
+            copy
+        } else {
+            src
+        };
         if !dst_l.is_contiguous() || dst_l.start_offset() != 0 {
             let mut compact = unsafe { self.device.alloc_uninit(dst_l.shape(), self.dtype)? };
             self.copy_strided_src(&mut compact, 0, dst_l)?;
@@ -11689,10 +13225,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     ) -> Result<Self> {
         debug_assert_eq!(m, 1);
         let dst_shape = Shape::from(vec![b, m, n]);
-        // Native f16 GEMV accumulates/writes f32, then the caller rounds to F16
-        // (same behaviour as the tail of the generic native-f16 GEMM path); F32
-        // writes f32 directly.
-        let native_dst_dtype = if self.dtype == DType::F16 {
+        // With SHADER_F16 the native f16 GEMV stores the exact f16 rounding of
+        // its f32 accumulator directly (no f32 dst temp + conversion dispatch).
+        // Without SHADER_F16 keep the historical f32 dst + cast-back path.
+        let native_f16_out = self.dtype == DType::F16 && wgpu_shader_f16_enabled(&self.device);
+        let native_dst_dtype = if self.dtype == DType::F16 && !native_f16_out {
             DType::F32
         } else {
             self.dtype
@@ -11728,15 +13265,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             buffer_binding(2, &dst.buffer),
             buffer_binding(3, &param_buffer),
         ];
-        let shader_storage = candle_wgpu_kernels::gemv_shader(wgpu_kernel_dtype(self.dtype)?)
-            .ok_or_else(|| Error::Msg("wgpu shader gemv.wgsl not embedded".into()).bt())?;
+        let shader_storage = if native_f16_out {
+            candle_wgpu_kernels::gemv_shader_out(
+                wgpu_kernel_dtype(self.dtype)?,
+                candle_wgpu_kernels::DType::F16,
+            )
+        } else {
+            candle_wgpu_kernels::gemv_shader(wgpu_kernel_dtype(self.dtype)?)
+        }
+        .ok_or_else(|| Error::Msg("wgpu shader gemv.wgsl not embedded".into()).bt())?;
         let shader = shader_storage.as_str();
         // One thread per output column: grid.x = ceil(n / WG_SIZE).
         let total_wg = n.div_ceil(WG_SIZE as usize);
         let (wg_x, wg_y) =
             compute_2d_workgroups(total_wg.try_into()?, wgpu_dispatch_wg_cap(&self.device));
         self.device.run_compute_xyz(
-            shader,
+            &shader,
             &entries,
             &bindings,
             (wg_x, wg_y, 1),
@@ -11818,7 +13362,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             wgpu_dispatch_wg_cap(&self.device),
         );
         self.device.run_compute_xyz(
-            shader,
+            &shader,
             &entries,
             &bindings,
             (wg_x, wg_y, 1),
@@ -11908,7 +13452,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             wgpu_dispatch_wg_cap(&self.device),
         );
         self.device.run_compute_xyz(
-            shader,
+            &shader,
             &entries,
             &bindings,
             (wg_x, wg_y, 1),
@@ -11939,12 +13483,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             let lhs = if self.dtype != promote_to {
                 self.to_dtype(lhs_l, promote_to)?
             } else {
-                self.try_clone(lhs_l)?
+                self.materialize_contiguous(lhs_l)?.0
             };
             let rhs = if rhs.dtype != promote_to {
                 rhs.to_dtype(rhs_l, promote_to)?
             } else {
-                rhs.try_clone(rhs_l)?
+                rhs.materialize_contiguous(rhs_l)?.0
             };
             let flat_lhs = Layout::contiguous(lhs_l.shape().clone());
             let flat_rhs = Layout::contiguous(rhs_l.shape().clone());
@@ -12032,7 +13576,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             && m == 1
             && lhs_l.dims()[..rank - 2] == rhs_l.dims()[..rank - 2]
             && lhs_l.is_contiguous()
-            && lhs_l.start_offset() == 0
             && Self::batched_gemv_inner_contiguous(rhs_l)
         {
             let dst = self.run_ctx_gemv_f32(rhs, lhs_l, rhs_l, b, m, n, k)?;
@@ -12055,10 +13598,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             && ((rhs_l.is_contiguous() && rhs_l.stride()[1] == 1) || rhs_l.stride()[0] == 1)
         {
             let dst = self.run_m1_gemv(rhs, lhs_l, rhs_l, b, m, n, k)?;
-            // F32: `run_m1_gemv` writes f32 directly (native_dst_dtype == F32), so
-            // return it unchanged. F16: GEMV accumulates/writes f32, then round to
-            // F16 — same as the generic native-f16 GEMM tail.
-            if self.dtype == DType::F16 {
+            // F32 and native-F16 (SHADER_F16) GEMV already write the final dst
+            // dtype. Only the legacy F16-without-SHADER_F16 path produced an f32
+            // dst that still needs rounding back to F16.
+            if dst.dtype != self.dtype {
                 let out_l = Layout::contiguous(Shape::from(vec![b, m, n]));
                 return dst.to_dtype(&out_l, self.dtype);
             }
@@ -12066,7 +13609,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         }
 
         let mut lhs_contiguous = None;
-        let (lhs, lhs_layout) = if lhs_l.is_contiguous() && lhs_l.start_offset() == 0 {
+        let (lhs, lhs_layout) = if lhs_l.is_contiguous() {
             (self, lhs_l.clone())
         } else {
             let mut tmp = unsafe { self.device.alloc_uninit(lhs_l.shape(), self.dtype)? };
@@ -12077,6 +13620,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 Layout::contiguous(lhs_l.shape().clone()),
             )
         };
+        let (_, lhs_offset_residual) =
+            storage_view_aligned_offset(&self.device, self.dtype, lhs_layout.start_offset())?;
 
         // Large F32 GEMM binds contiguous (K,N) RHS as a virtual B^T via
         // stride_0k — measured faster than materializing on RTX 3060 (including
@@ -12165,11 +13710,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         };
 
         let dst_shape = Shape::from(vec![b, m, n]);
-        // Native F16 kernels read f16 inputs but accumulate/write f32 dst (see
-        // mul_mat.wgsl / mul_mat_reg_tile.wgsl). Allocate the f32-sized buffer so
-        // the shader does not overflow, then downconvert the result to F16 at the
-        // end. BF16's shader writes packed-bf16 directly (same byte count).
-        let native_dst_dtype = if self.dtype == DType::F16 {
+        // With SHADER_F16 the native F16 GEMM kernels store the exact f16
+        // rounding of their f32 accumulators directly into an F16 dst buffer
+        // (mul_mat.wgsl / mul_mat_reg_tile.wgsl with DST_F16), avoiding the
+        // full-size f32 temp and conversion dispatch. Without SHADER_F16 (the
+        // RX 570 path) keep the historical f32 dst + cast-back behaviour.
+        // BF16's shader already writes packed-bf16 directly (same byte count).
+        let native_f16_out = self.dtype == DType::F16 && wgpu_shader_f16_enabled(&self.device);
+        let native_dst_dtype = if self.dtype == DType::F16 && !native_f16_out {
             DType::F32
         } else {
             self.dtype
@@ -12180,7 +13728,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let lhs_k_stride = 1usize;
         let params = MulMatParams {
             offset_src0: 0,
-            offset_src1: 0,
+            offset_src1: lhs_offset_residual,
             offset_dst: 0,
             m: n.try_into()?,
             n: m.try_into()?,
@@ -12216,7 +13764,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let matmul_label: &'static str;
         let mut use_reg_tile = false;
         let mut use_warptile = false;
-        let shader: &str = match self.dtype {
+        let shader: &candle_wgpu_kernels::ShaderSource = match self.dtype {
             DType::F32 => {
                 // Portable WebGPU (wasm32): use the generic dense GEMM only.
                 // Warptile / reg-tile / coop paths are tuned and validated on
@@ -12266,15 +13814,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                         // 1024³ 0.53 vs 0.55 sync / 0.426 vs 0.446 batch20;
                         // 64×4096 0.545 vs 0.685 sync / 0.448 vs 0.585 batch20.
                         matmul_label = "candle-wgpu-matmul-coop64";
-                        candle_wgpu_kernels::matmul_coop_64_shader().ok_or_else(|| {
-                            Error::Msg("wgpu shader mul_mat_coop_64.wgsl not embedded".into()).bt()
-                        })?
+                        shader_storage =
+                            candle_wgpu_kernels::matmul_coop_64_shader().ok_or_else(|| {
+                                Error::Msg("wgpu shader mul_mat_coop_64.wgsl not embedded".into())
+                                    .bt()
+                            })?;
+                        &shader_storage
                     } else if m >= 64 && n >= 64 && k >= 64 && params.stride_1k == 1 {
                         matmul_label = "candle-wgpu-matmul-warptile";
                         use_warptile = true;
-                        candle_wgpu_kernels::matmul_warptile_shader().ok_or_else(|| {
-                            Error::Msg("wgpu shader mul_mat_warptile.wgsl not embedded".into()).bt()
-                        })?
+                        shader_storage =
+                            candle_wgpu_kernels::matmul_warptile_shader().ok_or_else(|| {
+                                Error::Msg("wgpu shader mul_mat_warptile.wgsl not embedded".into())
+                                    .bt()
+                            })?;
+                        &shader_storage
                     } else if m.max(n) >= 32 && k >= 32 {
                         matmul_label = "candle-wgpu-matmul-fast";
                         use_reg_tile = true;
@@ -12357,17 +13911,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                         && params.offset_src0.is_multiple_of(4)
                         && params.offset_src1.is_multiple_of(4)
                         && params.offset_dst.is_multiple_of(4);
-                    shader_storage = candle_wgpu_kernels::matmul_fast_shader(
-                        wgpu_kernel_dtype(DType::F16)?,
-                        vectorized,
-                    )
+                    shader_storage = if native_f16_out {
+                        candle_wgpu_kernels::matmul_fast_shader_out(
+                            wgpu_kernel_dtype(DType::F16)?,
+                            vectorized,
+                            candle_wgpu_kernels::DType::F16,
+                        )
+                    } else {
+                        candle_wgpu_kernels::matmul_fast_shader(
+                            wgpu_kernel_dtype(DType::F16)?,
+                            vectorized,
+                        )
+                    }
                     .ok_or_else(|| {
                         Error::Msg("wgpu shader mul_mat_reg_tile.wgsl not embedded".into()).bt()
                     })?;
                     &shader_storage
                 } else {
                     matmul_label = "candle-wgpu-matmul";
-                    shader_storage = candle_wgpu_kernels::matmul_f16_shader().ok_or_else(|| {
+                    shader_storage = if native_f16_out {
+                        candle_wgpu_kernels::matmul_f16_shader_out(candle_wgpu_kernels::DType::F16)
+                    } else {
+                        candle_wgpu_kernels::matmul_f16_shader()
+                    }
+                    .ok_or_else(|| {
                         Error::Msg("wgpu shader mul_mat.wgsl not embedded".into()).bt()
                     })?;
                     &shader_storage
@@ -12382,17 +13949,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             }
             DType::F64 => {
                 matmul_label = "candle-wgpu-matmul-f64";
-                candle_wgpu_kernels::matmul_f64_shader().ok_or_else(|| {
+                shader_storage = candle_wgpu_kernels::matmul_f64_shader().ok_or_else(|| {
                     Error::Msg("wgpu shader mul_mat_f64.wgsl not embedded".into()).bt()
-                })?
+                })?;
+                &shader_storage
             }
             _ => {
                 return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu matmul").bt());
             }
         };
         let max_binding_bytes = self.device.inner.limits.max_storage_buffer_binding_size as usize;
+        let align = self.device.inner.limits.min_storage_buffer_offset_alignment as usize;
         let dst_bytes = byte_len(native_dst_dtype, b * m * n, "wgpu matmul dst")?;
-        let lhs_bytes = layout_binding_bytes(lhs, &lhs_layout);
+        let lhs_bytes = layout_binding_bytes(lhs, &lhs_layout)
+            .saturating_add(if lhs_offset_residual != 0 { align } else { 0 });
         let rhs_bytes = layout_binding_bytes(rhs_t, &rhs_t_layout);
         let input_elem_size = self.dtype.size_in_bytes();
         let dst_elem_size = native_dst_dtype.size_in_bytes();
@@ -12418,9 +13988,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 }
                 return Err(Error::Msg(msg).bt());
             }
-            if matrix_bytes > max_binding_bytes
-                || lhs_matrix_bytes > max_binding_bytes
-                || rhs_matrix_bytes > max_binding_bytes
+            if matrix_bytes.saturating_add(align) > max_binding_bytes
+                || lhs_matrix_bytes.saturating_add(align) > max_binding_bytes
+                || rhs_matrix_bytes.saturating_add(align) > max_binding_bytes
             {
                 return Err(Error::Msg(format!(
                     "wgpu matmul per-batch binding exceeds max_storage_buffer_binding_size (dst={matrix_bytes}, lhs={lhs_matrix_bytes}, rhs={rhs_matrix_bytes}, max={max_binding_bytes})"
@@ -12435,11 +14005,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             chunk_params.bs03 = 1;
             chunk_params.broadcast2 = 1;
             chunk_params.broadcast3 = 1;
-            let matrix_elems_u64 = matrix_elems as u64;
-            let lhs_matrix_elems_u64 = (m * k) as u64;
-            let rhs_matrix_elems_u64 = (n * k) as u64;
-            let input_elem_size_u64 = input_elem_size as u64;
-            let dst_elem_size_u64 = dst_elem_size as u64;
+            let matrix_elems = m * n;
             for batch_idx in 0..b {
                 let dst2_idx = batch_idx % bs02;
                 let dst3_idx = batch_idx / bs02;
@@ -12447,38 +14013,45 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 let src03_idx = dst3_idx;
                 let src12_idx = dst2_idx;
                 let src13_idx = dst3_idx;
-                let rhs_elem_off = params.offset_src0 as u64
-                    + (src03_idx as u64 * rhs_stride_batch_outer as u64
-                        + src02_idx as u64 * rhs_stride_batch_inner as u64);
-                let lhs_elem_off = params.offset_src1 as u64
-                    + (src13_idx as u64 * lhs_stride_batch_outer as u64
-                        + src12_idx as u64 * lhs_stride_batch_inner as u64);
+                let rhs_elem_off = rhs_t_layout.start_offset()
+                    + src03_idx * rhs_stride_batch_outer
+                    + src02_idx * rhs_stride_batch_inner;
+                let lhs_elem_off = lhs_layout.start_offset()
+                    + src13_idx * lhs_stride_batch_outer
+                    + src12_idx * lhs_stride_batch_inner;
+                let dst_elem_off = batch_idx * matrix_elems;
+                let (rhs_binding, rhs_residual) = storage_view_binding_with_offset(
+                    &self.device,
+                    0,
+                    &rhs_t.buffer,
+                    rhs_t.dtype,
+                    rhs_elem_off,
+                    n * k,
+                )?;
+                let (lhs_binding, lhs_residual) = storage_view_binding_with_offset(
+                    &self.device,
+                    1,
+                    &lhs.buffer,
+                    lhs.dtype,
+                    lhs_elem_off,
+                    m * k,
+                )?;
+                let (dst_binding, dst_residual) = storage_view_binding_with_offset(
+                    &self.device,
+                    2,
+                    &dst.buffer,
+                    dst.dtype,
+                    dst_elem_off,
+                    m * n,
+                )?;
                 let mut dispatch_params = chunk_params;
-                dispatch_params.offset_src0 = 0;
-                dispatch_params.offset_src1 = 0;
-                dispatch_params.offset_dst = 0;
-                let dst_offset_bytes = (batch_idx as u64)
-                    .saturating_mul(matrix_elems_u64)
-                    .saturating_mul(dst_elem_size_u64);
+                dispatch_params.offset_src0 = rhs_residual;
+                dispatch_params.offset_src1 = lhs_residual;
+                dispatch_params.offset_dst = dst_residual;
                 let batch_bindings = [
-                    buffer_binding_range(
-                        0,
-                        &rhs_t.buffer,
-                        rhs_elem_off.saturating_mul(input_elem_size_u64),
-                        rhs_matrix_elems_u64.saturating_mul(input_elem_size_u64),
-                    )?,
-                    buffer_binding_range(
-                        1,
-                        &lhs.buffer,
-                        lhs_elem_off.saturating_mul(input_elem_size_u64),
-                        lhs_matrix_elems_u64.saturating_mul(input_elem_size_u64),
-                    )?,
-                    buffer_binding_range(
-                        2,
-                        &dst.buffer,
-                        dst_offset_bytes,
-                        matrix_elems_u64.saturating_mul(dst_elem_size_u64),
-                    )?,
+                    rhs_binding,
+                    lhs_binding,
+                    dst_binding,
                     uniform_binding_dyn(3, &param_buffer, slot)?,
                 ];
                 let off = self.device.reserve_uniform_slot()?;
@@ -12494,7 +14067,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             }
         } else {
             let rhs_bind = storage_layout_binding(rhs_t, &rhs_t_layout, 0)?;
-            let lhs_bind = storage_layout_binding(lhs, &lhs_layout, 1)?;
+            let (lhs_bind, lhs_bind_residual) = storage_view_binding_with_offset(
+                &self.device,
+                1,
+                &lhs.buffer,
+                lhs.dtype,
+                lhs_layout.start_offset(),
+                lhs_layout.shape().elem_count(),
+            )?;
+            debug_assert_eq!(lhs_bind_residual, lhs_offset_residual);
             let dst_bind = storage_layout_binding(&dst, &dst_layout, 2)?;
             let bindings = [
                 rhs_bind,
@@ -12549,7 +14130,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         }
         drop(lhs_contiguous);
         if native_dst_dtype != self.dtype {
-            // Native F16 kernel produced an f32 dst; round it back to F16.
+            // Legacy F16-without-SHADER_F16 path produced an f32 dst; round it
+            // back to F16. Native SHADER_F16 F16 kernels write F16 directly.
             let out_l = Layout::contiguous(Shape::from(vec![b, m, n]));
             return dst.to_dtype(&out_l, self.dtype);
         }
@@ -13625,14 +15207,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         ids_l: &Layout,
         dim: usize,
     ) -> Result<Self> {
-        if !self
-            .device
-            .inner
-            .features
-            .contains(wgpu::Features::SHADER_F16)
-        {
-            return Err(unsupported("quantized index_select requires shader-f16"));
-        }
         if ids.dtype != DType::U32 {
             return Err(
                 Error::UnsupportedDTypeForOp(ids.dtype, "wgpu quantized index_select ids").bt(),
@@ -13669,6 +15243,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         dst_dims[dim] = ids_len;
         let dst_shape = Shape::from(dst_dims);
         let dst = unsafe { self.device.alloc_uninit(&dst_shape, DType::F32)? };
+        let shader = candle_wgpu_kernels::quantized_get_rows_f32_shader(
+            wgpu_quantized_dtype(qdtype)?,
+            WG_SIZE,
+        )
+        .ok_or_else(|| Error::Msg("wgpu quantized get_rows shader not embedded".into()).bt())?;
+        if dst_shape.elem_count() == 0 {
+            // Empty output: skip building bindings/dispatching. The src may be
+            // a 4-byte dummy buffer that struct-typed shaders reject at bind
+            // group validation (min binding size).
+            return Ok(dst);
+        }
         let params = GetRowsParams {
             offset_src: 0,
             offset_idx: ids_l.start_offset().try_into()?,
@@ -13696,11 +15281,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             storage_entry(2, false),
             uniform_entry(3),
         ];
-        let shader = candle_wgpu_kernels::quantized_get_rows_f32_shader(
-            wgpu_quantized_dtype(qdtype)?,
-            WG_SIZE,
-        )
-        .ok_or_else(|| Error::Msg("wgpu quantized get_rows shader not embedded".into()).bt())?;
         // The get-rows destination can be very large (e.g. an embedding/selection
         // over the whole vocab, [left, ids_len, right] f32), and wgpu caps a single
         // storage binding at `max_storage_buffer_binding_size`. The src (weight) and
@@ -13795,6 +15375,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let dst_shape = Shape::from(elem_count);
         if qdtype == GgmlDType::F32 {
             let dst = unsafe { self.device.alloc_uninit(&dst_shape, DType::F32)? };
+            if elem_count == 0 {
+                return Ok(dst);
+            }
             let size = byte_len(DType::F32, elem_count, "wgpu raw-float dequantize")?;
             let mut encoder =
                 self.device
@@ -13858,6 +15441,9 @@ fn main(
 "#
         );
         let dst = unsafe { self.device.alloc_uninit(&dst_shape, DType::F32)? };
+        if elem_count == 0 {
+            return Ok(dst);
+        }
         // Reuse the 4-u32 uniform block layout; the shader only reads the
         // first field (`ne`), which maps onto `offset_src` here.
         let params = ArgMaxParams {
@@ -13884,6 +15470,85 @@ fn main(
             &bindings,
             workgroups,
             "candle-wgpu-quant-raw-float",
+        )?;
+        Ok(dst)
+    }
+
+    /// Dequantize a quantized weight buffer directly into a flat f32 storage
+    /// with a no-ids block kernel (one invocation per quantized block). Scales
+    /// are decoded with core WGSL `unpack2x16float`, so this needs neither
+    /// `SHADER_F16` nor a CPU round-trip.
+    pub(crate) fn quantized_dequantize_f32(
+        &self,
+        qdtype: GgmlDType,
+        elem_count: usize,
+    ) -> Result<Self> {
+        if matches!(qdtype, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16) {
+            return self.quantized_raw_float_dequantize_f32(qdtype, elem_count);
+        }
+        if self.dtype != DType::U8 {
+            return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu quantized dequantize").bt());
+        }
+        let block_size = qdtype.block_size();
+        if !elem_count.is_multiple_of(block_size) {
+            crate::bail!(
+                "wgpu quantized dequantize expects element count divisible by block size {block_size}, got {elem_count}"
+            )
+        }
+        let num_blocks = elem_count / block_size;
+        let dst_shape = Shape::from(elem_count);
+        let dst = unsafe { self.device.alloc_uninit(&dst_shape, DType::F32)? };
+        // Resolve the shader before the empty fast path so unsupported dtypes
+        // keep their error/fallback behavior.
+        let shader = candle_wgpu_kernels::quantized_dequantize_f32_shader(
+            wgpu_quantized_dtype(qdtype)?,
+            WG_SIZE,
+        )
+        .ok_or_else(|| Error::Msg("wgpu quantized dequantize shader not embedded".into()).bt())?;
+        if num_blocks == 0 {
+            // Empty tensors bind a 4-byte dummy src buffer, but struct-typed
+            // shaders require a larger min binding size and fail wgpu
+            // validation (poisoning the batch). Skip the submit entirely.
+            return Ok(dst);
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct DequantParams {
+            ne: u32,
+            _pad0: u32,
+            _pad1: u32,
+            _pad2: u32,
+        }
+        const _: () = assert!(size_of::<DequantParams>() <= 256);
+
+        let params = DequantParams {
+            ne: num_blocks.try_into()?,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let param_buffer = self.device.write_uniform_params(any_as_bytes(&params))?;
+        let entries = [
+            storage_entry(0, false),
+            storage_entry(1, false),
+            uniform_entry(2),
+        ];
+        let bindings = [
+            buffer_binding(0, &self.buffer),
+            buffer_binding(1, &dst.buffer),
+            buffer_binding(2, &param_buffer),
+        ];
+        let total_wg = params.ne.div_ceil(WG_SIZE);
+        let (wg_x, wg_y) = compute_2d_workgroups(total_wg, wgpu_dispatch_wg_cap(&self.device));
+        self.device.run_compute_xyz(
+            &shader,
+            &entries,
+            &bindings,
+            (wg_x, wg_y, 1),
+            &[],
+            None,
+            "candle-wgpu-quant-dequantize",
         )?;
         Ok(dst)
     }
@@ -13959,7 +15624,11 @@ fn main(
     /// CPU `QMatMul` contract (which quantizes the activation before the dot).
     /// The round-trip is applied only when `qdtype == Q8_1`; all other quant
     /// dtypes feed the raw activation as before.
-    pub(crate) fn quantize_q8_1_lhs_roundtrip(&self, elem_count: usize) -> Result<WgpuStorage> {
+    pub(crate) fn quantize_q8_1_lhs_roundtrip(
+        &self,
+        elem_count: usize,
+        offset_src: usize,
+    ) -> Result<WgpuStorage> {
         if self.dtype != DType::F32 && self.dtype != DType::F16 {
             return Err(Error::UnsupportedDTypeForOp(
                 self.dtype,
@@ -13980,7 +15649,7 @@ fn main(
             ne: u32,
             num_blocks: u32,
             src_is_f16: u32,
-            _pad0: u32,
+            offset_src: u32,
         }
         const _: () = assert!(size_of::<QuantizeParams>() <= 256);
 
@@ -13988,7 +15657,7 @@ fn main(
             ne: elem_count as u32,
             num_blocks: num_blocks as u32,
             src_is_f16,
-            _pad0: 0,
+            offset_src: offset_src.try_into()?,
         };
 
         let param_buffer = self.device.write_uniform_params(any_as_bytes(&params))?;
@@ -14029,7 +15698,11 @@ fn main(
     /// per-32 f16-scaled Q8_1 grid. Rounding the activation to the wrong grid
     /// leaves a deterministic ~1e-5 nmse per-layer deviation from the CPU
     /// reference that compounds to ~1e-2 in whole-model logits.
-    pub(crate) fn quantize_q8_k_lhs_roundtrip(&self, elem_count: usize) -> Result<WgpuStorage> {
+    pub(crate) fn quantize_q8_k_lhs_roundtrip(
+        &self,
+        elem_count: usize,
+        offset_src: usize,
+    ) -> Result<WgpuStorage> {
         if self.dtype != DType::F32 && self.dtype != DType::F16 {
             return Err(Error::UnsupportedDTypeForOp(
                 self.dtype,
@@ -14056,6 +15729,7 @@ fn main(
             num_blocks: u32,
             src_is_f16: u32,
             num_wg_x: u32,
+            offset_src: u32,
         }
         const _: () = assert!(size_of::<QuantizeParams>() <= 256);
 
@@ -14069,6 +15743,7 @@ fn main(
             num_blocks: num_blocks as u32,
             src_is_f16,
             num_wg_x: wg_x,
+            offset_src: offset_src.try_into()?,
         };
 
         let param_buffer = self.device.write_uniform_params(any_as_bytes(&params))?;
@@ -14111,12 +15786,13 @@ fn main(
         &self,
         qdtype: GgmlDType,
         elem_count: usize,
+        offset_src: usize,
     ) -> Result<WgpuStorage> {
         match qdtype {
             GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K => {
-                self.quantize_q8_k_lhs_roundtrip(elem_count)
+                self.quantize_q8_k_lhs_roundtrip(elem_count, offset_src)
             }
-            _ => self.quantize_q8_1_lhs_roundtrip(elem_count),
+            _ => self.quantize_q8_1_lhs_roundtrip(elem_count, offset_src),
         }
     }
 
@@ -14516,14 +16192,6 @@ fn main(
         storage: &Self,
         layout: &Layout,
     ) -> Result<(Self, Shape)> {
-        if !self
-            .device
-            .inner
-            .features
-            .contains(wgpu::Features::SHADER_F16)
-        {
-            return Err(unsupported("quantized matmul requires shader-f16"));
-        }
         if storage.dtype != DType::F32 && storage.dtype != DType::F16 {
             return Err(Error::UnsupportedDTypeForOp(storage.dtype, "wgpu quantized matmul").bt());
         }
@@ -14552,7 +16220,7 @@ fn main(
         let dst_shape = Shape::from(dst_dims);
         if rank > 2 {
             let mut src_contiguous = None;
-            let (src, _src_layout) = if layout.is_contiguous() && layout.start_offset() == 0 {
+            let (src, src_layout) = if layout.is_contiguous() {
                 (storage, layout.clone())
             } else {
                 let mut tmp =
@@ -14565,7 +16233,8 @@ fn main(
                 )
             };
             let flat_m = layout.shape().elem_count() / k;
-            let flat_layout = Layout::contiguous(Shape::from((flat_m, k)));
+            let flat_layout =
+                Layout::contiguous_with_offset(Shape::from((flat_m, k)), src_layout.start_offset());
             let (dst, _) = self.quantized_matmul(qdtype, qshape, src, &flat_layout)?;
             drop(src_contiguous);
             return Ok((dst, dst_shape));
@@ -14575,7 +16244,7 @@ fn main(
         }
 
         let mut src_contiguous = None;
-        let (src, src_layout) = if layout.is_contiguous() && layout.start_offset() == 0 {
+        let (src, src_layout) = if layout.is_contiguous() {
             (storage, layout.clone())
         } else {
             let mut tmp = unsafe { storage.device.alloc_uninit(layout.shape(), storage.dtype)? };
@@ -14600,8 +16269,11 @@ fn main(
         // Q8K grid is chosen per dtype by `quantize_lhs_roundtrip_for`; using
         // the Q8_1 grid for them was a ~1e-5 nmse per-layer mismatch vs the CPU
         // reference that failed the whole-model Q4_K_M gate on both backends.
-        let q8_1_owned: Option<WgpuStorage> =
-            Some(src.quantize_lhs_roundtrip_for(qdtype, src_layout.shape().elem_count())?);
+        let q8_1_owned: Option<WgpuStorage> = Some(src.quantize_lhs_roundtrip_for(
+            qdtype,
+            src_layout.shape().elem_count(),
+            src_layout.start_offset(),
+        )?);
         let (src, src_layout) = match &q8_1_owned {
             Some(rc) => (rc, Layout::contiguous(src_layout.shape().clone())),
             None => (src, src_layout),
@@ -14706,16 +16378,17 @@ fn main(
         storage: &Self,
         layout: &Layout,
     ) -> Result<(Self, Shape)> {
-        if !self
-            .device
-            .inner
-            .features
-            .contains(wgpu::Features::SHADER_F16)
-        {
-            return Err(unsupported("quantized matvec requires shader-f16"));
-        }
         if storage.dtype != DType::F32 && storage.dtype != DType::F16 {
             return Err(Error::UnsupportedDTypeForOp(storage.dtype, "wgpu quantized matvec").bt());
+        }
+        if storage.dtype == DType::F16
+            && !storage
+                .device
+                .inner
+                .features
+                .contains(wgpu::Features::SHADER_F16)
+        {
+            return Err(unsupported("quantized matvec f16"));
         }
         let rank = layout.dims().len();
         let (n, k) = qshape.dims2()?;
@@ -14729,7 +16402,7 @@ fn main(
         }
 
         let mut src_contiguous = None;
-        let (src, src_layout) = if layout.is_contiguous() && layout.start_offset() == 0 {
+        let (src, src_layout) = if layout.is_contiguous() {
             (storage, layout.clone())
         } else {
             let mut tmp = unsafe { storage.device.alloc_uninit(layout.shape(), storage.dtype)? };
@@ -14750,11 +16423,15 @@ fn main(
         // matvec path previously skipped this for every dtype except Q8_1,
         // including the k-quants whose Q8K grid the CPU reference uses.
         let q8_1_owned: Option<WgpuStorage> = match qdtype {
-            GgmlDType::Q8_1 => {
-                Some(src.quantize_q8_1_lhs_roundtrip(src_layout.shape().elem_count())?)
-            }
+            GgmlDType::Q8_1 => Some(src.quantize_q8_1_lhs_roundtrip(
+                src_layout.shape().elem_count(),
+                src_layout.start_offset(),
+            )?),
             GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K => {
-                Some(src.quantize_q8_k_lhs_roundtrip(src_layout.shape().elem_count())?)
+                Some(src.quantize_q8_k_lhs_roundtrip(
+                    src_layout.shape().elem_count(),
+                    src_layout.start_offset(),
+                )?)
             }
             _ => None,
         };
@@ -14894,14 +16571,15 @@ fn main(
         }
 
         let ensure_contiguous = |src: &WgpuStorage, l: &Layout| -> Result<(WgpuStorage, Layout)> {
-            if !l.is_contiguous() || l.start_offset() != 0 {
-                let shape_ref = l.shape();
-                let mut tmp = unsafe { src.device.alloc_uninit(shape_ref, src.dtype)? };
-                src.copy_strided_src(&mut tmp, 0, l)?;
-                Ok((tmp, Layout::contiguous(shape_ref.clone())))
-            } else {
-                Ok((src.try_clone(l)?, l.clone()))
+            if l.is_contiguous() && l.start_offset() == 0 {
+                if let Some(shared) = src.share_contiguous(l) {
+                    return Ok((shared, l.clone()));
+                }
             }
+            let shape_ref = l.shape();
+            let mut tmp = unsafe { src.device.alloc_uninit(shape_ref, src.dtype)? };
+            src.copy_strided_src(&mut tmp, 0, l)?;
+            Ok((tmp, Layout::contiguous(shape_ref.clone())))
         };
 
         let (src, _) = ensure_contiguous(storage, layout)?;
@@ -15260,9 +16938,9 @@ fn main(
         let dst = unsafe { self.device.alloc_uninit(layout.shape(), DType::F32)? };
         let params = F64CastParams {
             ne: ne.try_into()?,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
+            wg_base: 0,
+            chunk_wi: 0,
+            offset_src: 0,
         };
         const _: () = assert!(size_of::<F64CastParams>() <= 256);
         let param_buffer = self.device.write_uniform_params(any_as_bytes(&params))?;
@@ -15422,9 +17100,9 @@ fn main(
         let dst = unsafe { self.device.alloc_uninit(layout.shape(), DType::F8E4M3)? };
         let params = F64CastParams {
             ne: ne.try_into()?,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
+            wg_base: 0,
+            chunk_wi: 0,
+            offset_src: 0,
         };
         const _: () = assert!(size_of::<F64CastParams>() <= 256);
         let param_buffer = self.device.write_uniform_params(any_as_bytes(&params))?;
@@ -15495,6 +17173,7 @@ impl BackendStorage for WgpuStorage {
                 device: self.device.clone(),
                 count: self.count,
                 dtype: self.dtype,
+                lifecycle: Arc::new(()),
             });
         }
         let mut out = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
@@ -15520,14 +17199,10 @@ impl BackendStorage for WgpuStorage {
         let gpu = match self.dtype {
             DType::F32 => self.run_scale(layout, mul as f32, add as f32),
             DType::F16 => {
-                let src_f32 = self.materialize_to_f32(layout)?;
-                let src_f32_layout = if layout.dims().len() > 4 {
-                    Layout::contiguous(Self::compact_rank_gt4_shape(layout))
-                } else {
-                    Layout::contiguous(layout.shape())
-                };
-                let scaled = src_f32.run_scale(&src_f32_layout, mul as f32, add as f32)?;
-                scaled.to_dtype(&src_f32_layout, DType::F16)
+                // SHADER_F16: native single-pass f16 scale (f16 multiply-add,
+                // matching the CPU `Affine` op). No SHADER_F16: packed-u16
+                // f16 kernel (f32 math, exact RNE encode) — one pass, no hub.
+                self.run_scale(layout, mul as f32, add as f32)
             }
             DType::BF16 => {
                 // Packed bf16 scale kernel (u32 pairs, decode -> f32 math ->
@@ -15547,18 +17222,59 @@ impl BackendStorage for WgpuStorage {
     }
     fn powf(&self, layout: &Layout, e: f64) -> Result<Self> {
         if self.dtype == DType::BF16 {
-            return self.bf16_unary_via_f32(layout, |src, src_l| src.powf(src_l, e));
+            if layout.dims().len() > 4 {
+                let (src, src_l) = self.materialize_rank_gt4_compact(layout)?;
+                return src.powf(&src_l, e);
+            }
+            // Packed bf16 powf: decode -> f32 pow -> RNE encode, one pass.
+            let expr = format!("pow(x, {})", wgsl_f32_const(e as f32));
+            let shader =
+                cached_shader_source(10, &expr, DType::BF16, || Ok(bf16_unary_wgsl(&expr)))?;
+            let count = layout.shape().elem_count();
+            return self.run_unary_like_work(
+                layout,
+                &shader,
+                count.div_ceil(2) as u32,
+                "candle-wgpu-powf-bf16",
+            );
         }
-        // `custom_unary_wgsl` emits `array<f32>` storages, so the pow kernel is
-        // f32-only; F16 must use the f32 hub even with SHADER_F16, otherwise
-        // the f16 buffer is reinterpreted as f32 words (silent corruption).
+        // `custom_unary_wgsl` emits `array<f32>` storages; F16 gets a typed
+        // `array<f16>` variant (f32 internal math) when shader-f16 is present.
         // F8E4M3 goes through the f8 hub: the f8 decode shader casts to f32
         // (materialize_to_f32 can't copy 1-byte elements for non-4-aligned
         // element counts).
         if self.dtype == DType::F8E4M3 {
             return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.powf(src_l, e));
         }
-        if self.dtype == DType::F16 || self.dtype == DType::F64 {
+        if self.dtype == DType::F16 && !wgpu_shader_f16_enabled(&self.device) {
+            if layout.dims().len() > 4 {
+                let (src, src_l) = self.materialize_rank_gt4_compact(layout)?;
+                return src.powf(&src_l, e);
+            }
+            // Packed-u16 f16 powf (decode -> f32 pow -> exact RNE encode), one
+            // pass, no f32 hub.
+            let expr = format!("pow(x, {})", wgsl_f32_const(e as f32));
+            let body = format!("return {expr};");
+            let shader = cached_shader_source(13, &expr, DType::F16, || Ok(f16_unary_wgsl(&body)))?;
+            let count = layout.shape().elem_count();
+            return self.run_unary_like_work(
+                layout,
+                &shader,
+                count.div_ceil(2) as u32,
+                "candle-wgpu-powf-f16",
+            );
+        }
+        if self.dtype == DType::F16 && wgpu_shader_f16_enabled(&self.device) {
+            if layout.dims().len() > 4 {
+                let (src, src_l) = self.materialize_rank_gt4_compact(layout)?;
+                return src.powf(&src_l, e);
+            }
+            let expr = format!("pow(x, {})", wgsl_f32_const(e as f32));
+            let shader =
+                cached_shader_source(9, &expr, DType::F16, || Ok(custom_unary_f16_wgsl(&expr)))?;
+            return self.run_unary_like(layout, &shader, "candle-wgpu-powf-f16");
+        }
+        if self.dtype == DType::F64 {
             let src_f32 = self.materialize_to_f32(layout)?;
             let contiguous = if layout.dims().len() > 4 {
                 Layout::contiguous(Self::compact_rank_gt4_shape(layout))
@@ -15571,44 +17287,70 @@ impl BackendStorage for WgpuStorage {
         if self.dtype != DType::F32 {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu powf").bt());
         }
-        let shader = custom_unary_wgsl(&format!("pow(x, {:?})", e as f32));
+        let expr = format!("pow(x, {:?})", e as f32);
+        let shader = cached_shader_source(9, &expr, DType::F32, || Ok(custom_unary_wgsl(&expr)))?;
         self.run_unary_like(layout, &shader, "candle-wgpu-powf")
     }
     fn elu(&self, layout: &Layout, alpha: f64) -> Result<Self> {
-        // `custom_unary_wgsl` below emits `array<f32>` storages, so the
-        // alpha != 1.0 custom path is f32-only; route F16 through the f32 hub
-        // regardless of SHADER_F16 to avoid f16-as-f32 reinterpretation.
-        // alpha == 1.0 uses the dtype-aware `unary_shader` below.
-        if self.dtype == DType::F16 && alpha != 1.0 {
-            let src_f32 = self.materialize_to_f32(layout)?;
-            let src_l = Layout::contiguous(layout.shape());
-            let out_f32 = src_f32.elu(&src_l, alpha)?;
-            return out_f32.to_dtype(&src_l, DType::F16);
+        if layout.dims().len() > 4 {
+            let (src, src_l) = self.materialize_rank_gt4_compact(layout)?;
+            return src.elu(&src_l, alpha);
         }
-        if self.dtype == DType::F16
-            && !self
-                .device
-                .inner
-                .features
-                .contains(wgpu::Features::SHADER_F16)
-        {
-            let src_f32 = self.materialize_to_f32(layout)?;
-            let src_l = Layout::contiguous(layout.shape());
-            let out_f32 = src_f32.elu(&src_l, alpha)?;
-            return out_f32.to_dtype(&src_l, DType::F16);
+        if self.dtype == DType::BF16 {
+            let expr = if alpha != 1.0 {
+                let a = wgsl_f32_const(alpha as f32);
+                format!("select({a} * (exp(x) - 1.0), x, x > 0.0)")
+            } else {
+                "select(exp(x) - 1.0, x, x > 0.0)".to_string()
+            };
+            let shader =
+                cached_shader_source(10, &expr, DType::BF16, || Ok(bf16_unary_wgsl(&expr)))?;
+            let count = layout.shape().elem_count();
+            return self.run_unary_like_work(
+                layout,
+                &shader,
+                count.div_ceil(2) as u32,
+                "candle-wgpu-elu-bf16",
+            );
+        }
+        // F16 without shader-f16: packed-u16 kernel (decode -> f32 -> exact
+        // RNE encode), one pass, no f32 hub.
+        if self.dtype == DType::F16 && !wgpu_shader_f16_enabled(&self.device) {
+            let expr = if alpha != 1.0 {
+                let a = wgsl_f32_const(alpha as f32);
+                format!("select({a} * (exp(x) - 1.0), x, x > 0.0)")
+            } else {
+                "select(exp(x) - 1.0, x, x > 0.0)".to_string()
+            };
+            let body = format!("return {expr};");
+            let shader = cached_shader_source(13, &expr, DType::F16, || Ok(f16_unary_wgsl(&body)))?;
+            let count = layout.shape().elem_count();
+            return self.run_unary_like_work(
+                layout,
+                &shader,
+                count.div_ceil(2) as u32,
+                "candle-wgpu-elu-f16",
+            );
+        }
+        if self.dtype == DType::F8E4M3 {
+            return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.elu(src_l, alpha));
         }
         if self.dtype != DType::F32 && self.dtype != DType::F16 {
-            if self.dtype == DType::BF16 {
-                return self.bf16_unary_via_f32(layout, |src, src_l| src.elu(src_l, alpha));
-            }
-            if self.dtype == DType::F8E4M3 {
-                return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.elu(src_l, alpha));
-            }
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu elu").bt());
         }
         if alpha != 1.0 {
             let a = alpha as f32;
-            let shader = custom_unary_wgsl(&format!("select({a} * (exp(x) - 1.0), x, x > 0.0)"));
+            let a_lit = if self.dtype == DType::F16 {
+                wgsl_f32_const(a)
+            } else {
+                format!("{a}")
+            };
+            let expr = format!("select({a_lit} * (exp(x) - 1.0), x, x > 0.0)");
+            let shader = if self.dtype == DType::F16 {
+                cached_shader_source(9, &expr, DType::F16, || Ok(custom_unary_f16_wgsl(&expr)))?
+            } else {
+                cached_shader_source(9, &expr, DType::F32, || Ok(custom_unary_wgsl(&expr)))?
+            };
             return self.run_unary_like(layout, &shader, "candle-wgpu-elu-alpha");
         }
         let shader = unary_shader("elu", self.dtype)?;
@@ -15625,36 +17367,6 @@ impl BackendStorage for WgpuStorage {
         }
         if matches!(self.dtype, DType::U8 | DType::U32 | DType::I64 | DType::I32) {
             return self.run_int_reduce(op, layout, reduce_dims);
-        }
-        if self.dtype == DType::BF16 {
-            return self.materialize_to_f32(layout).and_then(|src_f32| {
-                let contiguous = Layout::contiguous(layout.shape());
-                let reduced = src_f32.reduce_op(op, &contiguous, reduce_dims)?;
-                if matches!(op, ReduceOp::ArgMax | ReduceOp::ArgMin) {
-                    Ok(reduced)
-                } else {
-                    let mut out_dims = layout.dims().to_vec();
-                    for &dim in reduce_dims {
-                        out_dims[dim] = 1;
-                    }
-                    let out_layout = Layout::contiguous(Shape::from(out_dims));
-                    reduced.to_dtype(&out_layout, DType::BF16)
-                }
-            });
-        }
-        if matches!(self.dtype, DType::F16) {
-            let materialized_f32 = self.materialize_to_f32(layout)?;
-            let contiguous_layout = Layout::contiguous(layout.shape());
-            let reduced = materialized_f32.reduce_op(op, &contiguous_layout, reduce_dims)?;
-            if matches!(op, ReduceOp::ArgMax | ReduceOp::ArgMin) {
-                return Ok(reduced);
-            }
-            let mut out_dims = layout.dims().to_vec();
-            for &dim in reduce_dims {
-                out_dims[dim] = 1;
-            }
-            let out_layout = Layout::contiguous(Shape::from(out_dims));
-            return reduced.to_dtype(&out_layout, DType::F16);
         }
         if self.dtype == DType::I16 {
             // No native packed I16 reduce kernel: hub through I32 (exact
@@ -15677,7 +17389,7 @@ impl BackendStorage for WgpuStorage {
         if self.dtype == DType::F64 {
             return self.run_f64_reduce(op, layout, reduce_dims);
         }
-        if self.dtype != DType::F32 {
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16) {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu reduce").bt());
         }
         let rank = layout.dims().len();
@@ -15725,6 +17437,11 @@ impl BackendStorage for WgpuStorage {
                     return Ok(reduced);
                 }
             }
+        }
+        if matches!(self.dtype, DType::F16 | DType::BF16) {
+            // Exotic shapes the strided kernel cannot encode (u32 dim
+            // overflow / too many outer dims) still use the f32 hub.
+            return self.reduce_via_f32(op, layout, reduce_dims);
         }
         // The last-dim kernels (sum_rows / extrema) index src assuming UNIT stride
         // along the reduced dim. A non-contiguous view (reduced-dim stride != 1,
@@ -15795,48 +17512,30 @@ impl BackendStorage for WgpuStorage {
             };
             return src_f32.run_cumsum_last_dim(&src_f32_layout);
         }
-        if self.dtype == DType::BF16 {
-            return self.bf16_unary_via_f32(layout, |src, src_l| src.cumsum_last_dim(src_l));
-        }
-        if self.dtype == DType::F16 {
-            let gpu = || -> Result<Self> {
-                let src_f32 = self.materialize_to_f32(layout)?;
-                let src_f32_layout = if layout.dims().len() > 4 {
-                    Layout::contiguous(Self::compact_rank_gt4_shape(layout))
-                } else {
-                    Layout::contiguous(layout.shape())
-                };
-                let out_f32 = src_f32.cumsum_last_dim(&src_f32_layout)?;
-                out_f32.to_dtype(&src_f32_layout, DType::F16)
-            };
-            return gpu();
-        }
         self.run_cumsum_last_dim(layout)
     }
     fn clamp(&self, layout: &Layout, min: f32, max: f32) -> Result<Self> {
         if self.dtype == DType::BF16 {
-            return match self
-                .bf16_unary_via_f32(layout, |src, src_l| src.run_clamp(src_l, min, max))
-            {
-                Ok(out) => Ok(out),
-                Err(err) => Err(err),
-            };
+            if layout.dims().len() > 4 {
+                let (src, src_l) = self.materialize_rank_gt4_compact(layout)?;
+                return src.clamp(&src_l, min, max);
+            }
+            return self.run_clamp(layout, min, max);
         }
         if self.dtype == DType::F16 {
-            let src_f32 = self.materialize_to_f32(layout)?;
-            let contiguous = if layout.dims().len() > 4 {
-                Layout::contiguous(Self::compact_rank_gt4_shape(layout))
-            } else {
-                Layout::contiguous(layout.shape())
-            };
-            let out_f32 = src_f32.clamp(&contiguous, min, max)?;
-            return out_f32.to_dtype(&contiguous, DType::F16);
+            if layout.dims().len() > 4 {
+                let (src, src_l) = self.materialize_rank_gt4_compact(layout)?;
+                return src.clamp(&src_l, min, max);
+            }
+            // SHADER_F16: native f16 clamp; otherwise packed-u16 f16 clamp
+            // (f32 clamp + exact RNE encode), no f32 hub.
+            return self.run_clamp(layout, min, max);
         }
         self.run_clamp(layout, min, max)
     }
     fn cmp(&self, op: CmpOp, rhs: &Self, lhs_l: &Layout, rhs_l: &Layout) -> Result<Self> {
         if self.dtype == DType::BF16 {
-            return self.bf16_cmp_via_f32(rhs, lhs_l, rhs_l, op);
+            return self.run_cmp_u8(rhs, lhs_l, rhs_l, op);
         }
         if self.dtype == DType::F8E4M3 {
             if rhs.dtype != DType::F8E4M3 {
@@ -15866,13 +17565,6 @@ impl BackendStorage for WgpuStorage {
                 Layout::contiguous(rhs_l.shape())
             };
             return lhs_f32.run_cmp_u8(&rhs_f32, &lhs_c, &rhs_c, op);
-        }
-        if wgpu_f16_emulates_f32(&self.device, self.dtype) {
-            let lhs_f32 = self.materialize_to_f32(lhs_l)?;
-            let rhs_f32 = rhs.materialize_to_f32(rhs_l)?;
-            let lhs_l = Layout::contiguous(lhs_l.shape());
-            let rhs_l = Layout::contiguous(rhs_l.shape());
-            return lhs_f32.run_cmp_u8(&rhs_f32, &lhs_l, &rhs_l, op);
         }
         self.run_cmp_u8(rhs, lhs_l, rhs_l, op)
     }
@@ -15916,6 +17608,10 @@ impl BackendStorage for WgpuStorage {
                             } else {
                                 self.materialize_to_f32(layout)?
                             }
+                        } else if self.dtype == DType::F64 {
+                            // F64 -> F32 cast honors offset views directly; no
+                            // raw F64 materialization copy first.
+                            self.to_dtype(layout, DType::F32)?
                         } else {
                             self.materialize_to_f32(layout)?
                         };
@@ -15932,9 +17628,30 @@ impl BackendStorage for WgpuStorage {
         }
     }
     fn unary_impl<B: UnaryOpT>(&self, layout: &Layout) -> Result<Self> {
-        if self.dtype == DType::F16
-            && (matches!(B::NAME, "erf" | "recip") || !wgpu_shader_f16_enabled(&self.device))
-        {
+        if self.dtype == DType::F16 && !wgpu_shader_f16_enabled(&self.device) {
+            if layout.dims().len() > 4 {
+                let (src, src_l) = self.materialize_rank_gt4_compact(layout)?;
+                return src.unary_impl::<B>(&src_l);
+            }
+            // Packed-u16 f16 unary (decode -> f32 op -> exact RNE encode), one
+            // pass, no f32 hub.
+            let body = f16_unary_body(B::NAME)?;
+            let shader = if B::NAME == "gelu_erf" {
+                cached_shader_source(13, B::NAME, DType::F16, || {
+                    Ok(f16_unary_wgsl_with(ERF_WGSL_HELPERS, &body))
+                })?
+            } else {
+                cached_shader_source(13, B::NAME, DType::F16, || Ok(f16_unary_wgsl(&body)))?
+            };
+            let count = layout.shape().elem_count();
+            return self.run_unary_like_work(
+                layout,
+                &shader,
+                count.div_ceil(2) as u32,
+                "candle-wgpu-unary-f16",
+            );
+        }
+        if self.dtype == DType::F16 && matches!(B::NAME, "erf" | "recip") {
             let src_f32 = self.materialize_to_f32(layout)?;
             let src_l = if layout.dims().len() > 4 {
                 Layout::contiguous(Self::compact_rank_gt4_shape(layout))
@@ -16002,28 +17719,6 @@ impl BackendStorage for WgpuStorage {
         lhs_layout: &Layout,
         rhs_layout: &Layout,
     ) -> Result<Self> {
-        if self.dtype == DType::F16
-            && !self
-                .device
-                .inner
-                .features
-                .contains(wgpu::Features::SHADER_F16)
-        {
-            let lhs_f32 = self.materialize_to_f32(lhs_layout)?;
-            let rhs_f32 = rhs.materialize_to_f32(rhs_layout)?;
-            let lhs_l = if lhs_layout.dims().len() > 4 {
-                Layout::contiguous(Self::compact_rank_gt4_shape(lhs_layout))
-            } else {
-                Layout::contiguous(lhs_layout.shape())
-            };
-            let rhs_l = if rhs_layout.dims().len() > 4 {
-                Layout::contiguous(Self::compact_rank_gt4_shape(rhs_layout))
-            } else {
-                Layout::contiguous(rhs_layout.shape())
-            };
-            let out_f32 = lhs_f32.binary_impl::<B>(&rhs_f32, &lhs_l, &rhs_l)?;
-            return out_f32.to_dtype(&lhs_l, DType::F16);
-        }
         if self.dtype == DType::F64 {
             let lhs_l = if lhs_layout.dims().len() > 4 {
                 Layout::contiguous(Self::compact_rank_gt4_shape(lhs_layout))
@@ -16093,18 +17788,12 @@ impl BackendStorage for WgpuStorage {
             let (lhs, lhs_l) = if lhs_layout.dims().len() > 4 {
                 self.materialize_rank_gt4_compact(lhs_layout)?
             } else {
-                (
-                    self.try_clone(lhs_layout)?,
-                    Layout::contiguous(lhs_layout.shape()),
-                )
+                self.materialize_contiguous(lhs_layout)?
             };
             let (rhs, rhs_l) = if rhs_layout.dims().len() > 4 {
                 rhs.materialize_rank_gt4_compact(rhs_layout)?
             } else {
-                (
-                    rhs.try_clone(rhs_layout)?,
-                    Layout::contiguous(rhs_layout.shape()),
-                )
+                rhs.materialize_contiguous(rhs_layout)?
             };
             return lhs.binary_impl::<B>(&rhs, &lhs_l, &rhs_l);
         }
@@ -16135,24 +17824,21 @@ impl BackendStorage for WgpuStorage {
             b_ne3: rhs_dims[3],
             _pad0: 0,
         };
+        let f16_packed = self.dtype == DType::F16 && !wgpu_shader_f16_enabled(&self.device);
         let work_items = match self.dtype {
             DType::U8 => count.div_ceil(4),
             DType::BF16 | DType::I16 => count.div_ceil(2),
+            DType::F16 if f16_packed => count.div_ceil(2),
             _ => count,
         };
         let param_bytes = any_as_bytes(&params);
         // Contiguous same-shape: CONTIG shader skips broadcast index math.
-        let contig = matches!(self.dtype, DType::F32 | DType::F16)
+        let contig = !f16_packed
+            && matches!(self.dtype, DType::F32 | DType::F16)
             && matches!(B::NAME, "add" | "sub" | "mul" | "div")
             && lhs_layout.is_contiguous()
             && rhs_layout.is_contiguous()
             && lhs_layout.dims() == rhs_layout.dims();
-        let base_shader = binary_shader_ex(B::NAME, self.dtype, contig)?;
-        let label = if contig {
-            "candle-wgpu-binary-contig"
-        } else {
-            "candle-wgpu-binary"
-        };
         // Prefer IMMEDIATES for binary params when available. Dyn-uniform ring
         // reuse previously required a host readback fence after every binary
         // (18× CUDA on mul_1024 batch). Immediates carry params per-dispatch
@@ -16163,12 +17849,20 @@ impl BackendStorage for WgpuStorage {
             .features
             .contains(wgpu::Features::IMMEDIATES)
             && (param_bytes.len() as u32) <= self.device.inner.limits.max_immediate_size;
+        let base_shader = if f16_packed {
+            f16_binary_shader(B::NAME, use_imm)?
+        } else if use_imm {
+            binary_shader_ex_immediate(B::NAME, self.dtype, contig)?
+        } else {
+            binary_shader_ex(B::NAME, self.dtype, contig)?
+        };
+        let label = if contig {
+            "candle-wgpu-binary-contig"
+        } else {
+            "candle-wgpu-binary"
+        };
         if use_imm {
-            let imm_shader = if base_shader.contains("var<uniform> params") {
-                rewrite_params_to_immediate(&base_shader)
-            } else {
-                base_shader.to_string()
-            };
+            let imm_shader = &base_shader;
             let imm_size = (param_bytes.len() as u32).next_multiple_of(4).max(16);
             let entries = [
                 storage_entry(0, false),
@@ -16181,7 +17875,7 @@ impl BackendStorage for WgpuStorage {
                 buffer_binding(2, &dst.buffer),
             ];
             self.device.run_compute_linear_immediates(
-                &imm_shader,
+                imm_shader,
                 &entries,
                 &bindings,
                 work_items as u32,
@@ -16226,29 +17920,8 @@ impl BackendStorage for WgpuStorage {
         f: &Self,
         f_l: &Layout,
     ) -> Result<Self> {
-        if wgpu_f16_emulates_f32(&t.device, t.dtype) {
-            let t_f32 = t.materialize_to_f32(t_l)?;
-            let f_f32 = f.materialize_to_f32(f_l)?;
-            let layout_l = if layout.dims().len() > 4 {
-                let (cond, cond_l) = self.materialize_rank_gt4_compact(layout)?;
-                let out_f32 = cond.run_where_u8_cond(&cond_l, &t_f32, t_l, &f_f32, f_l)?;
-                return out_f32.to_dtype(&cond_l, DType::F16);
-            } else {
-                Layout::contiguous(layout.shape())
-            };
-            let t_l = if t_l.dims().len() > 4 {
-                Layout::contiguous(Self::compact_rank_gt4_shape(t_l))
-            } else {
-                Layout::contiguous(t_l.shape())
-            };
-            let f_l = if f_l.dims().len() > 4 {
-                Layout::contiguous(Self::compact_rank_gt4_shape(f_l))
-            } else {
-                Layout::contiguous(f_l.shape())
-            };
-            let out_f32 = self.run_where_u8_cond(layout, &t_f32, &t_l, &f_f32, &f_l)?;
-            return out_f32.to_dtype(&layout_l, DType::F16);
-        }
+        // F16 without shader-f16 uses the packed-u16 kernel (raw half-word
+        // select); no f32 hub.
         self.run_where_u8_cond(layout, t, t_l, f, f_l)
     }
     fn conv1d(
@@ -16703,6 +18376,7 @@ impl BackendStorage for WgpuStorage {
     }
 
     fn copy_strided_src(&self, dst: &mut Self, dst_offset: usize, src_l: &Layout) -> Result<()> {
+        wgpu_cpu_profile_bump(&WGPU_CPU_PROFILE_COPIES);
         if self.dtype != dst.dtype {
             crate::bail!(
                 "copy with inconsistent dtypes {:?} {:?}",
@@ -16748,22 +18422,13 @@ impl BackendStorage for WgpuStorage {
                 *dst = materialized;
                 return Ok(());
             }
-            if self.dtype == DType::F16
-                && !self
-                    .device
-                    .inner
-                    .features
-                    .contains(wgpu::Features::SHADER_F16)
-            {
-                let src_f32 = self.materialize_to_f32(src_l)?;
-                let mut dst_f32 = unsafe { dst.device.alloc_uninit(src_l.shape(), DType::F32)? };
-                src_f32.copy_strided_src(
-                    &mut dst_f32,
-                    dst_offset,
-                    &Layout::contiguous(src_l.shape()),
-                )?;
-                *dst = dst_f32.to_dtype(&Layout::contiguous(src_l.shape()), DType::F16)?;
-                return Ok(());
+            if self.dtype == DType::F16 && !wgpu_shader_f16_enabled(&self.device) {
+                // Raw-bit strided copy into the same-dtype destination: no
+                // `enable f16` shader and no F32 round-trip. Calling
+                // `materialize_to_f32` here recursed through
+                // `copy_strided_src` with the same non-contiguous layout
+                // until the stack overflowed (W15).
+                return self.run_emulated_strided_copy_into(src_l, dst, dst_offset);
             }
             match self.dtype {
                 DType::F32 | DType::F16 | DType::U32 | DType::I32 => {
@@ -16795,6 +18460,9 @@ impl BackendStorage for WgpuStorage {
             || !dst_byte_offset.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize)
             || !size.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize)
         {
+            if self.dtype == DType::F16 && !wgpu_shader_f16_enabled(&self.device) {
+                return self.run_emulated_strided_copy_into(src_l, dst, dst_offset);
+            }
             return match self.dtype {
                 DType::F32 | DType::F16 | DType::U32 | DType::I32 => {
                     let shader = copy_shader(self.dtype, self.dtype)?;
@@ -16845,10 +18513,8 @@ impl BackendStorage for WgpuStorage {
         // covers both contiguous and row-strided sources.
         let d1_gather = d1 >= 8
             && d2 > 0
-            && matches!(
-                self.dtype,
-                DType::F32 | DType::F16 | DType::U32 | DType::I32
-            );
+            && (matches!(self.dtype, DType::F32 | DType::U32 | DType::I32)
+                || (self.dtype == DType::F16 && wgpu_shader_f16_enabled(&self.device)));
         if d1_gather {
             let src_layout = Layout::new(Shape::from((d1, d2)), vec![src_stride1, 1], src_offset);
             let dst_strides = [1u32, dst_stride1.try_into()?, 0, 0];
@@ -17037,14 +18703,27 @@ fn wgpu_install_runtime_handlers(
     device_lost: &Arc<AtomicBool>,
 ) {
     let err_slot = Arc::clone(runtime_error);
+    // Bound stderr output: a runaway loop (W15) otherwise prints tens of
+    // thousands of identical lines. Keep the first N and report the suppressed
+    // count on device loss (and once when the cap is reached).
+    const MAX_UNCAPTURED_ERROR_PRINTS: usize = 20;
+    let printed_errors = Arc::new(AtomicUsize::new(0));
+    let printed_errors_cb = Arc::clone(&printed_errors);
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
         let msg = format!("wgpu uncaptured error: {error}");
         // Keep the FIRST error: later uncaptured errors are almost always
         // symptoms of the first one (e.g. a bind group created against an
         // invalid buffer), and the tail overwrite made the root cause
-        // invisible. Log every occurrence immediately so the first one is
-        // on record even if it is never drained.
-        eprintln!("[candle-wgpu] uncaptured error: {msg}");
+        // invisible. Log the first occurrences immediately so the root cause
+        // is on record even if it is never drained.
+        let count = printed_errors_cb.fetch_add(1, Ordering::Relaxed);
+        if count < MAX_UNCAPTURED_ERROR_PRINTS {
+            eprintln!("[candle-wgpu] uncaptured error: {msg}");
+        } else if count == MAX_UNCAPTURED_ERROR_PRINTS {
+            eprintln!(
+                "[candle-wgpu] uncaptured error limit ({MAX_UNCAPTURED_ERROR_PRINTS}) reached; suppressing further messages"
+            );
+        }
         if let Ok(mut guard) = err_slot.lock() {
             if guard.is_none() {
                 *guard = Some(msg);
@@ -17055,6 +18734,13 @@ fn wgpu_install_runtime_handlers(
     let lost_flag = Arc::clone(device_lost);
     device.set_device_lost_callback(move |reason, message| {
         lost_flag.store(true, Ordering::SeqCst);
+        let total = printed_errors.load(Ordering::Relaxed);
+        if total > MAX_UNCAPTURED_ERROR_PRINTS {
+            eprintln!(
+                "[candle-wgpu] {} uncaptured errors suppressed",
+                total - MAX_UNCAPTURED_ERROR_PRINTS
+            );
+        }
         let msg = format!("wgpu device lost ({reason:?}): {message}");
         if let Ok(mut guard) = err_slot.lock() {
             *guard = Some(msg);
@@ -17379,10 +19065,12 @@ impl BackendDevice for WgpuDevice {
             device: self.clone(),
             count,
             dtype,
+            lifecycle: Arc::new(()),
         })
     }
 
     unsafe fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        wgpu_cpu_profile_bump(&WGPU_CPU_PROFILE_ALLOCS);
         let count = shape.elem_count();
         let size = byte_len(dtype, count, "wgpu alloc_uninit")?;
         // wgpu can't allocate 0-byte buffers; use a 1-byte dummy for empty shapes.
@@ -17433,6 +19121,7 @@ impl BackendDevice for WgpuDevice {
             device: self.clone(),
             count,
             dtype,
+            lifecycle: Arc::new(()),
         })
     }
 
@@ -17451,6 +19140,7 @@ impl BackendDevice for WgpuDevice {
             device: self.clone(),
             count: data.len(),
             dtype: T::DTYPE,
+            lifecycle: Arc::new(()),
         })
     }
 
@@ -17467,6 +19157,7 @@ impl BackendDevice for WgpuDevice {
             device: self.clone(),
             count,
             dtype,
+            lifecycle: Arc::new(()),
         })
     }
 
@@ -20311,11 +22002,10 @@ mod wgpu_flash_attn_varlen_tests {
         out
     }
 
-    /// F16 q/k/v simple-path flash_attn with GQA (4 q heads -> 2 kv heads) and
-    /// causal masking. Before the F32-compute-hub fix this FAILED: the shader
-    /// binds q/k/v as `array<f32>` while the buffers were passed as F16, so the
-    /// bytes were reinterpreted and produced garbage. After the fix the q/k/v
-    /// are converted to F32 and the output matches the CPU reference.
+    /// F16 q/k/v flash_attn with GQA (4 q heads -> 2 kv heads) and causal
+    /// masking. The kernel reads F16 inputs and writes the F16 output directly
+    /// (packed-u16 emulation without SHADER_F16, native f16 with it); the CPU
+    /// reference is compared within F16 tolerance.
     #[test]
     fn flash_attn_f16_gqa_causal() -> Result<()> {
         let dev = match wgpu_device() {
@@ -20338,7 +22028,11 @@ mod wgpu_flash_attn_varlen_tests {
         let (v_s, v_l) = make_storage(&dev, DType::F16, &v, &[b, h_kv, s, d])?;
 
         let out = WgpuStorage::flash_attn(&q_s, &q_l, &k_s, &k_l, &v_s, &v_l, scale, true)?;
-        assert_eq!(out.dtype, DType::F32, "flash_attn output must be F32");
+        assert_eq!(
+            out.dtype,
+            DType::F16,
+            "flash_attn output dtype must match the input dtype"
+        );
         let got = download_f32(&out)?;
         assert_eq!(got.len(), reference.len());
         for i in 0..got.len() {
@@ -20352,8 +22046,9 @@ mod wgpu_flash_attn_varlen_tests {
         Ok(())
     }
 
-    /// BF16 sigmoid via the F32 emulation hub: bf16 input -> f32 sigmoid ->
-    /// bf16, compared against a CPU sigmoid of the bf16-quantized input in f32.
+    /// BF16 sigmoid via the native packed-u32 kernel: bf16 input -> f32
+    /// sigmoid -> RNE bf16, compared against a CPU sigmoid of the
+    /// bf16-quantized input in f32.
     #[test]
     fn sigmoid_bf16_matches_cpu() -> Result<()> {
         let dev = match wgpu_device() {
@@ -21612,6 +23307,1288 @@ mod wgpu_quantize_tests {
                 err_cpu.to_string(),
                 "{dtype:?} non-multiple input diverged from the documented CPU path",
             );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wgpu_contiguous_view_tests {
+    use super::*;
+    use crate::backend::BackendDevice;
+    use crate::{DType, Device, Layout, Shape, Tensor};
+
+    /// A contiguous offset-0 prefix view must not share the full backing buffer:
+    /// whole-buffer bindings would bind the whole table (potentially exceeding
+    /// `max_storage_buffer_binding_size`). Whole-storage views stay zero-copy.
+    #[test]
+    fn prefix_view_materializes_exact_size_buffer() -> crate::Result<()> {
+        let device = WgpuDevice::new(0)?;
+        let table_shape = Shape::from((64usize, 32usize));
+        let storage = device.zeros_impl(&table_shape, DType::F32)?;
+        let full_layout = Layout::contiguous(table_shape.clone());
+        let prefix_layout = full_layout.narrow(0, 0, 4)?;
+        assert!(prefix_layout.is_contiguous() && prefix_layout.start_offset() == 0);
+        assert!(storage.share_contiguous(&prefix_layout).is_none());
+        let (prefix, prefix_l) = storage.materialize_contiguous(&prefix_layout)?;
+        assert_eq!(prefix.count, 4 * 32);
+        assert_eq!(prefix.dtype, DType::F32);
+        assert_eq!(prefix.buffer.size() as usize, 4 * 32 * 4);
+        assert!(!Arc::ptr_eq(&prefix.buffer, &storage.buffer));
+        assert_eq!(prefix_l.shape(), &Shape::from((4usize, 32usize)));
+        let shared = storage
+            .share_contiguous(&full_layout)
+            .expect("whole-storage view shares");
+        assert_eq!(shared.count, 64 * 32);
+        assert!(Arc::ptr_eq(&shared.buffer, &storage.buffer));
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_view_index_select_matches_cpu() -> crate::Result<()> {
+        let wgpu = Device::new_wgpu(0)?;
+        let cpu = Device::Cpu;
+        let (rows, cols) = (64usize, 32usize);
+        let data: Vec<f32> = (0..rows * cols).map(|i| i as f32 * 0.25).collect();
+        let cpu_t = Tensor::from_vec(data.clone(), (rows, cols), &cpu)?;
+        let gpu_t = Tensor::from_vec(data, (rows, cols), &wgpu)?;
+        let prefix = gpu_t.narrow(0, 0, 4)?;
+        let ids_cpu = Tensor::new(vec![0u32, 2, 3], &cpu)?;
+        let ids_gpu = Tensor::new(vec![0u32, 2, 3], &wgpu)?;
+        let exp = cpu_t
+            .narrow(0, 0, 4)?
+            .index_select(&ids_cpu, 0)?
+            .to_vec2::<f32>()?;
+        let got = prefix
+            .index_select(&ids_gpu, 0)?
+            .to_device(&cpu)?
+            .to_vec2::<f32>()?;
+        assert_eq!(exp, got);
+        Ok(())
+    }
+
+    #[test]
+    fn ggml_rope_rejects_odd_element_count() -> crate::Result<()> {
+        let device = WgpuDevice::new(0)?;
+        let src = device.storage_from_slice(&[1f32, 2., 3.])?;
+        let src_l = Layout::contiguous(Shape::from((3usize,)));
+        let pos = device.storage_from_slice(&[0i32])?;
+        let pos_l = Layout::contiguous(Shape::from((1usize,)));
+        let err = src
+            .ggml_rope(&src_l, &pos, &pos_l, 3, 10000.0, 0)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("even element count"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "wgpu")]
+mod wgpu_cast_shader_tests {
+    use super::*;
+    use crate::{Device, Tensor};
+    use half::{bf16, f16};
+
+    const CAST_SRC: [DType; 8] = [
+        DType::I64,
+        DType::I16,
+        DType::I32,
+        DType::U32,
+        DType::U8,
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+    ];
+    const CAST_DST: [DType; 8] = [
+        DType::I32,
+        DType::I16,
+        DType::I64,
+        DType::U32,
+        DType::U8,
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+    ];
+
+    #[test]
+    fn emulated_cast_shaders_generate_for_all_pairs() {
+        for src in CAST_SRC {
+            for dst in CAST_DST {
+                let s = emulated_cast_wgsl(src, dst)
+                    .unwrap_or_else(|e| panic!("{src:?}->{dst:?}: {e}"));
+                assert!(s.contains("fn main"), "{src:?}->{dst:?} missing main");
+                assert!(!s.contains("{load}"), "{src:?}->{dst:?} placeholder leak");
+                assert!(!s.contains("{conv_"), "{src:?}->{dst:?} placeholder leak");
+                assert!(!s.contains("{{"), "{src:?}->{dst:?} unescaped brace");
+                assert!(!s.contains("}}"), "{src:?}->{dst:?} unescaped brace");
+            }
+        }
+    }
+
+    #[test]
+    fn i64_source_uses_exact_paths() {
+        let f32s = emulated_cast_wgsl(DType::I64, DType::F32).unwrap();
+        assert!(f32s.contains("i64_to_f32(lo, hi)"));
+        assert!(f32s.contains("fn i64_to_f32"));
+        for dst in [DType::I32, DType::I16, DType::U32, DType::U8, DType::I64] {
+            let s = emulated_cast_wgsl(DType::I64, dst).unwrap();
+            assert!(
+                !s.contains("i64_to_f32"),
+                "I64->{dst:?} must not round through f32"
+            );
+        }
+        assert!(emulated_cast_wgsl(DType::I64, DType::I32)
+            .unwrap()
+            .contains("bitcast<i32>(lo)"));
+        assert!(emulated_cast_wgsl(DType::I64, DType::I16)
+            .unwrap()
+            .contains("let lane = lo;"));
+        assert!(emulated_cast_wgsl(DType::I64, DType::U32)
+            .unwrap()
+            .contains("dst[i] = lo;"));
+        assert!(emulated_cast_wgsl(DType::I64, DType::U8)
+            .unwrap()
+            .contains("let out_b = lo & 0xffu;"));
+        assert!(emulated_cast_wgsl(DType::I64, DType::I64)
+            .unwrap()
+            .contains("dst[2u * i] = lo;"));
+    }
+
+    #[test]
+    fn i16_source_sign_extends_into_lo_and_hi() {
+        let s = emulated_cast_wgsl(DType::I16, DType::I64).unwrap();
+        assert!(s.contains("let lo = bitcast<u32>(sw);"));
+        assert!(s.contains("let hi = select(0u, 0xffffffffu, sw < 0);"));
+        assert!(s.contains("dst[2u * i] = lo;"));
+        assert!(emulated_cast_wgsl(DType::I16, DType::U32)
+            .unwrap()
+            .contains("dst[i] = lo;"));
+        assert!(emulated_cast_wgsl(DType::I16, DType::U8)
+            .unwrap()
+            .contains("lo & 0xffu"));
+        assert!(emulated_cast_wgsl(DType::I16, DType::I32)
+            .unwrap()
+            .contains("bitcast<i32>(lo)"));
+    }
+
+    #[test]
+    fn float_to_int_uses_saturating_helpers() {
+        for src in [DType::F32, DType::F16, DType::BF16] {
+            for (dst, call) in [
+                (DType::I32, "f32_to_i32_sat(v)"),
+                (DType::I16, "f32_to_i16_sat(v)"),
+                (DType::U32, "f32_to_u32_sat(v)"),
+                (DType::U8, "f32_to_u8_sat(v)"),
+                (DType::I64, "f32_to_i64_words(v)"),
+            ] {
+                let s = emulated_cast_wgsl(src, dst).unwrap();
+                assert!(s.contains(call), "{src:?}->{dst:?} missing {call}");
+                assert!(
+                    s.contains("f32_is_nan(v)"),
+                    "{src:?}->{dst:?} missing NaN guard"
+                );
+            }
+        }
+        // Native cpy shader float -> int paths must also use saturating helpers.
+        for (src, dst) in [
+            (DType::F32, DType::I32),
+            (DType::F32, DType::U32),
+            (DType::F16, DType::I32),
+            (DType::F16, DType::U32),
+        ] {
+            let s = copy_shader(src, dst).unwrap();
+            assert!(
+                s.contains("f32_to_i32_sat") || s.contains("f32_to_u32_sat"),
+                "{src:?}->{dst:?} missing saturating helper"
+            );
+            assert!(!s.contains('#'), "{src:?}->{dst:?} directive leak");
+        }
+    }
+
+    #[test]
+    fn copy_shader_native_pairs_preprocess_cleanly() {
+        let pairs = [
+            (DType::F32, DType::F32),
+            (DType::F32, DType::F16),
+            (DType::F32, DType::I32),
+            (DType::F32, DType::U32),
+            (DType::F16, DType::F32),
+            (DType::F16, DType::F16),
+            (DType::F16, DType::I32),
+            (DType::F16, DType::U32),
+            (DType::U32, DType::F32),
+            (DType::U32, DType::F16),
+            (DType::U32, DType::I32),
+            (DType::U32, DType::U32),
+            (DType::I32, DType::F32),
+            (DType::I32, DType::F16),
+            (DType::I32, DType::I32),
+            (DType::I32, DType::U32),
+        ];
+        for (src, dst) in pairs {
+            let s = copy_shader(src, dst).unwrap();
+            assert!(s.contains("fn main"), "{src:?}->{dst:?} missing main");
+            assert!(!s.contains('#'), "{src:?}->{dst:?} directive leak");
+            assert!(!s.contains("SRC_TYPE"), "{src:?}->{dst:?} type leak");
+            assert!(!s.contains("DST_TYPE"), "{src:?}->{dst:?} type leak");
+        }
+    }
+
+    #[test]
+    fn minmax_shaders_preserve_first_operand_on_nan() {
+        for dtype in [DType::F32, DType::F16] {
+            for op in ["minimum", "maximum"] {
+                let s = binary_shader_ex(op, dtype, false).unwrap();
+                assert!(s.contains("nan_first_"), "{dtype:?} {op} missing NaN guard");
+                assert!(
+                    s.contains("order_key"),
+                    "{dtype:?} {op} must compare bits via order key"
+                );
+                assert!(
+                    !s.contains("select(a, b, a"),
+                    "{dtype:?} {op} must not rely on bare select"
+                );
+            }
+        }
+        for (name, s, helper) in [
+            (
+                "BF16",
+                bf16_binary_wgsl("minimum"),
+                "nan_first_bf16_bits_min",
+            ),
+            (
+                "BF16",
+                bf16_binary_wgsl("maximum"),
+                "nan_first_bf16_bits_max",
+            ),
+            (
+                "F16",
+                f16_binary_wgsl("minimum").unwrap(),
+                "nan_first_f16_bits_min",
+            ),
+            (
+                "F16",
+                f16_binary_wgsl("maximum").unwrap(),
+                "nan_first_f16_bits_max",
+            ),
+        ] {
+            assert!(s.contains(helper), "{name} missing {helper}");
+            assert!(
+                s.contains("bits_order_key"),
+                "{name} missing bitwise order key"
+            );
+        }
+    }
+
+    /// Rust mirror of the WGSL order key used by the F32 min/max helpers.
+    fn order_key_f32(bits: u32) -> u32 {
+        if bits & 0x7fff_ffff == 0 {
+            return 0x8000_0000;
+        }
+        if bits & 0x8000_0000 != 0 {
+            return !bits;
+        }
+        bits ^ 0x8000_0000
+    }
+
+    /// Rust mirror of the WGSL raw u16 order key (F16/BF16 share the sign map).
+    fn order_key_u16(bits: u32) -> u32 {
+        if bits & 0x7fff == 0 {
+            return 0x8000;
+        }
+        if bits & 0x8000 != 0 {
+            return (!bits) & 0xffff;
+        }
+        (bits ^ 0x8000) & 0xffff
+    }
+
+    fn minmax_mirror_f32(a: u32, b: u32, want_max: bool) -> u32 {
+        let nan = |v: u32| (v & 0x7fff_ffff) > 0x7f80_0000;
+        if nan(a) || nan(b) {
+            return a;
+        }
+        let (ka, kb) = (order_key_f32(a), order_key_f32(b));
+        let take_b = if want_max { ka < kb } else { ka > kb };
+        if take_b {
+            b
+        } else {
+            a
+        }
+    }
+
+    fn minmax_mirror_u16(a: u32, b: u32, exp_max: u32, want_max: bool) -> u32 {
+        let nan = |v: u32| (v & 0x7fff) > exp_max;
+        if nan(a) || nan(b) {
+            return a;
+        }
+        let (ka, kb) = (order_key_u16(a), order_key_u16(b));
+        let take_b = if want_max { ka < kb } else { ka > kb };
+        if take_b {
+            b
+        } else {
+            a
+        }
+    }
+
+    const EDGE_F32: [u32; 18] = [
+        0x7fc0_0000,
+        0x7f80_0001,
+        0x7fc1_2345,
+        0x7f91_2345,
+        0xffc1_2345,
+        0x7f80_0000,
+        0xff80_0000,
+        0x0000_0000,
+        0x8000_0000,
+        0x3f80_0000,
+        0xbf80_0000,
+        0x7f7f_ffff,
+        0xff7f_ffff,
+        0x0000_0001,
+        0x8000_0001,
+        0x007f_ffff,
+        0x4000_0000,
+        0xc000_0000,
+    ];
+    const EDGE_F16: [u32; 18] = [
+        0x7e00, 0x7c01, 0x7e01, 0x7dff, 0xfe01, 0x7c00, 0xfc00, 0x0000, 0x8000, 0x3c00, 0xbc00,
+        0x7bff, 0xfbff, 0x0001, 0x8001, 0x03ff, 0x4000, 0xc000,
+    ];
+    const EDGE_BF16: [u32; 18] = [
+        0x7fc0, 0x7f81, 0x7fc1, 0x7fbf, 0xffc1, 0x7f80, 0xff80, 0x0000, 0x8000, 0x3f80, 0xbf80,
+        0x7f7f, 0xff7f, 0x0001, 0x8001, 0x007f, 0x4000, 0xc000,
+    ];
+
+    /// Pure-CPU contract test for the bitwise min/max algorithm: exact CPU
+    /// `Minimum`/`Maximum` semantics across subnormals, signed zeros, Inf and
+    /// NaN payloads (including sNaN preservation).
+    #[test]
+    fn minmax_bitwise_mirror_matches_cpu_semantics() {
+        for &a in &EDGE_F32 {
+            for &b in &EDGE_F32 {
+                let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
+                let cpu_min = if fa > fb { b } else { a };
+                let cpu_max = if fa < fb { b } else { a };
+                assert_eq!(
+                    minmax_mirror_f32(a, b, false),
+                    cpu_min,
+                    "f32 min {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    minmax_mirror_f32(a, b, true),
+                    cpu_max,
+                    "f32 max {a:#x} {b:#x}"
+                );
+            }
+        }
+        for &a in &EDGE_F16 {
+            for &b in &EDGE_F16 {
+                let (fa, fb) = (f16::from_bits(a as u16), f16::from_bits(b as u16));
+                let cpu_min = if fa > fb { b } else { a };
+                let cpu_max = if fa < fb { b } else { a };
+                assert_eq!(minmax_mirror_u16(a, b, 0x7c00, false), cpu_min);
+                assert_eq!(minmax_mirror_u16(a, b, 0x7c00, true), cpu_max);
+            }
+        }
+        for &a in &EDGE_BF16 {
+            for &b in &EDGE_BF16 {
+                let (fa, fb) = (bf16::from_bits(a as u16), bf16::from_bits(b as u16));
+                let cpu_min = if fa > fb { b } else { a };
+                let cpu_max = if fa < fb { b } else { a };
+                assert_eq!(minmax_mirror_u16(a, b, 0x7f80, false), cpu_min);
+                assert_eq!(minmax_mirror_u16(a, b, 0x7f80, true), cpu_max);
+            }
+        }
+    }
+
+    fn wgpu_device() -> Option<Device> {
+        match Device::new_wgpu(0) {
+            Ok(device) => Some(device),
+            Err(e) => {
+                eprintln!("skipping wgpu numeric test: {e}");
+                None
+            }
+        }
+    }
+
+    fn edge_tensor(bits: &[u32], dt: DType) -> Result<Tensor> {
+        let n = bits.len();
+        Ok(match dt {
+            DType::F32 => {
+                let v: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();
+                Tensor::from_vec(v, (n,), &Device::Cpu)?
+            }
+            DType::F16 => {
+                let v: Vec<f16> = bits.iter().map(|&b| f16::from_bits(b as u16)).collect();
+                Tensor::from_vec(v, (n,), &Device::Cpu)?
+            }
+            DType::BF16 => {
+                let v: Vec<bf16> = bits.iter().map(|&b| bf16::from_bits(b as u16)).collect();
+                Tensor::from_vec(v, (n,), &Device::Cpu)?
+            }
+            _ => unreachable!(),
+        })
+    }
+
+    fn float_bits(t: &Tensor) -> Result<Vec<u32>> {
+        let flat = t.flatten_all()?;
+        Ok(match t.dtype() {
+            DType::F32 => flat.to_vec1::<f32>()?.iter().map(|v| v.to_bits()).collect(),
+            DType::F16 => flat
+                .to_vec1::<f16>()?
+                .iter()
+                .map(|v| v.to_bits() as u32)
+                .collect(),
+            DType::BF16 => flat
+                .to_vec1::<bf16>()?
+                .iter()
+                .map(|v| v.to_bits() as u32)
+                .collect(),
+            other => return Err(Error::Msg(format!("float_bits: {other:?}")).bt()),
+        })
+    }
+
+    /// Numeric GPU parity for F32/F16/BF16 min/max over subnormals, signed
+    /// zeros, Inf and NaN payloads (including sNaN raw bits). Skips cleanly if
+    /// no wgpu adapter is available.
+    #[test]
+    fn minmax_numeric_gpu_parity() -> Result<()> {
+        let Some(gpu) = wgpu_device() else {
+            return Ok(());
+        };
+        for (dt, edges) in [
+            (DType::F32, &EDGE_F32[..]),
+            (DType::F16, &EDGE_F16[..]),
+            (DType::BF16, &EDGE_BF16[..]),
+        ] {
+            let na = edges.len();
+            let mut av = Vec::with_capacity(na * na);
+            let mut bv = Vec::with_capacity(na * na);
+            for &a in edges {
+                for &b in edges {
+                    av.push(a);
+                    bv.push(b);
+                }
+            }
+            let a_cpu = edge_tensor(&av, dt)?;
+            let b_cpu = edge_tensor(&bv, dt)?;
+            let a_gpu = a_cpu.to_device(&gpu)?;
+            let b_gpu = b_cpu.to_device(&gpu)?;
+            for (op, c, g) in [
+                ("min", a_cpu.minimum(&b_cpu)?, a_gpu.minimum(&b_gpu)?),
+                ("max", a_cpu.maximum(&b_cpu)?, a_gpu.maximum(&b_gpu)?),
+            ] {
+                let cb = float_bits(&c)?;
+                let gb = float_bits(&g)?;
+                assert_eq!(cb.len(), gb.len());
+                let mut bad = 0usize;
+                let mut first = None;
+                for (i, (&x, &y)) in cb.iter().zip(gb.iter()).enumerate() {
+                    if x != y {
+                        bad += 1;
+                        if first.is_none() {
+                            first = Some((i, x, y));
+                        }
+                    }
+                }
+                assert_eq!(
+                    bad,
+                    0,
+                    "{dt:?} {op}: {bad}/{} hard mismatches, first {:?}",
+                    cb.len(),
+                    first
+                );
+            }
+            // Broadcast form exercises src1_index modulo mapping.
+            let a2 = edge_tensor(edges, dt)?.reshape((na, 1))?;
+            let b2 = edge_tensor(edges, dt)?.reshape((1, na))?;
+            let a2g = a2.to_device(&gpu)?;
+            let b2g = b2.to_device(&gpu)?;
+            for (op, c, g) in [
+                (
+                    "min-bc",
+                    a2.broadcast_minimum(&b2)?,
+                    a2g.broadcast_minimum(&b2g)?,
+                ),
+                (
+                    "max-bc",
+                    a2.broadcast_maximum(&b2)?,
+                    a2g.broadcast_maximum(&b2g)?,
+                ),
+            ] {
+                let cb = float_bits(&c)?;
+                let gb = float_bits(&g)?;
+                assert_eq!(cb, gb, "{dt:?} {op} broadcast bits differ");
+            }
+        }
+        Ok(())
+    }
+
+    fn tensor_bits_u64(t: &Tensor) -> Result<Vec<u64>> {
+        let flat = t.flatten_all()?;
+        Ok(match t.dtype() {
+            DType::F32 => flat
+                .to_vec1::<f32>()?
+                .iter()
+                .map(|v| v.to_bits() as u64)
+                .collect(),
+            DType::F16 => flat
+                .to_vec1::<f16>()?
+                .iter()
+                .map(|v| v.to_bits() as u64)
+                .collect(),
+            DType::BF16 => flat
+                .to_vec1::<bf16>()?
+                .iter()
+                .map(|v| v.to_bits() as u64)
+                .collect(),
+            DType::I32 => flat
+                .to_vec1::<i32>()?
+                .iter()
+                .map(|v| *v as u32 as u64)
+                .collect(),
+            DType::U32 => flat.to_vec1::<u32>()?.iter().map(|v| *v as u64).collect(),
+            DType::I16 => flat
+                .to_vec1::<i16>()?
+                .iter()
+                .map(|v| *v as u16 as u64)
+                .collect(),
+            DType::U8 => flat.to_vec1::<u8>()?.iter().map(|v| *v as u64).collect(),
+            DType::I64 => flat.to_vec1::<i64>()?.iter().map(|v| *v as u64).collect(),
+            other => return Err(Error::Msg(format!("tensor_bits_u64: {other:?}")).bt()),
+        })
+    }
+
+    fn is_nan_bits(dt: DType, bits: u64) -> bool {
+        let b = bits as u32;
+        match dt {
+            DType::F32 => (b & 0x7fff_ffff) > 0x7f80_0000,
+            DType::F16 => (b & 0x7fff) > 0x7c00,
+            DType::BF16 => (b & 0x7fff) > 0x7f80,
+            _ => false,
+        }
+    }
+
+    /// Numeric GPU parity for cast edge values (W14): integer saturating
+    /// truncation, I64/I16 sources, exhaustive I16, and float destinations.
+    /// NaN-payload differences between float formats are treated as soft
+    /// (pre-existing, see review-w14 residual); all non-NaN bits must match.
+    #[test]
+    fn cast_numeric_gpu_edge_parity() -> Result<()> {
+        let Some(gpu) = wgpu_device() else {
+            return Ok(());
+        };
+        let f32_edges: Vec<f32> = [
+            0x0000_0000u32,
+            0x8000_0000,
+            0x3f80_0000,
+            0xbf80_0000,
+            0x7f80_0000,
+            0xff80_0000,
+            0x7fc0_0000,
+            0x7f80_0001,
+            0x4b80_0001, // 16777217
+            0x477f_e000, // 65504
+            0x3880_0000, // 2^-14
+            0x0000_0001, // min subnormal
+            0x5015_02f9, // 1e10
+            0xd015_02f9,
+            0x7f7f_ffff,
+            0xff7f_ffff,
+            0x3eaa_aaab,
+            0x4020_0000,
+            0xc020_0000,
+        ]
+        .iter()
+        .map(|&b| f32::from_bits(b))
+        .collect();
+        let i64_edges: Vec<i64> = vec![
+            0,
+            1,
+            -1,
+            i64::MAX,
+            i64::MIN,
+            i64::MAX - 1,
+            i64::MIN + 1,
+            16_777_217,
+            -16_777_217,
+            1 << 53,
+            (1 << 53) + 1,
+            -(1 << 53) - 1,
+            9_223_371_487_098_961_920,
+            -9_223_372_036_854_775_808,
+            4_294_967_296,
+            -4_294_967_297,
+            0x1234_5678_9abc_def0,
+            -0x1234_5678_9abc_def0,
+        ];
+        let f32_src = Tensor::from_vec(f32_edges, (19,), &Device::Cpu)?;
+        let i64_src = Tensor::from_vec(i64_edges, (18,), &Device::Cpu)?;
+        let i16_vals: Vec<i16> = (0..65_536u32).map(|v| v as u16 as i16).collect();
+        let i16_src = Tensor::from_vec(i16_vals, (65_536,), &Device::Cpu)?;
+        let pairs: &[(DType, &Tensor)] = &[
+            (DType::I32, &f32_src),
+            (DType::I16, &f32_src),
+            (DType::U32, &f32_src),
+            (DType::U8, &f32_src),
+            (DType::F16, &f32_src),
+            (DType::BF16, &f32_src),
+            (DType::I32, &i64_src),
+            (DType::I16, &i64_src),
+            (DType::U32, &i64_src),
+            (DType::U8, &i64_src),
+            (DType::F32, &i64_src),
+            (DType::F16, &i64_src),
+            (DType::BF16, &i64_src),
+            (DType::I64, &i16_src),
+            (DType::F32, &i16_src),
+            (DType::F16, &i16_src),
+            (DType::BF16, &i16_src),
+            (DType::I32, &i16_src),
+            (DType::U32, &i16_src),
+            (DType::U8, &i16_src),
+        ];
+        for &(dst, src_cpu) in pairs {
+            let src_dt = src_cpu.dtype();
+            let cpu = src_cpu.to_dtype(dst)?;
+            let src_gpu = src_cpu.to_device(&gpu)?;
+            let gpu_out = src_gpu.to_dtype(dst)?;
+            let cb = tensor_bits_u64(&cpu)?;
+            let gb = tensor_bits_u64(&gpu_out)?;
+            assert_eq!(cb.len(), gb.len(), "{src_dt:?}->{dst:?} len");
+            let mut bad = 0usize;
+            let mut first = None;
+            for (i, (&x, &y)) in cb.iter().zip(gb.iter()).enumerate() {
+                if x == y || (is_nan_bits(dst, x) && is_nan_bits(dst, y)) {
+                    continue;
+                }
+                bad += 1;
+                if first.is_none() {
+                    first = Some((i, x, y));
+                }
+            }
+            assert_eq!(
+                bad,
+                0,
+                "{src_dt:?}->{dst:?}: {bad}/{} hard mismatches, first {:?}",
+                cb.len(),
+                first
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "wgpu")]
+mod wgpu_bf16_nan_tests {
+    use super::*;
+    use crate::{CpuStorage, Device, Tensor};
+
+    /// Mirror of the WGSL `bf16_bits` helper, including the NaN special case.
+    fn wgsl_bf16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+            return ((bits >> 16) | 0x0040) as u16;
+        }
+        (((bits + (0x7fff + ((bits >> 16) & 1))) >> 16) & 0xffff) as u16
+    }
+
+    #[test]
+    fn bf16_encode_rne_and_nan_guard() {
+        // Finite values: exact RNE parity with the CPU `half::bf16` cast.
+        let finite = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            0.1,
+            -0.1,
+            3.75,
+            65504.0,
+            f32::from_bits(0x3f80_8000), // tie -> even (down)
+            f32::from_bits(0x3f81_8000), // tie -> even (up)
+            f32::from_bits(0x3f80_8001), // just above tie -> up
+            f32::MIN_POSITIVE,
+            f32::from_bits(0x0000_8000),
+            f32::from_bits(0x0001_8000),
+            f32::MAX,
+        ];
+        for v in finite {
+            assert_eq!(
+                wgsl_bf16_bits(v),
+                half::bf16::from_f32(v).to_bits(),
+                "finite RNE mismatch for {v:e}"
+            );
+        }
+        assert_eq!(wgsl_bf16_bits(f32::INFINITY), 0x7f80);
+        assert_eq!(wgsl_bf16_bits(f32::NEG_INFINITY), 0xff80);
+        // NaN (incl. NVIDIA canonical +/-0x7fffffff/0xffffffff and sNaN) stays a
+        // quiet NaN with sign preserved instead of rounding into +/-0.0.
+        for bits in [
+            0x7fc0_0000u32,
+            0x7fff_ffff,
+            0xffc0_0000,
+            0xffff_ffff,
+            0x7f80_0001,
+            0xff80_0001,
+        ] {
+            let b = wgsl_bf16_bits(f32::from_bits(bits));
+            assert_eq!(b & 0x7f80, 0x7f80, "NaN exponent {bits:#x} -> {b:#x}");
+            assert_ne!(b & 0x007f, 0, "NaN mantissa {bits:#x} -> {b:#x}");
+            assert_eq!(b & 0x0040, 0x0040, "NaN quiet bit {bits:#x} -> {b:#x}");
+            assert_eq!(
+                b & 0x8000,
+                ((bits >> 16) & 0x8000) as u16,
+                "NaN sign {bits:#x} -> {b:#x}"
+            );
+        }
+
+        // Every WGSL BF16 encode helper must carry the NaN branch.
+        for (name, src) in [
+            ("BF16_WGSL_HELPERS", BF16_WGSL_HELPERS.to_string()),
+            ("bf16_binary", bf16_binary_wgsl("add")),
+            ("bf16_scale", bf16_scale_shader()),
+            ("bf16_unary", bf16_unary_wgsl("x")),
+            ("bf16_clamp", bf16_clamp_wgsl()),
+            ("bf16_softmax", bf16_softmax_shader()),
+            ("bf16_rms_norm", bf16_rms_norm_shader()),
+            ("bf16_rope", bf16_rope_shader()),
+        ] {
+            assert!(
+                src.contains("0x7f800000u"),
+                "{name} missing BF16 NaN encode guard"
+            );
+        }
+        let kernel_shaders = [
+            candle_wgpu_kernels::reduce_rows_strided_bf16_shader(WG_SIZE),
+            candle_wgpu_kernels::cumsum_bf16_shader(WG_SIZE),
+            candle_wgpu_kernels::conv2d_bf16_shader(WG_SIZE),
+            candle_wgpu_kernels::conv_transpose2d_bf16_shader(WG_SIZE),
+            candle_wgpu_kernels::pool_max_bf16_shader(WG_SIZE),
+            candle_wgpu_kernels::pool_avg_bf16_shader(WG_SIZE),
+            candle_wgpu_kernels::upsample_nearest1d_shader(WG_SIZE, "u32"),
+            candle_wgpu_kernels::upsample_nearest2d_shader(WG_SIZE, "u32"),
+            candle_wgpu_kernels::upsample_bilinear2d_shader(WG_SIZE, "u32"),
+            candle_wgpu_kernels::matmul_bf16_shader(),
+        ];
+        for shader in kernel_shaders {
+            let src = shader.expect("embedded BF16 shader").source().to_string();
+            assert!(
+                src.contains("0x7f800000u"),
+                "kernel BF16 shader missing NaN encode guard"
+            );
+        }
+    }
+
+    #[test]
+    fn scale_chunk_binding_bytes_rounds_to_4() {
+        assert_eq!(wgpu_binding_size_bytes(0), 0);
+        assert_eq!(wgpu_binding_size_bytes(2), 4);
+        assert_eq!(wgpu_binding_size_bytes(4), 4);
+        assert_eq!(wgpu_binding_size_bytes(6), 8);
+        assert_eq!(wgpu_binding_size_bytes(10), 12);
+        for (dtype, elem_size) in [(DType::F16, 2usize), (DType::BF16, 2), (DType::F32, 4)] {
+            for count in [1usize, 3, 5, 7, 1025] {
+                let raw = count * elem_size;
+                let bound = wgpu_binding_size_bytes(raw);
+                assert_eq!(bound % 4, 0, "{dtype:?} count {count}");
+                assert!(bound >= raw && bound - raw < 4);
+                assert!(
+                    bound <= wgpu_copy_size(raw),
+                    "{dtype:?} count {count}: binding {bound} exceeds padded buffer {}",
+                    wgpu_copy_size(raw)
+                );
+            }
+        }
+        // Simulated chunk split for an odd F16/BF16 count (9 elems = 18 bytes)
+        // with an 8-byte chunk cap: chunks (8,8,2) -> bindings (8,8,4).
+        let total = 9 * 2usize;
+        let cap = 8usize;
+        let mut base = 0usize;
+        let mut plan = Vec::new();
+        while base < total {
+            let chunk = (total - base).min(cap);
+            let elems = chunk / 2;
+            let bound = wgpu_binding_size_bytes(chunk);
+            assert_eq!(bound % 4, 0);
+            assert!(base + bound <= wgpu_copy_size(total));
+            plan.push((base, chunk, elems, bound));
+            base += chunk;
+        }
+        assert_eq!(plan, vec![(0, 8, 4, 8), (8, 8, 4, 8), (16, 2, 1, 4)]);
+    }
+
+    fn wgpu_device() -> Option<Device> {
+        match Device::new_wgpu(0) {
+            Ok(device) => Some(device),
+            Err(e) => {
+                eprintln!("skipping wgpu BF16/F16 NaN test: {e}");
+                None
+            }
+        }
+    }
+
+    fn flat_f32(t: &Tensor) -> Result<Vec<f32>> {
+        t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
+    }
+
+    fn cpu_cast_flat(vals: &[f32], shape: &[usize], dtype: DType) -> Result<Vec<f32>> {
+        let t = Tensor::from_vec(vals.to_vec(), Shape::from_dims(shape), &Device::Cpu)?
+            .to_dtype(dtype)?;
+        flat_f32(&t)
+    }
+
+    fn check_vals(gpu: &[f32], cpu: &[f32], label: &str, atol: f32, rtol: f32) {
+        assert_eq!(gpu.len(), cpu.len(), "{label}: length");
+        for (i, (g, c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            assert_eq!(
+                g.is_nan(),
+                c.is_nan(),
+                "{label}[{i}]: NaN mask gpu={g} cpu={c}"
+            );
+            if g.is_nan() {
+                continue;
+            }
+            if g.is_infinite() || c.is_infinite() {
+                assert_eq!(g, c, "{label}[{i}]: inf gpu={g} cpu={c}");
+                continue;
+            }
+            let diff = (*g - *c).abs();
+            let bound = atol + rtol * g.abs().max(c.abs());
+            assert!(
+                diff <= bound,
+                "{label}[{i}]: gpu={g} cpu={c} diff={diff} bound={bound}"
+            );
+        }
+    }
+
+    fn edge_vals() -> Vec<f32> {
+        vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            2.0,
+            -2.0,
+            3.75,
+            -3.75,
+            1e-3,
+            -1e-3,
+            0.1,
+            -0.1,
+            7.0,
+            -7.0,
+            65504.0,
+            -65504.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            0.333,
+            -0.333,
+            1.5,
+            -1.5,
+            100.0,
+            -100.0,
+            1e-7,
+            -1e-7,
+            12.5,
+            -12.5,
+            2.5,
+            -2.5,
+            0.0,
+            1.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            4.0,
+            -4.0,
+            6.0,
+            -6.0,
+            8.0,
+            -8.0,
+            0.25,
+            -0.25,
+            0.75,
+            -0.75,
+            3.0,
+            -3.0,
+            9.0,
+            -9.0,
+            5.0,
+            -5.0,
+            2.0,
+            2.0,
+            2.0,
+            2.0,
+            -2.0,
+            -2.0,
+            -2.0,
+            -2.0,
+            1.25,
+        ]
+    }
+
+    fn edge_reduce_vals() -> Vec<f32> {
+        vec![
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+            f32::NAN,
+            f32::NAN,
+            f32::NAN,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            -0.0,
+            0.0,
+            -0.0,
+            0.0,
+            1.0,
+            f32::NAN,
+            2.0,
+            1.0,
+            2.0,
+            1.0,
+            1.0,
+            2.0,
+            f32::NAN,
+            1.0,
+            2.0,
+            3.0,
+            f32::NEG_INFINITY,
+            0.0,
+            f32::INFINITY,
+            f32::NAN,
+        ]
+    }
+
+    fn sigmoid_wgpu(
+        dev: &WgpuDevice,
+        dtype: DType,
+        vals: &[f32],
+        shape: &[usize],
+    ) -> Result<Vec<f32>> {
+        let shape = Shape::from_dims(shape);
+        let f32s = dev.storage_from_slice(vals)?;
+        let src = if dtype == DType::F32 {
+            f32s
+        } else {
+            f32s.to_dtype(&Layout::contiguous(shape.clone()), dtype)?
+        };
+        let out = src.sigmoid(&Layout::contiguous(shape))?;
+        match out.to_cpu_storage()? {
+            CpuStorage::F32(v) => Ok(v),
+            CpuStorage::F16(v) => Ok(v.iter().map(|x| x.to_f32()).collect()),
+            CpuStorage::BF16(v) => Ok(v.iter().map(|x| x.to_f32()).collect()),
+            other => Err(Error::Msg(format!("unexpected sigmoid storage {other:?}")).bt()),
+        }
+    }
+
+    fn ref_scan_last_dim(vals: &[f32], last: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(vals.len());
+        for row in vals.chunks(last) {
+            let mut acc = 0.0f32;
+            for &v in row {
+                acc += v;
+                out.push(acc);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn f16_bf16_nan_inf_elementwise_matches_cpu() -> Result<()> {
+        let gpu = match wgpu_device() {
+            Some(d) => d,
+            None => return Ok(()),
+        };
+        let wdev = match &gpu {
+            Device::Wgpu(d) => d.clone(),
+            _ => unreachable!(),
+        };
+        let cpu = Device::Cpu;
+        let vals = edge_vals();
+        let shape = Shape::from_dims(&[8, 8]);
+        let vals2: Vec<f32> = vals
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                if v.is_nan() {
+                    *v
+                } else {
+                    vals[(i * 7 + 3) % vals.len()]
+                }
+            })
+            .collect();
+        let cond_vals: Vec<u8> = vals.iter().map(|v| u8::from(*v > 0.0)).collect();
+
+        for dtype in [DType::F16, DType::BF16] {
+            let c = Tensor::from_vec(vals.clone(), shape.clone(), &cpu)?.to_dtype(dtype)?;
+            let g = c.to_device(&gpu)?;
+            let tag = format!("{dtype:?}");
+            let exact = flat_f32(&c)?;
+
+            // Emulated/raw F32 -> dtype cast must preserve NaN and Inf.
+            let g32_in = Tensor::from_vec(vals.clone(), shape.clone(), &cpu)?.to_device(&gpu)?;
+            let cast_gpu = flat_f32(&g32_in.to_dtype(dtype)?)?;
+            let cast_cpu =
+                flat_f32(&Tensor::from_vec(vals.clone(), shape.clone(), &cpu)?.to_dtype(dtype)?)?;
+            check_vals(&cast_gpu, &cast_cpu, &format!("{tag} cast"), 0.0, 0.0);
+
+            check_vals(
+                &flat_f32(&g.powf(2.0)?)?,
+                &flat_f32(&c.powf(2.0)?)?,
+                &format!("{tag} powf(2)"),
+                1e-2,
+                2e-2,
+            );
+            check_vals(
+                &flat_f32(&g.elu(1.0)?)?,
+                &flat_f32(&c.elu(1.0)?)?,
+                &format!("{tag} elu(1)"),
+                1e-2,
+                2e-2,
+            );
+            check_vals(
+                &flat_f32(&g.affine(2.5, -1.25)?)?,
+                &flat_f32(&c.affine(2.5, -1.25)?)?,
+                &format!("{tag} affine"),
+                1e-2,
+                2e-2,
+            );
+            let sig_ref_f32: Vec<f32> = exact.iter().map(|x| 1.0 / (1.0 + (-*x).exp())).collect();
+            let sig_ref = cpu_cast_flat(&sig_ref_f32, &[8, 8], dtype)?;
+            let sig_gpu = sigmoid_wgpu(&wdev, dtype, &vals, &[8, 8])?;
+            check_vals(&sig_gpu, &sig_ref, &format!("{tag} sigmoid"), 1e-2, 2e-2);
+
+            let g2 = Tensor::from_vec(vals2.clone(), shape.clone(), &cpu)?
+                .to_dtype(dtype)?
+                .to_device(&gpu)?;
+            let c2 = Tensor::from_vec(vals2.clone(), shape.clone(), &cpu)?.to_dtype(dtype)?;
+            let gcond =
+                Tensor::from_vec(cond_vals.clone(), shape.clone(), &cpu)?.to_device(&gpu)?;
+            let ccond = Tensor::from_vec(cond_vals.clone(), shape.clone(), &cpu)?;
+            check_vals(
+                &flat_f32(&gcond.where_cond(&g, &g2)?)?,
+                &flat_f32(&ccond.where_cond(&c, &c2)?)?,
+                &format!("{tag} where_cond"),
+                0.0,
+                0.0,
+            );
+
+            // clamp/cmp keep pre-existing WGSL NaN semantics; compare to GPU F32 hub.
+            let g32 = Tensor::from_vec(exact.clone(), shape.clone(), &cpu)?.to_device(&gpu)?;
+            let hub_clamp =
+                cpu_cast_flat(&flat_f32(&g32.clamp(-1.5f32, 2.5f32)?)?, &[8, 8], dtype)?;
+            check_vals(
+                &flat_f32(&g.clamp(-1.5f32, 2.5f32)?)?,
+                &hub_clamp,
+                &format!("{tag} clamp"),
+                0.0,
+                0.0,
+            );
+            let g32_2 = Tensor::from_vec(flat_f32(&c2)?, shape.clone(), &cpu)?.to_device(&gpu)?;
+            for (name, op) in [
+                ("eq", CmpOp::Eq),
+                ("ne", CmpOp::Ne),
+                ("lt", CmpOp::Lt),
+                ("le", CmpOp::Le),
+                ("gt", CmpOp::Gt),
+                ("ge", CmpOp::Ge),
+            ] {
+                let got = g.cmp(&g2, op)?.flatten_all()?.to_vec1::<u8>()?;
+                let hub = g32.cmp(&g32_2, op)?.flatten_all()?.to_vec1::<u8>()?;
+                assert_eq!(got, hub, "{tag} cmp {name} vs F32 hub");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f16_bf16_nan_inf_reduce_cumsum_matches_hub() -> Result<()> {
+        let gpu = match wgpu_device() {
+            Some(d) => d,
+            None => return Ok(()),
+        };
+        let cpu = Device::Cpu;
+        let evals = edge_reduce_vals();
+        let shape = Shape::from_dims(&[9, 4]);
+        for dtype in [DType::F16, DType::BF16] {
+            let tag = format!("{dtype:?}");
+            let c = Tensor::from_vec(evals.clone(), shape.clone(), &cpu)?.to_dtype(dtype)?;
+            let g = c.to_device(&gpu)?;
+            let exact = flat_f32(&c)?;
+            let g32 = Tensor::from_vec(exact.clone(), shape.clone(), &cpu)?.to_device(&gpu)?;
+
+            let sum_ref = cpu_cast_flat(&flat_f32(&g32.sum(1)?)?, &[9], dtype)?;
+            check_vals(
+                &flat_f32(&g.sum(1)?)?,
+                &sum_ref,
+                &format!("{tag} sum_dim1"),
+                0.0,
+                0.0,
+            );
+            let max_ref = cpu_cast_flat(&flat_f32(&g32.max(1)?)?, &[9], dtype)?;
+            check_vals(
+                &flat_f32(&g.max(1)?)?,
+                &max_ref,
+                &format!("{tag} max_dim1"),
+                0.0,
+                0.0,
+            );
+            let min_ref = cpu_cast_flat(&flat_f32(&g32.min(1)?)?, &[9], dtype)?;
+            check_vals(
+                &flat_f32(&g.min(1)?)?,
+                &min_ref,
+                &format!("{tag} min_dim1"),
+                0.0,
+                0.0,
+            );
+            let got_argmax = g.argmax(1)?.flatten_all()?.to_vec1::<u32>()?;
+            let ref_argmax = g32.argmax(1)?.flatten_all()?.to_vec1::<u32>()?;
+            assert_eq!(got_argmax, ref_argmax, "{tag} argmax_dim1");
+            let got_argmin = g.argmin(1)?.flatten_all()?.to_vec1::<u32>()?;
+            let ref_argmin = g32.argmin(1)?.flatten_all()?.to_vec1::<u32>()?;
+            assert_eq!(got_argmin, ref_argmin, "{tag} argmin_dim1");
+
+            let scan = ref_scan_last_dim(&exact, 4);
+            let scan_ref = cpu_cast_flat(&scan, &[9, 4], dtype)?;
+            let got_cumsum = flat_f32(&g.cumsum(1)?)?;
+            check_vals(
+                &got_cumsum,
+                &scan_ref,
+                &format!("{tag} cumsum_last"),
+                0.0,
+                0.0,
+            );
+            assert_eq!(
+                got_cumsum.iter().filter(|x| !x.is_finite()).count(),
+                23,
+                "{tag} cumsum nonfinite count"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f16_bf16_odd_rows_and_views() -> Result<()> {
+        let gpu = match wgpu_device() {
+            Some(d) => d,
+            None => return Ok(()),
+        };
+        let cpu = Device::Cpu;
+        for dtype in [DType::F16, DType::BF16] {
+            let tag = format!("{dtype:?}");
+            // Odd-row CAS shapes (rows share packed u32 half-word words).
+            for shape in [vec![3usize, 7], vec![5, 9], vec![2, 3, 7]] {
+                let n: usize = shape.iter().product();
+                let vals: Vec<f32> = (0..n)
+                    .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.125)
+                    .collect();
+                let c = Tensor::from_vec(vals, Shape::from_dims(&shape), &cpu)?.to_dtype(dtype)?;
+                let g = c.to_device(&gpu)?;
+                let last = shape.len() - 1;
+                for (label, got, want) in [
+                    ("sum", g.sum(last)?, c.sum(last)?),
+                    ("max", g.max(last)?, c.max(last)?),
+                    ("min", g.min(last)?, c.min(last)?),
+                    ("cumsum", g.cumsum(last)?, c.cumsum(last)?),
+                    ("affine", g.affine(1.5, -0.25)?, c.affine(1.5, -0.25)?),
+                ] {
+                    check_vals(
+                        &flat_f32(&got)?,
+                        &flat_f32(&want)?,
+                        &format!("{tag} CAS {shape:?} {label}"),
+                        1e-2,
+                        2e-2,
+                    );
+                }
+            }
+
+            // Rank-5 contiguous native path.
+            let r5 = [2usize, 2, 2, 3, 5];
+            let n5: usize = r5.iter().product();
+            let v5: Vec<f32> = (0..n5)
+                .map(|i| ((i * 29 % 97) as f32 - 48.0) * 0.25)
+                .collect();
+            let c5 = Tensor::from_vec(v5, Shape::from_dims(&r5), &cpu)?.to_dtype(dtype)?;
+            let g5 = c5.to_device(&gpu)?;
+            let last5 = r5.len() - 1;
+            for (label, got, want) in [
+                ("powf", g5.powf(2.0)?, c5.powf(2.0)?),
+                ("elu", g5.elu(0.75)?, c5.elu(0.75)?),
+                ("affine", g5.affine(1.5, -0.25)?, c5.affine(1.5, -0.25)?),
+                (
+                    "clamp",
+                    g5.clamp(-2.0f32, 2.0f32)?,
+                    c5.clamp(-2.0f32, 2.0f32)?,
+                ),
+                ("cumsum", g5.cumsum(last5)?, c5.cumsum(last5)?),
+                ("sum", g5.sum(last5)?, c5.sum(last5)?),
+                ("max", g5.max(last5)?, c5.max(last5)?),
+                ("min", g5.min(last5)?, c5.min(last5)?),
+            ] {
+                check_vals(
+                    &flat_f32(&got)?,
+                    &flat_f32(&want)?,
+                    &format!("{tag} rank5 {label}"),
+                    1e-2,
+                    2e-2,
+                );
+            }
+
+            // Non-contiguous / offset views (narrow + transpose).
+            let nshape = [6usize, 15];
+            let nv: Vec<f32> = (0..90).map(|i| (i as f32) * 0.37 - 12.0).collect();
+            let cn = Tensor::from_vec(nv, Shape::from_dims(&nshape), &cpu)?.to_dtype(dtype)?;
+            let gn = cn.to_device(&gpu)?;
+            let gn_narrow = gn.narrow(1, 3, 9)?;
+            let cn_narrow = cn.narrow(1, 3, 9)?;
+            let gn_t = gn.narrow(0, 1, 3)?.t()?;
+            let cn_t = cn.narrow(0, 1, 3)?.t()?;
+            for (label, got, want) in [
+                (
+                    "narrow affine",
+                    gn_narrow.affine(1.7, -0.4)?,
+                    cn_narrow.affine(1.7, -0.4)?,
+                ),
+                ("narrow powf", gn_narrow.powf(1.5)?, cn_narrow.powf(1.5)?),
+                ("narrow elu", gn_narrow.elu(0.7)?, cn_narrow.elu(0.7)?),
+                ("narrow cumsum", gn_narrow.cumsum(1)?, cn_narrow.cumsum(1)?),
+                ("narrow sum", gn_narrow.sum(1)?, cn_narrow.sum(1)?),
+                (
+                    "tnarrow affine",
+                    gn_t.affine(2.25, 0.75)?,
+                    cn_t.affine(2.25, 0.75)?,
+                ),
+                (
+                    "tnarrow clamp",
+                    gn_t.clamp(-3.0f32, 3.0f32)?,
+                    cn_t.clamp(-3.0f32, 3.0f32)?,
+                ),
+            ] {
+                check_vals(
+                    &flat_f32(&got)?,
+                    &flat_f32(&want)?,
+                    &format!("{tag} view {label}"),
+                    1e-2,
+                    2e-2,
+                );
+            }
         }
         Ok(())
     }
