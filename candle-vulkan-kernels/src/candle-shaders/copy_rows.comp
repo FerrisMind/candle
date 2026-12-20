@@ -1,0 +1,44 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Coalesced 2D strided-row copy (B41): inner stride 1, outer stride > row_len
+// (e.g. narrow along the last dimension). Source rows are read coalesced and
+// written packed into the contiguous destination.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint n_rows;          // outer dim (dim0)
+    uint row_len;         // inner dim (dim1)
+    uint src_row_stride;  // src stride along dim0
+    uint src_offset;      // element offset
+    uint dst_offset;      // element offset
+} p;
+
+#if defined(ELEM_64)
+#define ELEM_TYPE uint64_t
+#elif defined(ELEM_32)
+#define ELEM_TYPE uint
+#elif defined(ELEM_16)
+#define ELEM_TYPE uint16_t
+#else
+#define ELEM_TYPE uint8_t
+#endif
+
+layout(binding = 0) readonly buffer A { ELEM_TYPE data_a[]; };
+layout(binding = 1) writeonly buffer D { ELEM_TYPE data_d[]; };
+
+void main() {
+    const uint step_x = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint r = gl_WorkGroupID.y; r < p.n_rows; r += gl_NumWorkGroups.y) {
+        const uint src_row = p.src_offset + r * p.src_row_stride;
+        const uint dst_row = p.dst_offset + r * p.row_len;
+        for (uint c = gl_GlobalInvocationID.x; c < p.row_len; c += step_x) {
+            data_d[dst_row + c] = data_a[src_row + c];
+        }
+    }
+}

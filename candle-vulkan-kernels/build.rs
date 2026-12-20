@@ -767,6 +767,47 @@ fn generate_candle_spirv_modules(
             candle_shaders_dir.join("convert.comp"),
             &["A_TYPE=double", "D_TYPE=double", "USE_F64"],
         ),
+        // B41: tiled rank-2 transpose and coalesced 2D strided-row copy.
+        (
+            "transpose_2d_u8",
+            candle_shaders_dir.join("transpose_2d.comp"),
+            &["ELEM_8"],
+        ),
+        (
+            "transpose_2d_u16",
+            candle_shaders_dir.join("transpose_2d.comp"),
+            &["ELEM_16"],
+        ),
+        (
+            "transpose_2d_u32",
+            candle_shaders_dir.join("transpose_2d.comp"),
+            &["ELEM_32"],
+        ),
+        (
+            "transpose_2d_u64",
+            candle_shaders_dir.join("transpose_2d.comp"),
+            &["ELEM_64"],
+        ),
+        (
+            "copy_rows_u8",
+            candle_shaders_dir.join("copy_rows.comp"),
+            &["ELEM_8"],
+        ),
+        (
+            "copy_rows_u16",
+            candle_shaders_dir.join("copy_rows.comp"),
+            &["ELEM_16"],
+        ),
+        (
+            "copy_rows_u32",
+            candle_shaders_dir.join("copy_rows.comp"),
+            &["ELEM_32"],
+        ),
+        (
+            "copy_rows_u64",
+            candle_shaders_dir.join("copy_rows.comp"),
+            &["ELEM_64"],
+        ),
         (
             "repack_q8_1_to_q8_0",
             candle_shaders_dir.join("repack_q8_1_to_q8_0.comp"),

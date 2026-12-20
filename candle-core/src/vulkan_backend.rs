@@ -283,6 +283,28 @@ struct GgmlUnaryParams {
     doffset_ext: u32,
 }
 
+/// Push constants for `transpose_2d.comp` (B41 tiled rank-2 transpose).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Transpose2dParams {
+    dim0: u32,
+    dim1: u32,
+    src_s1: u32,
+    src_offset: u32,
+    dst_offset: u32,
+}
+
+/// Push constants for `copy_rows.comp` (B41 coalesced strided-row copy).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CopyRowsParams {
+    n_rows: u32,
+    row_len: u32,
+    src_row_stride: u32,
+    src_offset: u32,
+    dst_offset: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct VulkanRawFillParams {
@@ -7530,6 +7552,34 @@ fn vulkan_device_type_rank(device_type: vk::PhysicalDeviceType) -> u8 {
     }
 }
 
+/// `CANDLE_VK_FAST_STRIDED_COPY=0` disables the B41 tiled transpose / row
+/// copy fast paths (diagnostics and A/B timing); any other value keeps them on.
+fn fast_strided_copy_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("CANDLE_VK_FAST_STRIDED_COPY")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0") | Some("false") | Some("off")
+        )
+    })
+}
+
+/// B41: SPIR-V module names for the fast non-contiguous copy kernels, keyed
+/// by raw element width. Same-dtype copies are bit copies, so F32/U32/I32,
+/// F16/BF16/I16, I64/F64 and U8 share one kernel per width.
+fn fast_copy_spirv_names(dtype: DType) -> Option<(&'static str, &'static str)> {
+    match dtype {
+        DType::F32 | DType::U32 | DType::I32 => Some(("transpose_2d_u32", "copy_rows_u32")),
+        DType::F16 | DType::BF16 | DType::I16 => Some(("transpose_2d_u16", "copy_rows_u16")),
+        DType::I64 | DType::F64 => Some(("transpose_2d_u64", "copy_rows_u64")),
+        DType::U8 => Some(("transpose_2d_u8", "copy_rows_u8")),
+        _ => None,
+    }
+}
+
 fn copy_spirv(src: DType, dst: DType) -> Result<&'static [u32]> {
     let name = match (src, dst) {
         (DType::F32, DType::F32) => "cpy_f32_f32",
@@ -9226,6 +9276,118 @@ impl VulkanStorage {
         self.device
             .run_compute_3d(spirv, &bindings, Some(any_as_bytes(&params)), workgroups)?;
         Ok(dst)
+    }
+
+    /// B41 fast paths for non-contiguous copies (returns `true` when handled):
+    /// - rank-2 (plus singleton outer dims) with `stride[0] == 1` and
+    ///   `stride[1] >= dims[0]` (transposed / column-major-row view): tiled
+    ///   shared-memory transpose, coalesced on both load and store.
+    /// - rank-2 narrow rows (`stride[1] == 1`, `stride[0] >= dims[1]`):
+    ///   coalesced strided-row copy into the contiguous destination.
+    /// Unsupported layouts/dtypes fall back to the generic ggml copy shader.
+    fn try_run_fast_strided_copy(
+        &self,
+        src_l: &Layout,
+        dst: &Self,
+        dst_offset: usize,
+    ) -> Result<bool> {
+        if !fast_strided_copy_enabled() {
+            return Ok(false);
+        }
+        let dims = src_l.dims();
+        if dims.len() < 2 || dims.len() > 4 || dims[2..].iter().any(|&d| d != 1) {
+            return Ok(false);
+        }
+        let Some((transpose_name, rows_name)) = fast_copy_spirv_names(self.dtype) else {
+            return Ok(false);
+        };
+        if src_l.shape().elem_count() == 0 {
+            return Ok(true);
+        }
+        let (d0, d1) = (dims[0], dims[1]);
+        let (s0, s1) = (src_l.stride()[0], src_l.stride()[1]);
+        let src_off = src_l.start_offset();
+        let u32_max = u32::MAX as usize;
+        if d0 > u32_max
+            || d1 > u32_max
+            || s0 > u32_max
+            || s1 > u32_max
+            || src_off > u32_max
+            || dst_offset > u32_max
+        {
+            return Ok(false);
+        }
+        let max_dst = dst_offset as u128 + (d0 as u128 - 1) * d1 as u128 + (d1 as u128 - 1);
+        if max_dst > u32::MAX as u128 {
+            return Ok(false);
+        }
+        if s0 == 1 && s1 >= d0 {
+            let max_src = src_off as u128 + (d0 as u128 - 1) + (d1 as u128 - 1) * s1 as u128;
+            if max_src > u32::MAX as u128 {
+                return Ok(false);
+            }
+            let Some(spirv) = candle_vulkan_kernels::spirv(transpose_name) else {
+                return Ok(false);
+            };
+            let params = Transpose2dParams {
+                dim0: d0 as u32,
+                dim1: d1 as u32,
+                src_s1: s1 as u32,
+                src_offset: src_off as u32,
+                dst_offset: dst_offset as u32,
+            };
+            let gx = (d0.div_ceil(32) as u64)
+                .min(self.device.inner.max_workgroup_count_x.max(1) as u64)
+                .max(1) as u32;
+            let gy = (d1.div_ceil(32) as u64)
+                .min(self.device.inner.max_workgroup_count_y.max(1) as u64)
+                .max(1) as u32;
+            let bindings = [
+                VulkanBinding::Storage(&self.buffer),
+                VulkanBinding::Storage(&dst.buffer),
+            ];
+            self.device.run_compute_3d(
+                spirv,
+                &bindings,
+                Some(any_as_bytes(&params)),
+                (gx, gy, 1),
+            )?;
+            return Ok(true);
+        }
+        if s1 == 1 && s0 >= d1 {
+            let max_src = src_off as u128 + (d0 as u128 - 1) * s0 as u128 + (d1 as u128 - 1);
+            if max_src > u32::MAX as u128 {
+                return Ok(false);
+            }
+            let Some(spirv) = candle_vulkan_kernels::spirv(rows_name) else {
+                return Ok(false);
+            };
+            let params = CopyRowsParams {
+                n_rows: d0 as u32,
+                row_len: d1 as u32,
+                src_row_stride: s0 as u32,
+                src_offset: src_off as u32,
+                dst_offset: dst_offset as u32,
+            };
+            let gx = (d1.div_ceil(256) as u64)
+                .min(self.device.inner.max_workgroup_count_x.max(1) as u64)
+                .max(1) as u32;
+            let gy = (d0 as u64)
+                .min(self.device.inner.max_workgroup_count_y.max(1) as u64)
+                .max(1) as u32;
+            let bindings = [
+                VulkanBinding::Storage(&self.buffer),
+                VulkanBinding::Storage(&dst.buffer),
+            ];
+            self.device.run_compute_3d(
+                spirv,
+                &bindings,
+                Some(any_as_bytes(&params)),
+                (gx, gy, 1),
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn run_copy_into(
@@ -15894,6 +16056,9 @@ impl BackendStorage for VulkanStorage {
                 | DType::I16
                 | DType::I64
                 | DType::F64 => {
+                    if self.try_run_fast_strided_copy(src_l, dst, dst_offset)? {
+                        return Ok(());
+                    }
                     self.run_copy_into(src_l, dst, dst_offset, copy_spirv(self.dtype, self.dtype)?)
                 }
                 _ => Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan copy_strided").bt()),
