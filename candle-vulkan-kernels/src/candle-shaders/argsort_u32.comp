@@ -20,6 +20,7 @@ layout(push_constant) uniform parameter {
     uint outer_end;
     uint inner_start;
     uint inner_end;
+    uint src_offset;
 } p;
 
 shared uvec2 dst_row[BLOCK_SIZE];
@@ -47,9 +48,10 @@ bool should_swap(const uvec2 a, const uvec2 b, const bool needs_bounds_check) {
 void argsort(bool needs_bounds_check, const uint row) {
     const int col = int(gl_LocalInvocationID.x);
     const uint row_offset = row * p.ncols;
+    const uint src_row_offset = p.src_offset + row_offset;
 
     dst_row[col] = col < p.ncols
-        ? uvec2(uint(col), data_a[row_offset + uint(col)])
+        ? uvec2(uint(col), data_a[src_row_offset + uint(col)])
         : uvec2(uint(col), 0);
     barrier();
 

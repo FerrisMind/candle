@@ -17,6 +17,6 @@ void main() {
         return;
     }
 
-    const float xi = float(data_a[i]);
+    const float xi = float(data_a[get_aoffset() + i]);
     data_d[i] = D_TYPE(xi / (1.0f + exp(-xi)));
 }

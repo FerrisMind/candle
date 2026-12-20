@@ -47,6 +47,30 @@ D_TYPE convert_value(A_TYPE v) {
         return -0x7FFFFFFFFFFFFFFFL - 1L;
     }
     return D_TYPE(f);
+#elif defined(DST_SAT_I32)
+    const float f = float(v);
+    if (isnan(f)) {
+        return D_TYPE(0);
+    }
+    if (f >= 2147483648.0) {
+        return D_TYPE(2147483647);
+    }
+    if (f <= -2147483648.0) {
+        return D_TYPE(-2147483648);
+    }
+    return D_TYPE(int(f));
+#elif defined(DST_SAT_I16)
+    const float f = float(v);
+    if (isnan(f)) {
+        return D_TYPE(0);
+    }
+    if (f >= 32767.0) {
+        return D_TYPE(32767);
+    }
+    if (f <= -32768.0) {
+        return D_TYPE(-32768);
+    }
+    return D_TYPE(int(f));
 #elif defined(DST_VIA_F32)
     return D_TYPE(float(v));
 #else

@@ -19,7 +19,7 @@ void main() {
         return;
     }
 
-    const float xi = float(data_a[i]);
+    const float xi = float(data_a[get_aoffset() + i]);
     const float val = SQRT_2_OVER_PI*xi*(1.0f + GELU_COEF_A*xi*xi);
     data_d[i] = D_TYPE(0.5f*xi*(2.0f - 2.0f / (exp(2 * val) + 1)));
 }

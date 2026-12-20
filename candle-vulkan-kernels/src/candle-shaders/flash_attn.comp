@@ -15,9 +15,11 @@
 // Each thread processes one Q row across all KV positions.
 // Q is read from global memory on-the-fly.
 //
-// INPUT_F16: Q/K/V buffers are float16_t (saves 2x VRAM vs F32).
-//            BF16 inputs are converted to F16 before dispatch.
-//            All arithmetic is promoted to float for softmax precision.
+// INPUT_F16:  Q/K/V buffers are float16_t (saves 2x VRAM vs F32).
+//             All arithmetic is promoted to float for softmax precision.
+// INPUT_BF16: Q/K/V buffers are packed uint16_t bfloat16 words, decoded to
+//             float exactly (bit shift) with no F16 conversion, so the full
+//             F32 exponent range is preserved.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -28,6 +30,13 @@ layout(binding = 2) readonly buffer VBuf  { float16_t data_v[]; };
 #define READ_Q(i) float(data_q[i])
 #define READ_K(i) float(data_k[i])
 #define READ_V(i) float(data_v[i])
+#elif defined(INPUT_BF16)
+layout(binding = 0) readonly buffer QBuf  { uint16_t data_q[]; };
+layout(binding = 1) readonly buffer KBuf  { uint16_t data_k[]; };
+layout(binding = 2) readonly buffer VBuf  { uint16_t data_v[]; };
+#define READ_Q(i) bf16_to_fp32(uint32_t(data_q[i]))
+#define READ_K(i) bf16_to_fp32(uint32_t(data_k[i]))
+#define READ_V(i) bf16_to_fp32(uint32_t(data_v[i]))
 #else
 layout(binding = 0) readonly buffer QBuf  { float data_q[]; };
 layout(binding = 1) readonly buffer KBuf  { float data_k[]; };

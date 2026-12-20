@@ -30,7 +30,7 @@ void main() {
 
         FLOAT_TYPE a = FLOAT_TYPE(0);
         if (col < p.KX) {
-            a = data_a[rowx * p.KX + col];
+            a = data_a[p.src_offset + rowx * p.KX + col];
         }
 
         FLOAT_TYPE b = FLOAT_TYPE(0);

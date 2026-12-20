@@ -10,9 +10,10 @@ layout (push_constant) uniform parameter
     uint misalign_offsets;
     uint ne0_12mp, ne0_12L;
     uint ne0_1mp, ne0_1L;
+    uint aoffset_ext;
 } p;
 
-uint get_aoffset() { return p.misalign_offsets >> 16; }
+uint get_aoffset() { return (p.misalign_offsets >> 16) | (p.aoffset_ext << 16); }
 uint get_doffset() { return p.misalign_offsets & 0xFFFF; }
 
 // see init_fastdiv_values in ggml-vulkan.cpp

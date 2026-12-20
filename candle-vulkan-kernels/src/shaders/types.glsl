@@ -1791,10 +1791,15 @@ void init_iq_shmem(uvec3 wgsize)
 #endif
 
 // returns the bfloat value in the low 16b.
-// See ggml_compute_fp32_to_bf16
+// Round-to-nearest-even like `half::bf16::from_f32`; NaN (any sign/payload) is
+// preserved as a quiet NaN with the truncated mantissa instead of being rounded
+// into Inf by the bias add.
 uint32_t fp32_to_bf16(float f)
 {
     uint32_t u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return (u >> 16) | 0x0040u;
+    }
     u = (u + (0x7fff + ((u >> 16) & 1))) >> 16;
     return u;
 }

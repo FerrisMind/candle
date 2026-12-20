@@ -50,8 +50,8 @@ void rope_norm(const uint i0, const uint i1, const uint i2, const uint i3, rope_
     }
 
     if (i0 >= p.n_dims) {
-        rope_data_d[idst + 0] = rope_data_a[ix + 0];
-        rope_data_d[idst + 1] = rope_data_a[ix + 1];
+        rope_data_d[idst + 0] = ROPE_STORAGE_FROM_FLOAT(ROPE_STORAGE_TO_FLOAT(rope_data_a[ix + 0]));
+        rope_data_d[idst + 1] = ROPE_STORAGE_FROM_FLOAT(ROPE_STORAGE_TO_FLOAT(rope_data_a[ix + 1]));
 
         return;
     }
@@ -86,8 +86,8 @@ void rope_neox(const uint i0, const uint i1, const uint i2, const uint i3, rope_
     }
 
     if (i0 >= p.n_dims) {
-        rope_data_d[idst + i0/2 + 0] = rope_data_a[ix + i0/2 + 0];
-        rope_data_d[idst + i0/2 + 1] = rope_data_a[ix + i0/2 + 1];
+        rope_data_d[idst + i0/2 + 0] = ROPE_STORAGE_FROM_FLOAT(ROPE_STORAGE_TO_FLOAT(rope_data_a[ix + i0/2 + 0]));
+        rope_data_d[idst + i0/2 + 1] = ROPE_STORAGE_FROM_FLOAT(ROPE_STORAGE_TO_FLOAT(rope_data_a[ix + i0/2 + 1]));
 
         return;
     }
@@ -123,8 +123,8 @@ void rope_multi(const uint i0, const uint i1, const uint i2, const uint i3, rope
     }
 
     if (i0 >= p.n_dims) {
-        rope_data_d[idst + i0/2 + 0] = rope_data_a[ix + i0/2 + 0];
-        rope_data_d[idst + i0/2 + 1] = rope_data_a[ix + i0/2 + 1];
+        rope_data_d[idst + i0/2 + 0] = ROPE_STORAGE_FROM_FLOAT(ROPE_STORAGE_TO_FLOAT(rope_data_a[ix + i0/2 + 0]));
+        rope_data_d[idst + i0/2 + 1] = ROPE_STORAGE_FROM_FLOAT(ROPE_STORAGE_TO_FLOAT(rope_data_a[ix + i0/2 + 1]));
 
         return;
     }

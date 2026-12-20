@@ -90,6 +90,9 @@ void quantize(const uint ib) {
     }
 
     const float mx = shmem_maxv[0];
+    // All threads must finish reading the reduced result before the next
+    // grid-stride iteration overwrites shmem_amax/shmem_maxv (B30).
+    barrier();
     const float scale = uintBitsToFloat(p.scale_bits);
     const float iscale = mx != 0.0f ? div_ieee(-scale, mx) : 0.0f;
     const float d = iscale != 0.0f ? div_ieee(1.0f, iscale) : 0.0f;

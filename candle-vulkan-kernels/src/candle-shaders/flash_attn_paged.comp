@@ -4,6 +4,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
 
 #include "types.glsl"
 
@@ -21,7 +22,8 @@
 //                and blocks unused -> holes).
 //   output: (total_q, h_q, d_v), same dtype as q
 //
-// Each invocation computes a single output row (q_row, q_head):
+// Each invocation computes a TILE-wide slice of one output row
+// (q_row, q_head, tile_idx):
 //   - locate the batch b owning q_row via binary search over cu_seqlens_q,
 //   - iterate the KV range [cu_seqlens_k[b], cu_seqlens_k[b+1]), where each
 //     local kv row k_idx is remapped to its physical row via the block table:
@@ -33,18 +35,53 @@
 //   - online softmax (running max/sum + rescale) over the causal-masked
 //     scores, accumulate V in f32, write out in dtype q.
 //
+// The V accumulator is a fixed-size register tile (TILE floats) instead of a
+// runtime-indexed private array sized by head_dim_v, so the compiler keeps it
+// in registers rather than 2 KiB of scratch memory. The dispatch grid's z
+// dimension covers all head_dim_v tiles.
+//
+// INPUT_F16:  Q/K/V/O buffers are float16_t; arithmetic stays in f32.
+// INPUT_BF16: Q/K/V/O buffers are packed uint16_t bfloat16 words, decoded
+//             exactly (bit shift) so the full f32 exponent range is preserved.
+//
 // GQA: q head n attends to kv head n * h_kv / h_q (h_q % h_kv == 0).
 // Causal: within a sequence, only keys with local k_idx <= local q_idx attend.
 
+#define TILE 64u
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#if defined(INPUT_F16)
+layout(binding = 0) readonly buffer QBuf          { float16_t data_q[]; };
+layout(binding = 1) readonly buffer KBuf          { float16_t data_k[]; };
+layout(binding = 2) readonly buffer VBuf          { float16_t data_v[]; };
+layout(binding = 6) writeonly buffer OBuf         { float16_t data_o[]; };
+#define READ_Q(i) float(data_q[i])
+#define READ_K(i) float(data_k[i])
+#define READ_V(i) float(data_v[i])
+#define WRITE_O(i, v) data_o[i] = float16_t(v)
+#elif defined(INPUT_BF16)
+layout(binding = 0) readonly buffer QBuf          { uint16_t data_q[]; };
+layout(binding = 1) readonly buffer KBuf          { uint16_t data_k[]; };
+layout(binding = 2) readonly buffer VBuf          { uint16_t data_v[]; };
+layout(binding = 6) writeonly buffer OBuf         { uint16_t data_o[]; };
+#define READ_Q(i) bf16_to_fp32(uint32_t(data_q[i]))
+#define READ_K(i) bf16_to_fp32(uint32_t(data_k[i]))
+#define READ_V(i) bf16_to_fp32(uint32_t(data_v[i]))
+#define WRITE_O(i, v) data_o[i] = uint16_t(fp32_to_bf16(float(v)))
+#else
 layout(binding = 0) readonly buffer QBuf          { float data_q[]; };
 layout(binding = 1) readonly buffer KBuf          { float data_k[]; };
 layout(binding = 2) readonly buffer VBuf          { float data_v[]; };
+layout(binding = 6) writeonly buffer OBuf         { float data_o[]; };
+#define READ_Q(i) data_q[i]
+#define READ_K(i) data_k[i]
+#define READ_V(i) data_v[i]
+#define WRITE_O(i, v) data_o[i] = (v)
+#endif
 layout(binding = 3) readonly buffer CuQBuf        { int data_cu_q[]; };
 layout(binding = 4) readonly buffer CuKBuf        { int data_cu_k[]; };
 layout(binding = 5) readonly buffer BlockTableBuf { int data_block_table[]; };
-layout(binding = 6) writeonly buffer OBuf         { float data_o[]; };
 
 layout(push_constant) uniform params {
     uint total_q;          // number of query rows
@@ -79,7 +116,13 @@ uint seq_of_row(uint q_row) {
 void main() {
     const uint q_row = gl_GlobalInvocationID.x;
     const uint h = gl_GlobalInvocationID.y;
+    const uint tile_idx = gl_GlobalInvocationID.z;
     if (q_row >= total_q || h >= h_q) {
+        return;
+    }
+
+    const uint tile_start = tile_idx * TILE;
+    if (tile_start >= head_dim_v) {
         return;
     }
 
@@ -92,20 +135,21 @@ void main() {
     const uint kv_end = uint(data_cu_k[b + 1u]);
 
     const uint q_base = (q_row * h_q + h) * head_dim;
-    const uint o_base = (q_row * h_q + h) * head_dim_v;
+    const uint o_base = (q_row * h_q + h) * head_dim_v + tile_start;
 
-    // Online softmax state; the accumulator is at most head_dim_v (<= 512).
+    // Online softmax state; V accumulation for this tile lives in registers.
     float m = -1.0e30;
     float l = 0.0;
-    float o_acc[512];
-    for (uint d = 0u; d < head_dim_v; d++) {
-        o_acc[d] = 0.0;
+    float acc[TILE];
+    [[unroll]] for (uint i = 0u; i < TILE; i++) {
+        acc[i] = 0.0;
     }
 
     for (uint j = kv_start; j < kv_end; j++) {
         const uint k_idx = j - kv_start;
         if (causal != 0u && k_idx > q_idx) {
-            continue;
+            // k_idx increases monotonically: all later keys are masked too.
+            break;
         }
 
         // Remap local row k_idx to a physical row via the block table.
@@ -117,7 +161,7 @@ void main() {
         const uint k_base = (j_flat * h_kv + h_kv_use) * head_dim;
         float score = 0.0;
         for (uint d = 0u; d < head_dim; d++) {
-            score += data_q[q_base + d] * data_k[k_base + d];
+            score += READ_Q(q_base + d) * READ_K(k_base + d);
         }
         score *= scale;
 
@@ -125,16 +169,20 @@ void main() {
         const float exp_diff = (m_new - m < 80.0) ? exp(m - m_new) : 0.0;
         const float w = exp(score - m_new);
 
-        const uint v_base = (j_flat * h_kv + h_kv_use) * head_dim_v;
-        for (uint d = 0u; d < head_dim_v; d++) {
-            o_acc[d] = o_acc[d] * exp_diff + w * data_v[v_base + d];
+        const uint v_base = (j_flat * h_kv + h_kv_use) * head_dim_v + tile_start;
+        [[unroll]] for (uint i = 0u; i < TILE; i++) {
+            if (tile_start + i < head_dim_v) {
+                acc[i] = acc[i] * exp_diff + w * READ_V(v_base + i);
+            }
         }
         l = l * exp_diff + w;
         m = m_new;
     }
 
     const float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
-    for (uint d = 0u; d < head_dim_v; d++) {
-        data_o[o_base + d] = o_acc[d] * inv_l;
+    [[unroll]] for (uint i = 0u; i < TILE; i++) {
+        if (tile_start + i < head_dim_v) {
+            WRITE_O(o_base + i, acc[i] * inv_l);
+        }
     }
 }

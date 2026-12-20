@@ -20,6 +20,7 @@ layout(push_constant) uniform parameter {
     uint outer_end;
     uint inner_start;
     uint inner_end;
+    uint src_offset;
 } p;
 
 struct SortPair {
@@ -70,10 +71,11 @@ bool should_swap(const SortPair a, const SortPair b, const bool needs_bounds_che
 void argsort(bool needs_bounds_check, const uint row) {
     const int col = int(gl_LocalInvocationID.x);
     const uint row_offset = row * p.ncols;
+    const uint src_row_offset = p.src_offset + row_offset;
 
     dst_row[col].idx = uint(col);
     if (col < p.ncols) {
-        const uint pos = 2u * (row_offset + uint(col));
+        const uint pos = 2u * (src_row_offset + uint(col));
         dst_row[col].lo = data_a[pos];
         dst_row[col].hi = data_a[pos + 1u];
     } else {

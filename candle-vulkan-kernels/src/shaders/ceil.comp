@@ -17,6 +17,6 @@ void main() {
         return;
     }
 
-    const float x = float(data_a[i]);
+    const float x = float(data_a[get_aoffset() + i]);
     data_d[i] = D_TYPE(ceil(x));
 }

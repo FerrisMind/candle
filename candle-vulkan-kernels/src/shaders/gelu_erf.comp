@@ -139,7 +139,7 @@ void main() {
         return;
     }
 
-    const float a = float(data_a[i]);
+    const float a = float(data_a[get_aoffset() + i]);
     const float erf_x = erf(a * SQRT_2_INV);
     data_d[i] = D_TYPE(0.5f * a * (1.0f + erf_x));
 }

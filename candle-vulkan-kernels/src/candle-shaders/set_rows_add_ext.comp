@@ -24,8 +24,8 @@ void atomic_add_u8(uint dst_u8_idx, uint8_t value) {
     uint expected = data_d[word_idx];
     while (true) {
         uint old_val = (expected >> shift) & 0xFFu;
-        uint new_val = old_val + uint(value);
-        if (new_val > 255u) { new_val = 255u; }
+        // CPU scatter-add uses wrapping u8 addition (`*dst += src`); match it.
+        const uint new_val = (old_val + uint(value)) & 0xFFu;
         uint desired = (expected & ~mask) | (new_val << shift);
         uint previous = atomicCompSwap(data_d[word_idx], expected, desired);
         if (previous == expected) {
@@ -98,6 +98,11 @@ void atomic_add_f64(uint dst_elem_idx, double value) {
 }
 #endif
 
+// NOTE: the two 32-bit atomicCompSwap operations below are not atomic as a
+// pair (core GLSL has no 64-bit atomicCompSwap without extensions). Concurrent
+// duplicate ids targeting the same i64/f64 element can observe a torn pair or
+// lose an update. Single-writer / distinct-id case remains correct. This is a
+// documented limitation until a 64b atomic extension path is available.
 void main() {
     const uint idx = gl_GlobalInvocationID.x;
     if (idx >= p.ne) {
@@ -114,6 +119,12 @@ void main() {
 
     const uint src_idx = src0_idx(i00, i01, i02, i03) + get_aoffset();
     const uint out_idx = dst_idx(i00, dst_row, i02, i03) + get_doffset();
+    // Robust access only discards out-of-range reads/atomics, so reject
+    // out-of-range destination ids explicitly (CPU errors with InvalidIndex).
+    const uint dst_ne = p.ne20 * p.ne21 * p.ne22 * p.ne23;
+    if (dst_row >= p.ne21 || out_idx >= dst_ne) {
+        return;
+    }
 
 #if defined(SRC_U8)
     atomic_add_u8(out_idx, data_a[src_idx]);

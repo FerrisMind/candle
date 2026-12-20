@@ -1,0 +1,63 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "types.glsl"
+#include "generic_binary_head.glsl"
+
+const uint num_threads = 256;
+
+layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
+
+// Native elementwise maximum/minimum. Named operation is selected at compile
+// time with -DMINMAX_IS_MAX (maximum) or its absence (minimum).
+//
+// NaN / signed-zero semantics mirror the CPU implementation in
+// candle-core/src/op.rs:
+//   Maximum: `if v1 < v2 { v2 } else { v1 }`
+//   Minimum: `if v1 > v2 { v2 } else { v1 }`
+// In particular an unordered (NaN) compare falls through to `a`, and equal
+// values (including +0/-0) return `a`. The BF16 path compares exact fp32
+// decodes and returns the raw 16-bit source pattern, preserving NaN payload
+// and zero-sign bits.
+#if defined(MINMAX_IS_MAX)
+#define MINMAX_CMP(a, b) ((a) < (b))
+#else
+#define MINMAX_CMP(a, b) ((a) > (b))
+#endif
+
+#if defined(MINMAX_BF16)
+float minmax_decode(uint16_t v) {
+    return bf16_to_fp32(uint32_t(v));
+}
+uint16_t minmax_select(uint16_t a, uint16_t b) {
+    return MINMAX_CMP(minmax_decode(a), minmax_decode(b)) ? b : a;
+}
+#else
+A_TYPE minmax_select(A_TYPE a, A_TYPE b) {
+    return MINMAX_CMP(a, b) ? b : a;
+}
+#endif
+
+void main() {
+    uint idx = get_idx();
+
+    // num_threads * num_iter must equal 512 to match get_idx's workgroup math.
+    const uint num_iter = 2;
+
+    [[unroll]] for (uint i = 0; i < num_iter; ++i) {
+        if (idx >= p.ne) {
+            continue;
+        }
+
+        uint i00, i01, i02, i03;
+        get_indices(idx, i00, i01, i02, i03);
+
+        const A_TYPE a = data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)];
+        const B_TYPE b = B_TYPE(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]);
+        data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] = D_TYPE(minmax_select(a, b));
+
+        idx += num_threads;
+    }
+}

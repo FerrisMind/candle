@@ -18,6 +18,6 @@ void main() {
         return;
     }
 
-    const float x = float(data_a[i]);
+    const float x = float(data_a[get_aoffset() + i]);
     data_d[i] = D_TYPE(x * (1.0f / (1.0f + exp(GELU_QUICK_COEF * x))));
 }

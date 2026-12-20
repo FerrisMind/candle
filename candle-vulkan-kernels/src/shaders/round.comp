@@ -17,7 +17,7 @@ void main() {
         return;
     }
 
-    const float x = float(data_a[i]);
+    const float x = float(data_a[get_aoffset() + i]);
     float result;
     // Round halfway cases away from zero as roundf does.
     if (x >= 0.0) {

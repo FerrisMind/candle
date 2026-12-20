@@ -7,6 +7,41 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+// Division guards. SPIR-V OpSDiv is undefined for b == 0 and for
+// INT_MIN / -1 (the result is not representable). The CPU reference panics
+// on both cases (Rust always checks division overflow), so the kernel only
+// needs defined, deterministic results: 0 for b == 0 (existing behavior) and
+// INT_MIN for INT_MIN / -1 (two's-complement wrap, as CUDA does).
+int safe_div(int a, int b) {
+    if (b == 0) {
+        return 0;
+    }
+    const int int_min = -2147483647 - 1;
+    if (a == int_min && b == -1) {
+        return int_min;
+    }
+    return a / b;
+}
+
+int64_t safe_div(int64_t a, int64_t b) {
+    if (b == int64_t(0)) {
+        return int64_t(0);
+    }
+    const int64_t int_min = int64_t(-2147483647 - 1) * (int64_t(0x10000) * int64_t(0x10000));
+    if (a == int_min && b == int64_t(-1)) {
+        return int_min;
+    }
+    return a / b;
+}
+
+uint safe_div(uint a, uint b) {
+    return b == 0u ? 0u : a / b;
+}
+
+uint8_t safe_div(uint8_t a, uint8_t b) {
+    return b == uint8_t(0) ? uint8_t(0) : a / b;
+}
+
 // Integer binary ops in the source type; CUDA-equivalent wrapping arithmetic
 // (uint wraps naturally, int64 wraps in two's complement). p.param3 selects
 // the operation so one SPIR-V variant per dtype covers the whole family.
@@ -15,7 +50,7 @@ A_TYPE binary_result(A_TYPE a, A_TYPE b) {
         case 0: return a + b;
         case 1: return a - b;
         case 2: return a * b;
-        case 3: return b == A_TYPE(0) ? A_TYPE(0) : a / b;
+        case 3: return safe_div(a, b);
         // Explicit compares: GLSL max/min builtins are not defined for the
         // explicit-arithmetic types (uint8_t/int64_t).
         case 4: return a > b ? a : b;

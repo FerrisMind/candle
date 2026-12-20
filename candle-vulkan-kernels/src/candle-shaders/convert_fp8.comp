@@ -70,7 +70,6 @@ void main() {
     if (idx >= p.ne) {
         return;
     }
-    // TEMP-PROBE: marker write to prove this kernel executes (remove after).
 #if defined(DATA_A_F8E4M3)
     // Decode fp8 -> D_TYPE (f32 or f16 via f32).
     float v = f8e4m3_to_f32(uint8_t(load_fp8_bits(idx)));

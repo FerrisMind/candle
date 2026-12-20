@@ -46,7 +46,7 @@ void main() {
         FLOAT_TYPE thread_sum = 0;
         [[unroll]] for (uint j = 0; j < ELEM_PER_THREAD; ++j) {
             if (col + j < p.n_cols) {
-                thread_sum += FLOAT_TYPE(data_a[src_idx + col + j]);
+                thread_sum += STORAGE_TO_FLOAT(data_a[src_idx + col + j]);
             }
             v[j] = thread_sum;
         }
@@ -75,7 +75,7 @@ void main() {
         }
         [[unroll]] for (uint j = 0; j < ELEM_PER_THREAD; ++j) {
             if (col + j < p.n_cols) {
-                data_d[dst_idx + col + j] = D_TYPE(v[j]);
+                data_d[dst_idx + col + j] = STORAGE_FROM_FLOAT(v[j]);
             }
         }
         col += BLOCK_SIZE * ELEM_PER_THREAD;

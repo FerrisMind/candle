@@ -20,6 +20,7 @@ layout (push_constant) uniform parameter {
     uint ne1_012mp; uint ne1_012l;
     uint ne1_01mp;  uint ne1_01l;
     uint ne1_0mp;   uint ne1_0l;
+    uint aoffset_ext; uint doffset_ext;
 } p;
 
 layout (binding = 0) readonly buffer A { double data_a[]; };
@@ -31,8 +32,8 @@ uint get_idx() {
     return gl_GlobalInvocationID.z * 262144u + gl_GlobalInvocationID.y * 512u + gl_GlobalInvocationID.x;
 }
 
-uint get_aoffset() { return p.misalign_offsets >> 16u; }
-uint get_doffset() { return p.misalign_offsets & 0xFFFFu; }
+uint get_aoffset() { return (p.misalign_offsets >> 16u) | (p.aoffset_ext << 16u); }
+uint get_doffset() { return (p.misalign_offsets & 0xFFFFu) | (p.doffset_ext << 16u); }
 
 uint fastdiv(uint n, uint mp, uint L) {
     uint msbs, lsbs;

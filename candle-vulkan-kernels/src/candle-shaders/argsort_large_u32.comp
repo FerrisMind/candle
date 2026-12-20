@@ -23,6 +23,7 @@ layout(push_constant) uniform parameter {
     uint outer_end;
     uint inner_start;
     uint inner_end;
+    uint src_offset;
 } p;
 
 bool should_swap(const uvec2 a, const uvec2 b, const bool needs_bounds_check) {
@@ -48,6 +49,7 @@ void argsort(bool needs_bounds_check, const uint row) {
     col = (col % BLOCK_SIZE) + (col / BLOCK_SIZE) * BLOCK_SIZE * WG_UNROLL_FACTOR;
 
     const uint row_offset = row * p.ncols;
+    const uint src_row_offset = p.src_offset + row_offset;
     uint idx_offset = row * p.ncols_padded;
 
     bool need_barrier = false;
@@ -57,7 +59,7 @@ void argsort(bool needs_bounds_check, const uint row) {
             uint c = uint(u * BLOCK_SIZE + col);
             if (c < p.ncols_padded) {
                 tmp_idx[idx_offset + c] = c < p.ncols
-                    ? uvec2(c, data_a[row_offset + c])
+                    ? uvec2(c, data_a[src_row_offset + c])
                     : uvec2(c, 0);
             }
         }

@@ -615,7 +615,7 @@ fn generate_candle_spirv_modules(
         (
             "convert_f32_i16",
             candle_shaders_dir.join("convert.comp"),
-            &["A_TYPE=float", "D_TYPE=int16_t"],
+            &["A_TYPE=float", "D_TYPE=int16_t", "DST_SAT_I16"],
         ),
         (
             "convert_i16_f32",
@@ -625,7 +625,7 @@ fn generate_candle_spirv_modules(
         (
             "convert_f32_i32",
             candle_shaders_dir.join("convert.comp"),
-            &["A_TYPE=float", "D_TYPE=int32_t"],
+            &["A_TYPE=float", "D_TYPE=int32_t", "DST_SAT_I32"],
         ),
         (
             "convert_i32_f32",
@@ -723,6 +723,41 @@ fn generate_candle_spirv_modules(
             ],
         ),
         (
+            "convert_i32_i64",
+            candle_shaders_dir.join("convert.comp"),
+            &["A_TYPE=int32_t", "D_TYPE=int64_t"],
+        ),
+        (
+            "convert_i16_i64",
+            candle_shaders_dir.join("convert.comp"),
+            &["A_TYPE=int16_t", "D_TYPE=int64_t"],
+        ),
+        (
+            "convert_i16_u32",
+            candle_shaders_dir.join("convert.comp"),
+            &["A_TYPE=int16_t", "D_TYPE=uint"],
+        ),
+        (
+            "convert_i16_u8",
+            candle_shaders_dir.join("convert.comp"),
+            &["A_TYPE=int16_t", "D_TYPE=uint8_t"],
+        ),
+        (
+            "convert_i16_i32",
+            candle_shaders_dir.join("convert.comp"),
+            &["A_TYPE=int16_t", "D_TYPE=int32_t"],
+        ),
+        (
+            "convert_i64_i32",
+            candle_shaders_dir.join("convert.comp"),
+            &["A_TYPE=int64_t", "D_TYPE=int32_t"],
+        ),
+        (
+            "convert_i64_i16",
+            candle_shaders_dir.join("convert.comp"),
+            &["A_TYPE=int64_t", "D_TYPE=int16_t"],
+        ),
+        (
             "convert_f64_f32",
             candle_shaders_dir.join("convert.comp"),
             &["A_TYPE=double", "D_TYPE=float", "USE_F64"],
@@ -749,7 +784,137 @@ fn generate_candle_spirv_modules(
             candle_shaders_dir.join("quantize_q8_k.comp"),
             &[],
         ),
-        ("layernorm", candle_shaders_dir.join("layernorm.comp"), &[]),
+        (
+            "layernorm",
+            candle_shaders_dir.join("layernorm.comp"),
+            &[
+                "A_TYPE=float",
+                "B_TYPE=float",
+                "C_TYPE=float",
+                "D_TYPE=float",
+                "FLOAT_TYPE=float",
+            ],
+        ),
+        (
+            "layernorm_f16",
+            candle_shaders_dir.join("layernorm.comp"),
+            &[
+                "A_TYPE=float16_t",
+                "B_TYPE=float16_t",
+                "C_TYPE=float16_t",
+                "D_TYPE=float16_t",
+                "FLOAT_TYPE=float",
+            ],
+        ),
+        (
+            "layernorm_bf16",
+            candle_shaders_dir.join("layernorm.comp"),
+            &[
+                "DATA_A_BF16=1",
+                "DATA_B_BF16=1",
+                "DATA_D_BF16=1",
+                "C_TYPE=uint16_t",
+                "FLOAT_TYPE=float",
+            ],
+        ),
+        (
+            "cumsum_f16",
+            shaders_dir.join("cumsum.comp"),
+            &["A_TYPE=float16_t", "D_TYPE=float16_t", "FLOAT_TYPE=float"],
+        ),
+        (
+            "cumsum_bf16",
+            shaders_dir.join("cumsum.comp"),
+            &["DATA_A_BF16=1", "DATA_D_BF16=1", "FLOAT_TYPE=float"],
+        ),
+        (
+            "soft_max_f16",
+            shaders_dir.join("soft_max.comp"),
+            &[
+                "A_TYPE=float16_t",
+                "B_TYPE=float16_t",
+                "D_TYPE=float16_t",
+                "FLOAT_TYPE=float",
+            ],
+        ),
+        (
+            "soft_max_f16_shared",
+            shaders_dir.join("soft_max_shared.comp"),
+            &[
+                "A_TYPE=float16_t",
+                "B_TYPE=float16_t",
+                "D_TYPE=float16_t",
+                "FLOAT_TYPE=float",
+            ],
+        ),
+        (
+            "soft_max_f16_shared_small",
+            shaders_dir.join("soft_max_shared.comp"),
+            &[
+                "A_TYPE=float16_t",
+                "B_TYPE=float16_t",
+                "D_TYPE=float16_t",
+                "FLOAT_TYPE=float",
+                "ROW_CACHE_SIZE=1088",
+            ],
+        ),
+        (
+            "rms_norm_f16",
+            shaders_dir.join("rms_norm.comp"),
+            &[
+                "A_TYPE=float16_t",
+                "B_TYPE=float16_t",
+                "D_TYPE=float16_t",
+                "FLOAT_TYPE=float",
+                "D_READ_WRITE=1",
+            ],
+        ),
+        (
+            "where_u8_bf16",
+            candle_shaders_dir.join("where_u8.comp"),
+            &["T_TYPE=uint16_t", "D_TYPE=uint16_t"],
+        ),
+        (
+            "add_bf16_bf16_bf16",
+            shaders_dir.join("add.comp"),
+            &[
+                "DATA_A_BF16=1",
+                "DATA_B_BF16=1",
+                "DATA_D_BF16=1",
+                "FLOAT_TYPE=float",
+                "ADD_RMS=0",
+            ],
+        ),
+        (
+            "sub_bf16_bf16_bf16",
+            shaders_dir.join("sub.comp"),
+            &[
+                "DATA_A_BF16=1",
+                "DATA_B_BF16=1",
+                "DATA_D_BF16=1",
+                "FLOAT_TYPE=float",
+            ],
+        ),
+        (
+            "mul_bf16_bf16_bf16",
+            shaders_dir.join("mul.comp"),
+            &[
+                "DATA_A_BF16=1",
+                "DATA_B_BF16=1",
+                "DATA_D_BF16=1",
+                "FLOAT_TYPE=float",
+            ],
+        ),
+        (
+            "div_bf16_bf16_bf16",
+            shaders_dir.join("div.comp"),
+            &[
+                "DATA_A_BF16=1",
+                "DATA_B_BF16=1",
+                "DATA_D_BF16=1",
+                "FLOAT_TYPE=float",
+            ],
+        ),
         (
             "flash_attn",
             candle_shaders_dir.join("flash_attn.comp"),
@@ -761,14 +926,39 @@ fn generate_candle_spirv_modules(
             &["INPUT_F16"],
         ),
         (
+            "flash_attn_bf16",
+            candle_shaders_dir.join("flash_attn.comp"),
+            &["INPUT_BF16"],
+        ),
+        (
             "flash_attn_varlen",
             candle_shaders_dir.join("flash_attn_varlen.comp"),
             &[],
         ),
         (
+            "flash_attn_varlen_f16",
+            candle_shaders_dir.join("flash_attn_varlen.comp"),
+            &["INPUT_F16"],
+        ),
+        (
+            "flash_attn_varlen_bf16",
+            candle_shaders_dir.join("flash_attn_varlen.comp"),
+            &["INPUT_BF16"],
+        ),
+        (
             "flash_attn_paged",
             candle_shaders_dir.join("flash_attn_paged.comp"),
             &[],
+        ),
+        (
+            "flash_attn_paged_f16",
+            candle_shaders_dir.join("flash_attn_paged.comp"),
+            &["INPUT_F16"],
+        ),
+        (
+            "flash_attn_paged_bf16",
+            candle_shaders_dir.join("flash_attn_paged.comp"),
+            &["INPUT_BF16"],
         ),
         // F8E4M3 conversion shaders
         (
@@ -892,6 +1082,73 @@ fn generate_candle_spirv_modules(
             "rope_layernorm_f32",
             candle_shaders_dir.join("rope_layernorm.comp"),
             &[],
+        ),
+        // Native elementwise maximum/minimum. NaN and signed-zero semantics
+        // match candle-core/src/op.rs (CPU) via explicit ternary selection.
+        (
+            "maximum_f32_f32_f32",
+            candle_shaders_dir.join("binary_minmax.comp"),
+            &[
+                "A_TYPE=float",
+                "B_TYPE=float",
+                "D_TYPE=float",
+                "FLOAT_TYPE=float",
+                "MINMAX_IS_MAX",
+            ],
+        ),
+        (
+            "maximum_f16_f16_f16",
+            candle_shaders_dir.join("binary_minmax.comp"),
+            &[
+                "A_TYPE=float16_t",
+                "B_TYPE=float16_t",
+                "D_TYPE=float16_t",
+                "FLOAT_TYPE=float",
+                "MINMAX_IS_MAX",
+            ],
+        ),
+        (
+            "maximum_bf16_bf16_bf16",
+            candle_shaders_dir.join("binary_minmax.comp"),
+            &[
+                "MINMAX_BF16",
+                "A_TYPE=uint16_t",
+                "B_TYPE=uint16_t",
+                "D_TYPE=uint16_t",
+                "FLOAT_TYPE=float",
+                "MINMAX_IS_MAX",
+            ],
+        ),
+        (
+            "minimum_f32_f32_f32",
+            candle_shaders_dir.join("binary_minmax.comp"),
+            &[
+                "A_TYPE=float",
+                "B_TYPE=float",
+                "D_TYPE=float",
+                "FLOAT_TYPE=float",
+            ],
+        ),
+        (
+            "minimum_f16_f16_f16",
+            candle_shaders_dir.join("binary_minmax.comp"),
+            &[
+                "A_TYPE=float16_t",
+                "B_TYPE=float16_t",
+                "D_TYPE=float16_t",
+                "FLOAT_TYPE=float",
+            ],
+        ),
+        (
+            "minimum_bf16_bf16_bf16",
+            candle_shaders_dir.join("binary_minmax.comp"),
+            &[
+                "MINMAX_BF16",
+                "A_TYPE=uint16_t",
+                "B_TYPE=uint16_t",
+                "D_TYPE=uint16_t",
+                "FLOAT_TYPE=float",
+            ],
         ),
         // Native f16/bf16 affine and sqrt: single-pass variants of the ggml
         // scale/sqrt shaders. The bf16 sources are fork-local (candle-shaders);

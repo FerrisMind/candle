@@ -1,7 +1,7 @@
 #version 450
 
-#include "generic_binary_head.glsl"
 #include "types.glsl"
+#include "generic_binary_head.glsl"
 
 #if RMS_NORM_ROPE_FUSION
 

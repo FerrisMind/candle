@@ -14,6 +14,10 @@ layout (push_constant) uniform parameter
     uint ne20; uint ne21; uint ne22; uint ne23; uint nb20; uint nb21; uint nb22; uint nb23;
     uint misalign_offsets;
     float param1; float param2; int param3;
+    // Full 32-bit element offsets. The low bits of each still live in
+    // misalign_offsets (a: 16, b: 8, d: 8) for backward compatibility with
+    // callers that predate the extension fields.
+    uint aoffset_ext; uint boffset_ext; uint doffset_ext;
 #if RMS_NORM_ROPE_FUSION
     rope_params rope;
 #endif
@@ -43,9 +47,9 @@ uint get_idx() {
     return gl_GlobalInvocationID.z * 262144 + gl_GlobalInvocationID.y * 512 + gl_GlobalInvocationID.x;
 }
 
-uint get_aoffset() { return p.misalign_offsets >> 16; }
-uint get_boffset() { return (p.misalign_offsets >> 8) & 0xFF; }
-uint get_doffset() { return p.misalign_offsets & 0xFF; }
+uint get_aoffset() { return (p.misalign_offsets >> 16) | (p.aoffset_ext << 16); }
+uint get_boffset() { return ((p.misalign_offsets >> 8) & 0xFF) | (p.boffset_ext << 8); }
+uint get_doffset() { return (p.misalign_offsets & 0xFF) | (p.doffset_ext << 8); }
 
 
 void get_indices(uint idx, out uint i00, out uint i01, out uint i02, out uint i03) {

@@ -29,6 +29,7 @@ layout(push_constant) uniform parameter {
     uint outer_end;
     uint inner_start;
     uint inner_end;
+    uint src_offset;
 } p;
 
 bool f64_lt(const SortPair a, const SortPair b) {
@@ -73,6 +74,7 @@ void argsort(bool needs_bounds_check, const uint row) {
     col = (col % BLOCK_SIZE) + (col / BLOCK_SIZE) * BLOCK_SIZE * WG_UNROLL_FACTOR;
 
     const uint row_offset = row * p.ncols;
+    const uint src_row_offset = p.src_offset + row_offset;
     uint idx_offset = row * p.ncols_padded;
 
     bool need_barrier = false;
@@ -83,7 +85,7 @@ void argsort(bool needs_bounds_check, const uint row) {
             if (c < p.ncols_padded) {
                 tmp_idx[idx_offset + c].idx = c;
                 if (c < p.ncols) {
-                    const uint pos = 2u * (row_offset + c);
+                    const uint pos = 2u * (src_row_offset + c);
                     tmp_idx[idx_offset + c].lo = data_a[pos];
                     tmp_idx[idx_offset + c].hi = data_a[pos + 1u];
                 } else {

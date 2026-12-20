@@ -17,7 +17,7 @@ void main() {
         return;
     }
 
-    float x = float(data_a[i]);
+    float x = float(data_a[get_aoffset() + i]);
 
     if (x < 0.0f) {
         x = exp(x) - 1;

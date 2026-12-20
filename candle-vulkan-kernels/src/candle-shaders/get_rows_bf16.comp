@@ -40,11 +40,14 @@ layout(push_constant) uniform parameter {
     float param1;
     float param2;
     int param3;
+    uint aoffset_ext;
+    uint boffset_ext;
+    uint doffset_ext;
 } p;
 
-uint get_aoffset() { return p.misalign_offsets >> 16; }
-uint get_boffset() { return (p.misalign_offsets >> 8) & 0xFF; }
-uint get_doffset() { return p.misalign_offsets & 0xFF; }
+uint get_aoffset() { return (p.misalign_offsets >> 16) | (p.aoffset_ext << 16); }
+uint get_boffset() { return ((p.misalign_offsets >> 8) & 0xFF) | (p.boffset_ext << 8); }
+uint get_doffset() { return (p.misalign_offsets & 0xFF) | (p.doffset_ext << 8); }
 
 void main() {
     const uint i00 = gl_GlobalInvocationID.x;

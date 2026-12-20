@@ -22,6 +22,7 @@ layout (push_constant) uniform parameter {
     uint outer_end;
     uint inner_start;
     uint inner_end;
+    uint src_offset;
 } p;
 
 shared ivec2 dst_row[BLOCK_SIZE];
@@ -31,9 +32,10 @@ void argsort(bool needs_bounds_check, const uint row) {
     const int col = int(gl_LocalInvocationID.x);
 
     const uint row_offset = row * p.ncols;
+    const uint src_row_offset = p.src_offset + row_offset;
 
     // initialize indices
-    dst_row[col] = ivec2(col, floatBitsToInt(data_a[row_offset + col]));
+    dst_row[col] = ivec2(col, floatBitsToInt(data_a[src_row_offset + col]));
     barrier();
 
     uint num_outer_loop_iters = NCOLS_PADDED_LOG2;

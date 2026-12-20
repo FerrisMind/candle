@@ -1,30 +1,30 @@
 #version 450
 
+#include "types.glsl"
+
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
-layout (binding = 0) readonly buffer Src {float src[];};
-layout (binding = 1) readonly buffer Alpha {float alpha[];};
-layout (binding = 2) readonly buffer Beta {float beta[];};
-layout (binding = 3) writeonly buffer Dst {float dst[];};
+layout (binding = 0) readonly buffer Src {A_TYPE src[];};
+layout (binding = 1) readonly buffer Alpha {B_TYPE alpha[];};
+layout (binding = 2) readonly buffer Beta {C_TYPE beta[];};
+layout (binding = 3) writeonly buffer Dst {D_TYPE dst[];};
 
 layout(push_constant) uniform Params {
     uint ne0;
     uint eps_bits;
 } p;
 
-shared vec2 partial[512];
+shared float partial[512];
 
 void main() {
     const uint row = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationID.x;
     const float eps = uintBitsToFloat(p.eps_bits);
 
-    partial[tid] = vec2(0.0, 0.0);
-
+    // Pass 1: mean = sum(x) / ne0.
+    partial[tid] = 0.0;
     for (uint col = tid; col < p.ne0; col += 512) {
-        const float v = src[row * p.ne0 + col];
-        partial[tid].x += v;
-        partial[tid].y += v * v;
+        partial[tid] += STORAGE_TO_FLOAT(src[row * p.ne0 + col]);
     }
 
     barrier();
@@ -35,14 +35,34 @@ void main() {
         barrier();
     }
 
-    const float mean = partial[0].x / float(p.ne0);
-    const float var_ = partial[0].y / float(p.ne0) - mean * mean;
-    const float inv_std = inversesqrt(var_ + eps);
+    const float mean = partial[0] / float(p.ne0);
+    // Every thread must read `partial[0]` above before the tree buffer is
+    // reused for the variance pass.
+    barrier();
+
+    // Pass 2: centered variance = sum((x - mean)^2) / ne0, avoiding the
+    // E[x^2] - mean^2 cancellation on large-mean rows.
+    partial[tid] = 0.0;
+    for (uint col = tid; col < p.ne0; col += 512) {
+        const float d = STORAGE_TO_FLOAT(src[row * p.ne0 + col]) - mean;
+        partial[tid] += d * d;
+    }
+
+    barrier();
+    for (int s = 256; s > 0; s >>= 1) {
+        if (int(tid) < s) {
+            partial[tid] += partial[tid + s];
+        }
+        barrier();
+    }
+
+    const float var_ = partial[0] / float(p.ne0);
+    const float inv_std = 1.0 / sqrt(var_ + eps);
 
     for (uint col = tid; col < p.ne0; col += 512) {
-        const float v = src[row * p.ne0 + col];
-        const float a = alpha[col];
-        const float b = beta[col];
-        dst[row * p.ne0 + col] = (v - mean) * inv_std * a + b;
+        const float v = STORAGE_TO_FLOAT(src[row * p.ne0 + col]);
+        const float a = STORAGE_TO_FLOAT(alpha[col]);
+        const float b = STORAGE_TO_FLOAT(beta[col]);
+        dst[row * p.ne0 + col] = STORAGE_FROM_FLOAT((v - mean) * inv_std * a + b);
     }
 }

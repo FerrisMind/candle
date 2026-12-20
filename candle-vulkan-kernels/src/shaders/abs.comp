@@ -17,5 +17,5 @@ void main() {
         return;
     }
 
-    data_d[i] = D_TYPE(abs(float(data_a[i])));
+    data_d[i] = D_TYPE(abs(float(data_a[get_aoffset() + i])));
 }

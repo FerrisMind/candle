@@ -20,6 +20,7 @@ layout (push_constant) uniform parameter {
     uint ne0_12L;
     uint ne0_1mp;
     uint ne0_1L;
+    uint aoffset_ext;
 } p;
 
 layout (binding = 0) readonly buffer A { double data_a[]; };
@@ -30,7 +31,7 @@ layout (constant_id = 0) const uint BLOCK_SIZE = 32u;
 
 shared double tmp[32];
 
-uint get_aoffset() { return p.misalign_offsets >> 16u; }
+uint get_aoffset() { return (p.misalign_offsets >> 16u) | (p.aoffset_ext << 16u); }
 uint get_doffset() { return p.misalign_offsets & 0xFFFFu; }
 
 uint fastdiv(uint n, uint mp, uint L) {

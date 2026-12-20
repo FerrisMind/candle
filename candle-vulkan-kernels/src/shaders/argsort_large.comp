@@ -25,6 +25,7 @@ layout (push_constant) uniform parameter {
     uint outer_end;
     uint inner_start;
     uint inner_end;
+    uint src_offset;
 } p;
 
 void argsort(bool needs_bounds_check, const uint row) {
@@ -33,6 +34,7 @@ void argsort(bool needs_bounds_check, const uint row) {
     col = (col % BLOCK_SIZE) + (col / BLOCK_SIZE) * BLOCK_SIZE * WG_UNROLL_FACTOR;
 
     const uint row_offset = row * p.ncols;
+    const uint src_row_offset = p.src_offset + row_offset;
     uint idx_offset = row * p.ncols_padded;
 
     bool need_barrier = false;
@@ -42,7 +44,7 @@ void argsort(bool needs_bounds_check, const uint row) {
         [[unroll]] for (int u = 0; u < WG_UNROLL_FACTOR; ++u) {
             uint c = u*BLOCK_SIZE + col;
             if (c < p.ncols_padded) {
-                ivec2 v = ivec2(c, floatBitsToInt(data_a[row_offset + c]));
+                ivec2 v = ivec2(c, floatBitsToInt(data_a[src_row_offset + c]));
                 tmp_idx[idx_offset + c] = v;
             }
         }

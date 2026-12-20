@@ -18,8 +18,25 @@ void main() {
             continue;
         }
 
-        data_d[get_doffset() + idx] =
-            D_TYPE(pow(FLOAT_TYPE(data_a[get_aoffset() + idx]), FLOAT_TYPE(p.param1)));
+        float x = float(FLOAT_TYPE(data_a[get_aoffset() + idx]));
+        float y = float(FLOAT_TYPE(p.param1));
+        float r;
+        if (x < 0.0) {
+            // Match Rust f32::powf: GLSL pow() is undefined for x < 0.
+            // Integer exponents give a signed finite result; non-integers give NaN.
+            // |y| < 1e7 keeps y an exactly representable integer (spacing is 1 below 2^24).
+            if (y == floor(y) && abs(y) < 1.0e7) {
+                float mag = pow(-x, y);
+                float rem = abs(y) - 2.0 * floor(abs(y) * 0.5);
+                r = (rem == 1.0) ? -mag : mag;
+            } else {
+                r = 0.0 / 0.0; // NaN
+            }
+        } else {
+            // x >= 0 (including +0) or x/y is NaN: keep original pow() behaviour.
+            r = pow(x, y);
+        }
+        data_d[get_doffset() + idx] = D_TYPE(r);
         idx += num_threads;
     }
 }

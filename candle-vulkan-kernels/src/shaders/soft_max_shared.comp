@@ -21,6 +21,7 @@ layout (push_constant) uniform parameter
     uint n_head_log2;
     uint nrows_x;
     uint has_sinks;
+    uint src_offset;
 } p;
 
 #include "types.glsl"
@@ -76,6 +77,7 @@ void main() {
     // Find max
     FLOAT_TYPE max_val = p.has_sinks == 0 ? uintBitsToFloat(0xFF800000) : data_c[i02];
     const uint row_base = rowx * p.KX;
+    const uint src_base = p.src_offset + row_base;
 
     // Cache values in shared memory while we compute the max. Unrolled 4x to
     // keep several global loads in flight per lane; the per-lane max update
@@ -87,10 +89,10 @@ void main() {
         const uint c2 = col + 2u * BLOCK_SIZE;
         const uint c3 = col + 3u * BLOCK_SIZE;
 
-        FLOAT_TYPE a0 = STORAGE_TO_FLOAT(data_a[row_base + c0]);
-        FLOAT_TYPE a1 = STORAGE_TO_FLOAT(data_a[row_base + c1]);
-        FLOAT_TYPE a2 = STORAGE_TO_FLOAT(data_a[row_base + c2]);
-        FLOAT_TYPE a3 = STORAGE_TO_FLOAT(data_a[row_base + c3]);
+        FLOAT_TYPE a0 = STORAGE_TO_FLOAT(data_a[src_base + c0]);
+        FLOAT_TYPE a1 = STORAGE_TO_FLOAT(data_a[src_base + c1]);
+        FLOAT_TYPE a2 = STORAGE_TO_FLOAT(data_a[src_base + c2]);
+        FLOAT_TYPE a3 = STORAGE_TO_FLOAT(data_a[src_base + c3]);
         FLOAT_TYPE b0 = FLOAT_TYPE(0);
         FLOAT_TYPE b1 = FLOAT_TYPE(0);
         FLOAT_TYPE b2 = FLOAT_TYPE(0);
@@ -115,7 +117,7 @@ void main() {
         row_cache[c3] = v3;
     }
     for (; col < p.KX; col += BLOCK_SIZE) {
-        FLOAT_TYPE a = STORAGE_TO_FLOAT(data_a[row_base + col]);
+        FLOAT_TYPE a = STORAGE_TO_FLOAT(data_a[src_base + col]);
         FLOAT_TYPE b = FLOAT_TYPE(0);
         if (p.KY > 0) {
             b = STORAGE_TO_FLOAT(data_b[rowy_start + col]);
