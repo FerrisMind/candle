@@ -7704,7 +7704,30 @@ fn powf_integer_f32(e: f32) -> Option<bool> {
     Some((abs % 2.0) == 0.0)
 }
 
+/// Exponent rounded to the tensor dtype's precision before the WGSL `powf`
+/// expression, mirroring the CPU backend (`bf16::from_f64(e)` / `f16::from_f64(e)`
+/// then `powf`). F32 uses `e as f32`; F8/other float paths keep the f32 hub.
+fn powf_effective_exponent_f32(dtype: DType, e: f64) -> f32 {
+    match dtype {
+        DType::BF16 => half::bf16::from_f64(e).to_f32(),
+        DType::F16 => half::f16::from_f64(e).to_f32(),
+        _ => e as f32,
+    }
+}
+
+/// True when the effective exponent is non-finite (NaN, ±inf, or a finite `e`
+/// that rounds to ±inf in F16/BF16). The WGSL expression only covers finite
+/// exponents, so these cases take the exact CPU fallback (matching CPU
+/// `powf` special cases: `1^NaN == 1`, `(-1)^±inf == 1`, etc.).
+fn powf_needs_cpu_fallback(dtype: DType, e: f64) -> bool {
+    match dtype {
+        DType::F64 => !e.is_finite(),
+        _ => !powf_effective_exponent_f32(dtype, e).is_finite(),
+    }
+}
+
 fn powf_f32_expr(e: f32) -> String {
+    debug_assert!(e.is_finite(), "non-finite powf exponents use CPU fallback");
     let y = wgsl_f32_const(e);
     match powf_integer_f32(e) {
         // Even integer exponent: sign is always +, including (-0.0)^-2 and
@@ -8305,6 +8328,60 @@ fn layout_binding_bytes(storage: &WgpuStorage, layout: &Layout) -> usize {
     };
     let raw = num_elems.saturating_mul(elem_size);
     raw.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize)
+}
+
+/// Number of source row segments to dispatch in the big-source `index_select`
+/// path. Empty destinations (`ids_len == 0`, so `dst_el == 0`) skip every
+/// segment: a zero-sized storage binding range is invalid in wgpu, and the
+/// empty output must still flow through the post-branch F16 conversion.
+fn index_select_segment_count(src_dim: usize, rows_per_seg: usize, dst_el: usize) -> usize {
+    if dst_el == 0 {
+        0
+    } else {
+        src_dim.div_ceil(rows_per_seg.max(1))
+    }
+}
+
+/// Guard for the packed BF16/F16 scale kernels, which write u32 pairs at an
+/// even destination element offset. Called with the actual computed residual.
+fn check_packed_scale_dst_offset(packed: bool, dst_residual: u32) -> Result<()> {
+    if packed && dst_residual % 2 != 0 {
+        return Err(Error::Msg(format!(
+            "wgpu packed scale requires an even destination offset (got {dst_residual})"
+        ))
+        .bt());
+    }
+    Ok(())
+}
+
+/// Worst-case per-batch storage-binding spans for chunked matmul: each span is
+/// the batch matrix plus the aligned-base residual (bounded by
+/// `align / elem_size - 1` elements), rounded up to COPY_BUFFER_ALIGNMENT.
+/// Returns `(dst, lhs, rhs)` in bytes.
+fn matmul_batch_binding_bytes(
+    (m, n, k): (usize, usize, usize),
+    input_elem_size: usize,
+    dst_elem_size: usize,
+    align: usize,
+) -> (usize, usize, usize) {
+    let align_bytes = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+    let input_elem_size = input_elem_size.max(1);
+    let dst_elem_size = dst_elem_size.max(1);
+    let input_residual = (align / input_elem_size).max(1).saturating_sub(1);
+    let dst_residual = (align / dst_elem_size).max(1).saturating_sub(1);
+    let lhs = input_residual
+        .saturating_add(m.saturating_mul(k))
+        .saturating_mul(input_elem_size)
+        .next_multiple_of(align_bytes);
+    let rhs = input_residual
+        .saturating_add(n.saturating_mul(k))
+        .saturating_mul(input_elem_size)
+        .next_multiple_of(align_bytes);
+    let dst = dst_residual
+        .saturating_add(m.saturating_mul(n))
+        .saturating_mul(dst_elem_size)
+        .next_multiple_of(align_bytes);
+    (dst, lhs, rhs)
 }
 
 /// Bit-exact IEEE-754 round-to-nearest-even f32 -> f16 bits (u16 in low bits).
@@ -8974,14 +9051,8 @@ impl WgpuStorage {
             storage_entry(1, false),
             uniform_entry(2),
         ];
-        if matches!(self.dtype, DType::F16 | DType::BF16) && params.offset_dst % 2 != 0 {
-            return Err(Error::Msg(format!(
-                "wgpu packed scale requires an even destination offset (got {})",
-                params.offset_dst
-            ))
-            .bt());
-        }
         let packed_f16 = self.dtype == DType::F16 && !wgpu_shader_f16_enabled(&self.device);
+        let packed_scale = self.dtype == DType::BF16 || packed_f16;
         let dst = if self.dtype == DType::BF16 || packed_f16 {
             // Packed u32-pair bf16/f16 scale (decode -> f32 math -> RNE encode):
             // one pass. The earlier in-place variant here mutated the input
@@ -9056,6 +9127,7 @@ impl WgpuStorage {
                 let mut chunk_params = dispatch_params;
                 chunk_params.offset_src = src_residual;
                 chunk_params.offset_dst = dst_residual;
+                check_packed_scale_dst_offset(packed_scale, dst_residual)?;
                 chunk_params.ne = chunk_elems.try_into()?;
                 if self.dtype != DType::BF16 && !packed_f16 {
                     chunk_params.stride_src1 = 0;
@@ -9102,6 +9174,7 @@ impl WgpuStorage {
             storage_view_binding_with_offset(&self.device, 1, &dst.buffer, self.dtype, 0, count)?;
         dispatch_params.offset_src = src_residual;
         dispatch_params.offset_dst = dst_residual;
+        check_packed_scale_dst_offset(packed_scale, dst_residual)?;
         let param_buffer = self
             .device
             .write_uniform_params(any_as_bytes(&dispatch_params))?;
@@ -13213,7 +13286,7 @@ fn main(
             ];
             let dst_bytes = byte_len(DType::F32, dst.count, "wgpu index_select dst")?;
             let ids_count: u32 = ids_len.try_into()?;
-            let seg_count = src_dim.div_ceil(rows_per_seg);
+            let seg_count = index_select_segment_count(src_dim, rows_per_seg, dst_el);
             for seg in 0..seg_count {
                 let r0 = seg * rows_per_seg;
                 let r1 = (r0 + rows_per_seg).min(src_dim);
@@ -14634,9 +14707,6 @@ fn main(
         let dst_bytes = byte_len(native_dst_dtype, b * m * n, "wgpu matmul dst")?;
         let input_elem_size = self.dtype.size_in_bytes().max(1);
         let dst_elem_size = native_dst_dtype.size_in_bytes().max(1);
-        let matrix_elems = m * n;
-        let matrix_bytes = matrix_elems * dst_elem_size;
-        let rhs_matrix_bytes = n * k * input_elem_size;
         // Actual aligned-base span = residual bytes + view bytes (not + align).
         let lhs_span_elems =
             (lhs_offset_residual as usize).saturating_add(lhs_layout.shape().elem_count());
@@ -14662,19 +14732,18 @@ fn main(
                 }
                 return Err(Error::Msg(msg).bt());
             }
-            // Exact per-batch span check: residual is bounded by the aligned
-            // base of each batch's actual start element, not by a full `align`.
-            let align_elems = (align / input_elem_size.max(1)).max(1);
-            let max_residual_elems = align_elems.saturating_sub(1);
-            let max_lhs_batch_bytes = (max_residual_elems.saturating_add(m * k))
-                .saturating_mul(input_elem_size)
-                .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
-            if matrix_bytes > max_binding_bytes
+            // Worst-case per-batch binding spans: residual bounded by the
+            // aligned base of each batch's start element (not a full `align`),
+            // including destination and rhs residuals so a matrix that fits
+            // alone but not with its residual fails here with a clear error.
+            let (max_dst_batch_bytes, max_lhs_batch_bytes, max_rhs_batch_bytes) =
+                matmul_batch_binding_bytes((m, n, k), input_elem_size, dst_elem_size, align);
+            if max_dst_batch_bytes > max_binding_bytes
                 || max_lhs_batch_bytes > max_binding_bytes
-                || rhs_matrix_bytes > max_binding_bytes
+                || max_rhs_batch_bytes > max_binding_bytes
             {
                 return Err(Error::Msg(format!(
-                    "wgpu matmul per-batch binding exceeds max_storage_buffer_binding_size (dst={matrix_bytes}, lhs={max_lhs_batch_bytes}, rhs={rhs_matrix_bytes}, max={max_binding_bytes})"
+                    "wgpu matmul per-batch binding exceeds max_storage_buffer_binding_size (dst={max_dst_batch_bytes}, lhs={max_lhs_batch_bytes}, rhs={max_rhs_batch_bytes}, max={max_binding_bytes})"
                 ))
                 .bt());
             }
@@ -17913,13 +17982,23 @@ impl BackendStorage for WgpuStorage {
         }
     }
     fn powf(&self, layout: &Layout, e: f64) -> Result<Self> {
+        // Non-finite effective exponents (NaN, ±inf, or a finite e that rounds
+        // to ±inf in F16/BF16) have IEEE/CPU `pow` special cases the finite
+        // WGSL expression cannot express (`1^NaN == 1`, `(-1)^±inf == 1`,
+        // `(-2)^inf == +inf`). One-time scalar decision: route to exact CPU.
+        if powf_needs_cpu_fallback(self.dtype, e) {
+            let cpu = self.to_cpu_storage()?;
+            let out_cpu = cpu.powf(layout, e)?;
+            return self.device.storage_from_cpu_storage(&out_cpu);
+        }
+        let effective_e = powf_effective_exponent_f32(self.dtype, e);
         if self.dtype == DType::BF16 {
             if layout.dims().len() > 4 {
                 let (src, src_l) = self.materialize_rank_gt4_compact(layout)?;
                 return src.powf(&src_l, e);
             }
             // Packed bf16 powf: decode -> f32 pow -> RNE encode, one pass.
-            let expr = powf_f32_expr(e as f32);
+            let expr = powf_f32_expr(effective_e);
             let shader =
                 cached_shader_source(10, &expr, DType::BF16, || Ok(bf16_unary_wgsl(&expr)))?;
             let count = layout.shape().elem_count();
@@ -17951,7 +18030,7 @@ impl BackendStorage for WgpuStorage {
             }
             // Packed-u16 f16 powf (decode -> f32 pow -> exact RNE encode), one
             // pass, no f32 hub.
-            let expr = powf_f32_expr(e as f32);
+            let expr = powf_f32_expr(effective_e);
             let body = format!("return {expr};");
             let shader = cached_shader_source(13, &expr, DType::F16, || Ok(f16_unary_wgsl(&body)))?;
             let count = layout.shape().elem_count();
@@ -17967,7 +18046,7 @@ impl BackendStorage for WgpuStorage {
                 let (src, src_l) = self.materialize_rank_gt4_compact(layout)?;
                 return src.powf(&src_l, e);
             }
-            let expr = powf_f32_expr(e as f32);
+            let expr = powf_f32_expr(effective_e);
             let shader =
                 cached_shader_source(9, &expr, DType::F16, || Ok(custom_unary_f16_wgsl(&expr)))?;
             return self.run_unary_like(layout, &shader, "candle-wgpu-powf-f16");
@@ -17975,7 +18054,7 @@ impl BackendStorage for WgpuStorage {
         if self.dtype != DType::F32 {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu powf").bt());
         }
-        let expr = powf_f32_expr(e as f32);
+        let expr = powf_f32_expr(effective_e);
         let shader = cached_shader_source(9, &expr, DType::F32, || Ok(custom_unary_wgsl(&expr)))?;
         self.run_unary_like(layout, &shader, "candle-wgpu-powf")
     }
@@ -25480,5 +25559,84 @@ mod wgpu_bf16_nan_tests {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "wgpu")]
+mod wgpu_w12_fix_tests {
+    use super::*;
+
+    #[test]
+    fn index_select_segment_count_skips_empty_destination() {
+        // Big-source branch: dst_el == 0 (ids_len == 0) must dispatch zero
+        // segments instead of binding a zero-sized destination range.
+        assert_eq!(index_select_segment_count(100, 10, 0), 0);
+        assert_eq!(index_select_segment_count(100, 10, 1), 10);
+        assert_eq!(index_select_segment_count(101, 10, 5), 11);
+        assert_eq!(index_select_segment_count(1, 0, 1), 1);
+    }
+
+    #[test]
+    fn powf_nonfinite_exponents_route_to_cpu() {
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            for e in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                assert!(powf_needs_cpu_fallback(dtype, e), "{dtype:?} e={e}");
+            }
+            for e in [0.0, 1.0, -1.0, 0.5, 3.0] {
+                assert!(!powf_needs_cpu_fallback(dtype, e), "{dtype:?} e={e}");
+            }
+        }
+        assert!(!powf_needs_cpu_fallback(DType::F32, 1e30));
+        assert!(!powf_needs_cpu_fallback(DType::BF16, 1e10));
+        assert!(!powf_needs_cpu_fallback(DType::F16, 65_504.0));
+        // Finite f64 exponent that rounds to infinity in the low-precision dtype.
+        assert!(powf_needs_cpu_fallback(DType::F16, 70_000.0));
+        assert!(powf_needs_cpu_fallback(DType::BF16, 1e39));
+    }
+
+    #[test]
+    fn powf_effective_exponent_matches_cpu_rounding() {
+        // CPU rounds scalar exponent per dtype before powf (M1).
+        assert_eq!(powf_effective_exponent_f32(DType::BF16, 3.001), 3.0);
+        assert_eq!(powf_effective_exponent_f32(DType::F16, 1.0001), 1.0);
+        assert_eq!(powf_effective_exponent_f32(DType::F32, 3.001), 3.001);
+        assert_eq!(
+            powf_effective_exponent_f32(DType::F16, 0.1),
+            half::f16::from_f64(0.1).to_f32()
+        );
+        assert_eq!(
+            powf_effective_exponent_f32(DType::BF16, -7.77),
+            half::bf16::from_f64(-7.77).to_f32()
+        );
+    }
+
+    #[test]
+    fn packed_scale_dst_offset_guard() {
+        assert!(check_packed_scale_dst_offset(true, 0).is_ok());
+        assert!(check_packed_scale_dst_offset(true, 2).is_ok());
+        assert!(check_packed_scale_dst_offset(true, 1).is_err());
+        assert!(check_packed_scale_dst_offset(false, 1).is_ok());
+    }
+
+    #[test]
+    fn matmul_per_batch_binding_includes_residual() {
+        // 2 GiB binding limit, 256-byte alignment, F32 input/dst.
+        let max_binding = 2 * 1024 * 1024 * 1024usize;
+        let elems = max_binding / 4;
+        // Exact-fit matrix (max_binding bytes) + 63-elem (252-byte) residual
+        // exceeds the limit: the precheck must reject before dispatch.
+        let (dst, lhs, rhs) = matmul_batch_binding_bytes((1, elems, 1), 4, 4, 256);
+        assert_eq!(dst, max_binding + 252);
+        assert_eq!(rhs, max_binding + 252);
+        assert_eq!(lhs, 256);
+        // F16 dst: residual bound is 127 elems -> +254 -> rounded to +256.
+        let (dst16, _, _) = matmul_batch_binding_bytes((1, max_binding / 2, 1), 4, 2, 256);
+        assert_eq!(dst16, max_binding + 256);
+        // Shrinking by the residual bound lands exactly at the limit.
+        let (dst_fit, _, _) = matmul_batch_binding_bytes((1, elems - 63, 1), 4, 4, 256);
+        assert_eq!(dst_fit, max_binding);
+        let (_, _, rhs_fit) = matmul_batch_binding_bytes((1, 1, elems - 63), 4, 4, 256);
+        assert_eq!(rhs_fit, max_binding);
     }
 }
