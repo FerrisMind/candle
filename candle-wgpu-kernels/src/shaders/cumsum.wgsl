@@ -1,8 +1,11 @@
+#ifdef TYPE_F16
+enable f16;
+#endif
 @group(0) @binding(0)
-var<storage, read_write> src: array<f32>;
+var<storage, read_write> src: array<TYPE>;
 
 @group(0) @binding(1)
-var<storage, read_write> dst: array<f32>;
+var<storage, read_write> dst: array<TYPE>;
 
 struct Params {
     offset_src: u32, // in elements
@@ -24,7 +27,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
     let elems = (params.ne0 + WG_SIZE - 1) / WG_SIZE;
     var local_sum: f32 = 0.0;
     for (var col = lid.x * elems; col < (lid.x + 1) * elems && col < params.ne0; col ++) {
-        local_sum += src[row_idx + col];
+        local_sum += f32(src[row_idx + col]);
     }
     shared_sum[lid.x] = local_sum;
     workgroupBarrier();
@@ -62,7 +65,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
     // shared_sum[lid] is exclusive prefix sum up to this thread.
     var running_sum = shared_sum[lid.x];
     for (var col = lid.x * elems; col < (lid.x + 1) * elems && col < params.ne0; col ++) {
-        running_sum += src[row_idx + col];
-        dst[params.offset_dst + row * params.ne0 + col] = running_sum;
+        running_sum += f32(src[row_idx + col]);
+        dst[params.offset_dst + row * params.ne0 + col] = TYPE(running_sum);
     }
 }

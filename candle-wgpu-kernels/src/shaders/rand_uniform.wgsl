@@ -15,11 +15,15 @@ var<storage, read_write> dst: array<DataType>;
 var<uniform> params: Params;
 
 @compute @workgroup_size(WG_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.ne) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let linear = gid.x + gid.y * num_wg.x * WG_SIZE;
+    if (linear >= params.ne) {
         return;
     }
-    let u = rand01_from_seed(params.seed_lo, params.seed_hi, gid.x);
+    let u = rand01_from_seed(params.seed_lo, params.seed_hi, linear);
     let span = params.max_val - params.min_val;
-    dst[gid.x] = DataType(params.min_val + u * span);
+    dst[linear] = DataType(params.min_val + u * span);
 }

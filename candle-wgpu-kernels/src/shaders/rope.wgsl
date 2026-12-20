@@ -46,25 +46,6 @@ var<storage, read_write> src0: array<DataType>;
 @group(0) @binding(1)
 var<storage, read_write> src1: array<i32>;
 
-#ifdef INPLACE
-
-#ifdef FF_FUNC
-
-@group(0) @binding(2)
-var<storage, read_write> src2: array<f32>;
-
-@group(0) @binding(3)
-var<uniform> params: Params;
-
-#else
-
-@group(0) @binding(2)
-var<uniform> params: Params;
-
-#endif
-
-#else
-
 #ifdef FF_FUNC
 @group(0) @binding(2)
 var<storage, read_write> src2: array<f32>;
@@ -82,7 +63,6 @@ var<storage, read_write> dst: array<DataType>;
 @group(0) @binding(3)
 var<uniform> params: Params;
 #endif
-#endif
 
 #ifdef FF_FUNC
 fn freq_factor(i: u32) -> f32 {
@@ -94,17 +74,10 @@ fn freq_factor(i: u32) -> f32 {
     return 1.0f;
 }
 #endif
-#ifdef INPLACE
-fn rotate(i_dst0: u32, i_dst1: u32, out0: f32, out1: f32) {
-    src0[i_dst0] = DataType(out0);
-    src0[i_dst1] = DataType(out1);
-}
-#else
 fn rotate(i_dst0: u32, i_dst1: u32, out0: f32, out1: f32) {
     dst[i_dst0] = DataType(out0);
     dst[i_dst1] = DataType(out1);
 }
-#endif
 
 fn rope_yarn_ramp(low: f32, high: f32, i: u32) -> f32 {
     let y = (f32(i / 2) - low) / max(0.001f, high - low);

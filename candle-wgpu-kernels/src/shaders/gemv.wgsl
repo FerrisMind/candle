@@ -20,6 +20,8 @@
 
 enable f16;
 
+#include "common_decls.tmpl"
+
 struct GemvParams {
     k: u32,
     n: u32,
@@ -38,7 +40,7 @@ struct GemvParams {
 
 @group(0) @binding(0) var<storage, read> x: array<SRC_TYPE>; // (1, k) activation
 @group(0) @binding(1) var<storage, read> w: array<SRC_TYPE>; // (k, n) weight, column-contiguous
-@group(0) @binding(2) var<storage, read_write> dst: array<f32>; // (1, n)
+@group(0) @binding(2) var<storage, read_write> dst: array<DST_TYPE>; // (1, n)
 @group(0) @binding(3) var<uniform> params: GemvParams;
 
 const WG_SIZE: u32 = 256u;
@@ -68,5 +70,5 @@ fn main(
     for (; kk < params.k; kk = kk + 1u) {
         acc = fma(f32(x[x_base + kk]), f32(w[w_col + kk * params.stride_k]), acc);
     }
-    dst[params.offset_d + col] = acc;
+    dst[params.offset_d + col] = dst_value(acc);
 }

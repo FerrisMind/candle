@@ -152,7 +152,7 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
                 let q_byte = load_u32_at_src0(block_byte_base + 2u + thread_within_block) & 0xFFu;
                 var row_sum = 0.0;
                 for (var bit = 0u; bit < 8u; bit++) {
@@ -185,7 +185,7 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
                 var row_sum = 0.0;
 
                 let q_packed = load_u32_at_src0(block_byte_base + 2u + 4u * thread_within_block);
@@ -222,8 +222,8 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
-                let m = f32(load_f16_at_src0(block_byte_base + 2u));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
+                let m = load_f16_as_f32_at_src0(block_byte_base + 2u);
                 var row_sum = 0.0;
 
                 let q_packed = load_u32_at_src0(block_byte_base + 4u + 4u * thread_within_block);
@@ -260,7 +260,7 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
                 let qh_packed = load_u32_at_src0(block_byte_base + 2u);
                 let q_packed = load_u32_at_src0(block_byte_base + 6u + 4u * thread_within_block);
                 let qh_shift = thread_within_block * 4u;
@@ -301,8 +301,8 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
-                let m = f32(load_f16_at_src0(block_byte_base + 2u));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
+                let m = load_f16_as_f32_at_src0(block_byte_base + 2u);
                 let qh_packed = load_u32_at_src0(block_byte_base + 4u);
                 let q_packed = load_u32_at_src0(block_byte_base + 8u + 4u * thread_within_block);
                 let qh_shift = thread_within_block * 4u;
@@ -342,7 +342,7 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
                 var row_sum = 0.0;
 
                 for (var packed_idx = 0u; packed_idx < ELEMS_PER_THREAD / 4u; packed_idx++) {
@@ -377,7 +377,7 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
                 var row_sum = 0.0;
 
                 for (var packed_idx = 0u; packed_idx < ELEMS_PER_THREAD / 4u; packed_idx++) {
@@ -432,8 +432,8 @@ fn main(
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
 
-                let dall = f32(load_f16_at_src0(block_byte_base + 80u));
-                let dmin = f32(load_f16_at_src0(block_byte_base + 82u)) * (1.0 / 16.0);
+                let dall = load_f16_as_f32_at_src0(block_byte_base + 80u);
+                let dmin = load_f16_as_f32_at_src0(block_byte_base + 82u) * (1.0 / 16.0);
 
                 let sc0 = byte_of(load_u32_at_src0_aligned(block_byte_base + sc0_byte), sc0_byte & 3u);
                 let sc2 = byte_of(load_u32_at_src0_aligned(block_byte_base + sc2_byte), sc2_byte & 3u);
@@ -532,7 +532,7 @@ fn main(
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
 
-                let d = f32(load_f16_at_src0(block_byte_base + 108u));
+                let d = load_f16_as_f32_at_src0(block_byte_base + 108u);
                 let a_base = 96u;
                 let a_il0 = load_u16_at_src0(block_byte_base + a_base + il * 2u);
                 let a_il1 = load_u16_at_src0(block_byte_base + a_base + (il + 1u) * 2u);
@@ -617,8 +617,8 @@ fn main(
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
 
-                let d = f32(load_f16_at_src0(block_byte_base + 0u));
-                let dmin = f32(load_f16_at_src0(block_byte_base + 2u));
+                let d = load_f16_as_f32_at_src0(block_byte_base + 0u);
+                let dmin = load_f16_as_f32_at_src0(block_byte_base + 2u);
 
                 let sc0_u32 = load_u32_at_src0_aligned(block_byte_base + sc0_byte);
                 let sc0 = select(sc0_u32 & 0xFFFFu, sc0_u32 >> 16u, (sc0_byte & 2u) != 0u);
@@ -710,8 +710,8 @@ fn main(
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
 
-                let d = f32(load_f16_at_src0(block_byte_base + 0u));
-                let dmin = f32(load_f16_at_src0(block_byte_base + 2u));
+                let d = load_f16_as_f32_at_src0(block_byte_base + 0u);
+                let dmin = load_f16_as_f32_at_src0(block_byte_base + 2u);
 
                 let sc0_u32 = load_u32_at_src0_aligned(block_byte_base + sc0_byte);
                 let sc0 = select(sc0_u32 & 0xFFFFu, sc0_u32 >> 16u, (sc0_byte & 2u) != 0u);
@@ -811,7 +811,7 @@ fn main(
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
 
-                let d = f32(load_f16_at_src0(block_byte_base + 208u));
+                let d = load_f16_as_f32_at_src0(block_byte_base + 208u);
                 let ql1_u32 = load_u32_at_src0(block_byte_base + q_offset_l);
                 let ql2_u32 = load_u32_at_src0(block_byte_base + q_offset_l + 32u);
                 let qh_u32 = load_u32_at_src0(block_byte_base + 128u + q_offset_h);
@@ -876,7 +876,7 @@ fn main(
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
 
-                let d     = f32(load_f16_at_src0(block_byte_base));
+                let d     = load_f16_as_f32_at_src0(block_byte_base);
                 let qh    = load_u32_at_src0(block_byte_base + 34u + sub_blk * 2u) & 0xFFFFu;
                 let dl    = d * f32(2u * ((qh >> 12u) & 7u) + 1u);
                 let delta = select(IQ1_DELTA, -IQ1_DELTA, (qh & 0x8000u) != 0u);
@@ -999,7 +999,7 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
                 let aux_lo = load_u32_at_src0(block_byte_base + 2u + sub_blk * 8u);
                 let aux_hi = load_u32_at_src0(block_byte_base + 2u + sub_blk * 8u + 4u);
                 let ls = aux_hi >> 28u;
@@ -1053,7 +1053,7 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
                 let qs_lo = load_u32_at_src0(block_byte_base + 2u + sub_blk * 8u);
                 let qs_hi = load_u32_at_src0(block_byte_base + 2u + sub_blk * 8u + 4u);
                 let scales_word = load_u32_at_src0(block_byte_base + 66u + (sub_blk / 4u) * 4u);
@@ -1112,7 +1112,7 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
                 let qs_w = load_u32_at_src0(block_byte_base + 2u + sub_blk * 4u);
                 let sg_w = load_u32_at_src0(block_byte_base + 34u + sub_blk * 4u);
                 let qh_word = load_u32_at_src0(block_byte_base + 66u + (sub_blk / 4u) * 4u);
@@ -1170,7 +1170,7 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
                 let qs_lo = load_u32_at_src0(block_byte_base + 2u + sub_blk * 8u);
                 let qs_hi = load_u32_at_src0(block_byte_base + 2u + sub_blk * 8u + 4u);
                 let aux = load_u32_at_src0(block_byte_base + 66u + sub_blk * 4u);
@@ -1230,7 +1230,7 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
                 let qs_lo = load_u32_at_src0(block_byte_base + 2u + sub_blk * 8u);
                 let qs_hi = load_u32_at_src0(block_byte_base + 2u + sub_blk * 8u + 4u);
                 let qh_word = load_u32_at_src0(block_byte_base + 66u + (sub_blk / 4u) * 4u);
@@ -1288,7 +1288,7 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
                 var row_sum = 0.0;
 
                 let q_packed = load_u32_at_src0(block_byte_base + 2u + 4u * thread_within_block);
@@ -1331,7 +1331,7 @@ fn main(
             let output_row = row_base + row;
             if (output_row < params.m) {
                 let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = f32(load_f16_at_src0(block_byte_base));
+                let d = load_f16_as_f32_at_src0(block_byte_base);
                 let scales_h = load_u16_at_src0(block_byte_base + 2u);
                 let scales_l_word = load_u32_at_src0(block_byte_base + 4u);
                 let sl_byte = get_byte(scales_l_word, sub_blk / 2u);

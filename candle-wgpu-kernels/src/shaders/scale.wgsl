@@ -1,18 +1,22 @@
+#ifdef TYPE_F16
+enable f16;
+#endif
+
 #ifdef INPLACE
 @group(0) @binding(1)
 var<uniform> params: Params;
 
-fn store_scale(val: f32, offset: u32) {
+fn store_scale(val: TYPE, offset: u32) {
     src[offset] = val;
 }
 #else
 @group(0) @binding(1)
-var<storage, read_write> dst: array<f32>;
+var<storage, read_write> dst: array<TYPE>;
 
 @group(0) @binding(2)
 var<uniform> params: Params;
 
-fn store_scale(val: f32, offset: u32) {
+fn store_scale(val: TYPE, offset: u32) {
     dst[offset] = val;
 }
 #endif
@@ -40,7 +44,7 @@ struct Params {
 };
 
 @group(0) @binding(0)
-var<storage, read_write> src: array<f32>;
+var<storage, read_write> src: array<TYPE>;
 
 @compute @workgroup_size(WG_SIZE)
 fn main(
@@ -64,5 +68,5 @@ fn main(
     let i_src = params.offset_src + i3 * params.stride_src3 + i2 * params.stride_src2 + i1 * params.stride_src1 + i0;
     let i_dst = params.offset_dst + i3 * params.stride_dst3 + i2 * params.stride_dst2 + i1 * params.stride_dst1 + i0;
 
-    store_scale(src[i_src] * params.scale + params.bias, i_dst);
+    store_scale(src[i_src] * TYPE(params.scale) + TYPE(params.bias), i_dst);
 }

@@ -80,6 +80,29 @@ fn f32_to_f16_bits(x: u32) -> u32 {
 }
 #endif
 
+// Rust `as` float -> integer: truncate toward zero, saturate at destination
+// bounds, NaN -> 0. Driver conversion built-ins clamp to the largest
+// f32-representable integer / return MIN on NaN, so use explicit helpers.
+// NaN is detected from the bits: `v != v` is lowered as an ordered comparison
+// by some drivers (returns false on NaN).
+fn f32_is_nan(v: f32) -> bool {
+    return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u;
+}
+
+fn f32_to_i32_sat(v: f32) -> i32 {
+    if (f32_is_nan(v)) { return 0; }
+    if (v >= 2147483648.0) { return 2147483647; }
+    if (v <= -2147483648.0) { return -2147483648; }
+    return i32(trunc(v));
+}
+
+fn f32_to_u32_sat(v: f32) -> u32 {
+    if (f32_is_nan(v)) { return 0u; }
+    if (v <= 0.0) { return 0u; }
+    if (v >= 4294967296.0) { return 4294967295u; }
+    return u32(trunc(v));
+}
+
 @group(0) @binding(0)
 var<storage, read_write> src: array<SRC_TYPE>;
 
@@ -161,6 +184,12 @@ fn main(
     // shader-f16 drivers as a minor limitation.
     let f16_val = unpack2x16float(f16_bits)[0];
     dst[params.offset_dst + dst_idx] = f16(f16_val);
+#elif defined(FLOAT_TO_INT_SAT_I32)
+    dst[params.offset_dst + dst_idx] =
+        f32_to_i32_sat(f32(src[params.offset_src + src_idx]));
+#elif defined(FLOAT_TO_INT_SAT_U32)
+    dst[params.offset_dst + dst_idx] =
+        f32_to_u32_sat(f32(src[params.offset_src + src_idx]));
 #else
     dst[params.offset_dst + dst_idx] = DST_TYPE((src[params.offset_src + src_idx]));
 #endif

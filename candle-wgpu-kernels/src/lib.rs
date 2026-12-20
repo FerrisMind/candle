@@ -5,6 +5,8 @@ mod wgsl {
 }
 
 use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Module {
@@ -25,10 +27,106 @@ impl Module {
 pub use wgsl::*;
 
 pub fn get(name: &str) -> Option<Module> {
-    ALL_MODULES
-        .iter()
-        .copied()
-        .find(|module| module.name == name)
+    static BY_NAME: OnceLock<HashMap<&'static str, Module>> = OnceLock::new();
+    let map = BY_NAME.get_or_init(|| ALL_MODULES.iter().map(|m| (m.name, *m)).collect());
+    map.get(name).copied()
+}
+
+/// Full-content shader cache key. Same algorithm as the wgpu backend's
+/// pipeline-cache key: length + SipHash over the complete WGSL text.
+pub fn shader_cache_key(source: &str) -> (u64, usize) {
+    use std::hash::{Hash, Hasher};
+    let len = source.len();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    len.hash(&mut hasher);
+    source.hash(&mut hasher);
+    (hasher.finish(), len)
+}
+
+/// Interned WGSL source with its cache key precomputed once. Cloning is an
+/// `Arc` bump, so hot-path dispatches never clone or re-hash the shader text.
+#[derive(Debug, Clone)]
+pub struct ShaderSource {
+    source: Arc<str>,
+    hash: u64,
+    len: usize,
+    id: u64,
+}
+
+impl ShaderSource {
+    pub fn new(source: impl Into<Arc<str>>) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let source = source.into();
+        let (hash, len) = shader_cache_key(&source);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            source,
+            hash,
+            len,
+            id,
+        }
+    }
+
+    /// Cache the hash of an embedded `&'static str` (safe: static addresses are
+    /// never reused, and the key includes the length).
+    pub fn from_static(source: &'static str) -> Self {
+        static CACHE: OnceLock<Mutex<HashMap<(usize, usize), ShaderSource>>> = OnceLock::new();
+        let key = (source.as_ptr() as usize, source.len());
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(shader) = guard.get(&key) {
+                return shader.clone();
+            }
+        }
+        let shader = Self::new(source);
+        if let Ok(mut guard) = cache.lock() {
+            guard.entry(key).or_insert_with(|| shader.clone());
+        }
+        shader
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.source
+    }
+
+    pub fn cache_key(&self) -> (u64, usize) {
+        (self.hash, self.len)
+    }
+
+    /// Unique per created `ShaderSource`; stable for cached/interned sources.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Deref for ShaderSource {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.source
+    }
+}
+
+impl AsRef<str> for ShaderSource {
+    fn as_ref(&self) -> &str {
+        &self.source
+    }
+}
+
+impl From<String> for ShaderSource {
+    fn from(source: String) -> Self {
+        Self::new(source)
+    }
+}
+
+/// Look up an embedded module and return its cached `ShaderSource`.
+pub fn get_shader(name: &str) -> Option<ShaderSource> {
+    get(name).map(|module| ShaderSource::from_static(module.source()))
 }
 
 /// Memoize a preprocessed shader by its public inputs. Runtime `preprocess`
@@ -40,9 +138,8 @@ pub fn get(name: &str) -> Option<Module> {
 fn cached_shader<Tag: Copy + std::hash::Hash>(
     tag: Tag,
     build: impl FnOnce() -> Option<String>,
-) -> Option<String> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+) -> Option<ShaderSource> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, ShaderSource>>> = OnceLock::new();
     let key = {
         use std::hash::Hasher;
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -54,7 +151,7 @@ fn cached_shader<Tag: Copy + std::hash::Hash>(
     if let Some(shader) = g.get(&key) {
         return Some(shader.clone());
     }
-    let built = build()?;
+    let built = ShaderSource::new(build()?);
     g.insert(key, built.clone());
     Some(built)
 }
@@ -63,6 +160,47 @@ fn cached_shader<Tag: Copy + std::hash::Hash>(
 pub enum DType {
     F32,
     F16,
+}
+
+/// Dtype variant for the flash-attention shader family (see
+/// `flash_attn_io.tmpl`): F32, native F16 (requires `SHADER_F16`), packed-u16
+/// F16 emulation (no `enable f16`, for adapters without `SHADER_F16`), or
+/// packed-u16 BF16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashAttnDType {
+    F32,
+    F16,
+    F16Emulated,
+    BF16,
+}
+
+impl FlashAttnDType {
+    fn define(self) -> &'static str {
+        match self {
+            Self::F32 => "INPUT_F32",
+            Self::F16 => "INPUT_F16_NATIVE",
+            Self::F16Emulated => "INPUT_F16_PACKED",
+            Self::BF16 => "INPUT_BF16_PACKED",
+        }
+    }
+
+    /// Native F16 keeps `enable f16;`; F32 and the packed variants strip it
+    /// (they use no f16 types and must compile on adapters without SHADER_F16).
+    fn preprocess_dtype(self) -> DType {
+        match self {
+            Self::F16 => DType::F16,
+            _ => DType::F32,
+        }
+    }
+
+    fn tag(self) -> u8 {
+        match self {
+            Self::F32 => 0,
+            Self::F16 => 1,
+            Self::F16Emulated => 2,
+            Self::BF16 => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -226,54 +364,75 @@ pub fn shader_ex(op: ShaderOp, dtype: DType, workgroup_size: u32, contig: bool) 
     preprocess(source, &defines, &replacements, dtype)
 }
 
-pub fn scale_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("scale.wgsl")?.source();
-    let defines = vec!["WG_SIZE".to_string()];
-    let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+pub fn scale_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    scale_shader_dtype(DType::F32, workgroup_size)
 }
 
-pub fn rand_uniform_shader(dtype: DType, workgroup_size: u32) -> Option<String> {
-    let source = get("rand_uniform.wgsl")?.source().replace(
-        "#include \"rand_common.wgsl\"",
-        get("rand_common.wgsl")?.source(),
-    );
-    let mut defines = vec!["WG_SIZE".to_string()];
-    let mut replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
-    match dtype {
-        DType::F32 => {
-            defines.push("TYPE_F32".to_string());
-            replacements.push(("DataType".to_string(), "f32".to_string()));
+/// Native-dtype affine scale (F32 or F16; F16 needs `enable f16` and does the
+/// multiply-add in f16, matching the CPU `Affine` op).
+pub fn scale_shader_dtype(dtype: DType, workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((30u8, dtype as u8, workgroup_size), || {
+        let source = get("scale.wgsl")?.source();
+        let mut defines = vec!["WG_SIZE".to_string()];
+        let mut replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        match dtype {
+            DType::F32 => {
+                replacements.push(("TYPE".to_string(), "f32".to_string()));
+            }
+            DType::F16 => {
+                defines.push("TYPE_F16".to_string());
+                replacements.push(("TYPE".to_string(), "f16".to_string()));
+            }
         }
-        DType::F16 => {
-            defines.push("TYPE_F16".to_string());
-            replacements.push(("DataType".to_string(), "f16".to_string()));
-        }
-    }
-    Some(preprocess(&source, &defines, &replacements, dtype))
+        Some(preprocess(source, &defines, &replacements, dtype))
+    })
 }
 
-pub fn rand_normal_shader(dtype: DType, workgroup_size: u32) -> Option<String> {
-    let source = get("rand_normal.wgsl")?.source().replace(
-        "#include \"rand_common.wgsl\"",
-        get("rand_common.wgsl")?.source(),
-    );
-    let mut defines = vec!["WG_SIZE".to_string()];
-    let mut replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
-    match dtype {
-        DType::F32 => {
-            defines.push("TYPE_F32".to_string());
-            replacements.push(("DataType".to_string(), "f32".to_string()));
+pub fn rand_uniform_shader(dtype: DType, workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((58u8, dtype as u8, workgroup_size), || {
+        let source = get("rand_uniform.wgsl")?.source().replace(
+            "#include \"rand_common.wgsl\"",
+            get("rand_common.wgsl")?.source(),
+        );
+        let mut defines = vec!["WG_SIZE".to_string()];
+        let mut replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        match dtype {
+            DType::F32 => {
+                defines.push("TYPE_F32".to_string());
+                replacements.push(("DataType".to_string(), "f32".to_string()));
+            }
+            DType::F16 => {
+                defines.push("TYPE_F16".to_string());
+                replacements.push(("DataType".to_string(), "f16".to_string()));
+            }
         }
-        DType::F16 => {
-            defines.push("TYPE_F16".to_string());
-            replacements.push(("DataType".to_string(), "f16".to_string()));
-        }
-    }
-    Some(preprocess(&source, &defines, &replacements, dtype))
+        Some(preprocess(&source, &defines, &replacements, dtype))
+    })
 }
 
-pub fn argmax_shader(workgroup_size: u32) -> Option<String> {
+pub fn rand_normal_shader(dtype: DType, workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((59u8, dtype as u8, workgroup_size), || {
+        let source = get("rand_normal.wgsl")?.source().replace(
+            "#include \"rand_common.wgsl\"",
+            get("rand_common.wgsl")?.source(),
+        );
+        let mut defines = vec!["WG_SIZE".to_string()];
+        let mut replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        match dtype {
+            DType::F32 => {
+                defines.push("TYPE_F32".to_string());
+                replacements.push(("DataType".to_string(), "f32".to_string()));
+            }
+            DType::F16 => {
+                defines.push("TYPE_F16".to_string());
+                replacements.push(("DataType".to_string(), "f16".to_string()));
+            }
+        }
+        Some(preprocess(&source, &defines, &replacements, dtype))
+    })
+}
+
+pub fn argmax_shader(workgroup_size: u32) -> Option<ShaderSource> {
     cached_shader((14u8, workgroup_size), || {
         let source = get("argmax.wgsl")?.source();
         let defines = vec!["WG_SIZE".to_string()];
@@ -282,7 +441,7 @@ pub fn argmax_shader(workgroup_size: u32) -> Option<String> {
     })
 }
 
-pub fn reduce_rows_strided_shader(workgroup_size: u32) -> Option<String> {
+pub fn reduce_rows_strided_shader(workgroup_size: u32) -> Option<ShaderSource> {
     cached_shader((22u8, workgroup_size), || {
         let source = get("reduce_rows_strided.wgsl")?.source();
         let defines = vec!["WG_SIZE".to_string()];
@@ -291,7 +450,7 @@ pub fn reduce_rows_strided_shader(workgroup_size: u32) -> Option<String> {
     })
 }
 
-pub fn arg_reduce_rows_strided_shader(workgroup_size: u32) -> Option<String> {
+pub fn arg_reduce_rows_strided_shader(workgroup_size: u32) -> Option<ShaderSource> {
     cached_shader((23u8, workgroup_size), || {
         let source = get("arg_reduce_rows_strided.wgsl")?.source();
         let defines = vec!["WG_SIZE".to_string()];
@@ -300,7 +459,81 @@ pub fn arg_reduce_rows_strided_shader(workgroup_size: u32) -> Option<String> {
     })
 }
 
-pub fn rope_shader(dtype: DType, workgroup_size: u32) -> Option<String> {
+/// Strided last-dim value reduce (sum/max/min) for F32 (existing kernel) or
+/// native F16 (f32 accumulation, f16 output).
+pub fn reduce_rows_strided_shader_dtype(dtype: DType, workgroup_size: u32) -> Option<ShaderSource> {
+    match dtype {
+        DType::F32 => reduce_rows_strided_shader(workgroup_size),
+        DType::F16 => cached_shader((70u8, workgroup_size), || {
+            let source = get("reduce_rows_strided_f16.wgsl")?.source();
+            let defines = vec!["WG_SIZE".to_string()];
+            let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+            Some(preprocess(source, &defines, &replacements, DType::F16))
+        }),
+    }
+}
+
+/// Strided last-dim value reduce over packed BF16 (f32 accumulation, atomic
+/// half-word bf16 output store).
+pub fn reduce_rows_strided_bf16_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((71u8, workgroup_size), || {
+        let source = get("reduce_rows_strided_bf16.wgsl")?.source();
+        let defines = vec!["WG_SIZE".to_string()];
+        let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
+}
+
+/// Strided last-dim value reduce over packed F16 emulation (no `enable f16`;
+/// `unpack2x16float` decode, f32 accumulation, exact RNE encode + atomic
+/// half-word store).
+pub fn reduce_rows_strided_f16_emulated_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((76u8, workgroup_size), || {
+        let source = get("reduce_rows_strided_f16_emulated.wgsl")?.source();
+        let defines = vec!["WG_SIZE".to_string()];
+        let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
+}
+
+/// Strided last-dim arg reduce (argmax/argmin) for F32 (existing kernel) or
+/// native F16.
+pub fn arg_reduce_rows_strided_shader_dtype(
+    dtype: DType,
+    workgroup_size: u32,
+) -> Option<ShaderSource> {
+    match dtype {
+        DType::F32 => arg_reduce_rows_strided_shader(workgroup_size),
+        DType::F16 => cached_shader((72u8, workgroup_size), || {
+            let source = get("arg_reduce_rows_strided_f16.wgsl")?.source();
+            let defines = vec!["WG_SIZE".to_string()];
+            let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+            Some(preprocess(source, &defines, &replacements, DType::F16))
+        }),
+    }
+}
+
+/// Strided last-dim arg reduce over packed BF16.
+pub fn arg_reduce_rows_strided_bf16_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((73u8, workgroup_size), || {
+        let source = get("arg_reduce_rows_strided_bf16.wgsl")?.source();
+        let defines = vec!["WG_SIZE".to_string()];
+        let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
+}
+
+/// Strided last-dim arg reduce over packed F16 emulation (no `enable f16`).
+pub fn arg_reduce_rows_strided_f16_emulated_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((77u8, workgroup_size), || {
+        let source = get("arg_reduce_rows_strided_f16_emulated.wgsl")?.source();
+        let defines = vec!["WG_SIZE".to_string()];
+        let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
+}
+
+pub fn rope_shader(dtype: DType, workgroup_size: u32) -> Option<ShaderSource> {
     cached_shader((15u8, dtype as u8, workgroup_size), || {
         let source = get("rope.wgsl")?.source();
         let mut defines = vec!["WG_SIZE".to_string()];
@@ -321,7 +554,7 @@ pub fn rope_shader(dtype: DType, workgroup_size: u32) -> Option<String> {
 
 /// Fused RoPE with precomputed cos/sin tables (used by the wgpu device-gated rope
 /// path for F32/F16; mirrors `rope_shader` but reads two separate cos/sin buffers).
-pub fn rope_cs_shader(dtype: DType, workgroup_size: u32) -> Option<String> {
+pub fn rope_cs_shader(dtype: DType, workgroup_size: u32) -> Option<ShaderSource> {
     cached_shader((16u8, dtype as u8, workgroup_size), || {
         let source = get("rope_cs.wgsl")?.source();
         let mut defines = vec!["WG_SIZE".to_string()];
@@ -340,33 +573,34 @@ pub fn rope_cs_shader(dtype: DType, workgroup_size: u32) -> Option<String> {
     })
 }
 
-fn argsort_shader_for_type(workgroup_size: u32, asc: bool, src_type: &str) -> Option<String> {
-    let source = get("argsort.wgsl")?.source();
-    let mut defines = vec!["WG_SIZE".to_string()];
-    if asc {
-        defines.push("ORDER == 0".to_string());
-    }
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        (
-            "ORDER".to_string(),
-            if asc {
-                "0".to_string()
-            } else {
-                "1".to_string()
-            },
-        ),
-    ];
-    let mut replacements = replacements;
-    replacements.push(("SRC_TYPE".to_string(), src_type.to_string()));
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+fn argsort_shader_for_type(workgroup_size: u32, asc: bool, src_type: &str) -> Option<ShaderSource> {
+    cached_shader((52u8, workgroup_size, asc as u8, src_type), || {
+        let source = get("argsort.wgsl")?.source();
+        let mut defines = vec!["WG_SIZE".to_string()];
+        if asc {
+            defines.push("ORDER == 0".to_string());
+        }
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            (
+                "ORDER".to_string(),
+                if asc {
+                    "0".to_string()
+                } else {
+                    "1".to_string()
+                },
+            ),
+            ("SRC_TYPE".to_string(), src_type.to_string()),
+        ];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
 }
 
 /// F32 argsort (intra-tile). Uses the orderable-key transform (sign flip):
 /// the raw bitcast orders negative floats above all positives under
 /// unsigned comparison, which produced wrong order for any data with
 /// negatives.
-pub fn argsort_shader(workgroup_size: u32, asc: bool) -> Option<String> {
+pub fn argsort_shader(workgroup_size: u32, asc: bool) -> Option<ShaderSource> {
     argsort_keyed_shader(
         workgroup_size,
         asc,
@@ -375,7 +609,7 @@ pub fn argsort_shader(workgroup_size: u32, asc: bool) -> Option<String> {
     )
 }
 
-pub fn argsort_u32_shader(workgroup_size: u32, asc: bool) -> Option<String> {
+pub fn argsort_u32_shader(workgroup_size: u32, asc: bool) -> Option<ShaderSource> {
     argsort_shader_for_type(workgroup_size, asc, "u32")
 }
 
@@ -386,55 +620,60 @@ pub fn argsort_keyed_shader(
     asc: bool,
     src_type: &str,
     sort_key: &str,
-) -> Option<String> {
-    let source = get("argsort.wgsl")?.source();
-    let mut defines = vec![
-        "WG_SIZE".to_string(),
-        "KEY_ORDERABLE".to_string(),
-        "KEY_FN".to_string(),
-    ];
-    if asc {
-        defines.push("ORDER == 0".to_string());
-    }
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        (
-            "ORDER".to_string(),
+) -> Option<ShaderSource> {
+    cached_shader(
+        (53u8, workgroup_size, asc as u8, src_type, sort_key),
+        || {
+            let source = get("argsort.wgsl")?.source();
+            let mut defines = vec![
+                "WG_SIZE".to_string(),
+                "KEY_ORDERABLE".to_string(),
+                "KEY_FN".to_string(),
+            ];
             if asc {
-                "0".to_string()
-            } else {
-                "1".to_string()
-            },
-        ),
-        ("SRC_TYPE".to_string(), src_type.to_string()),
-        ("KEY_BODY".to_string(), sort_key.to_string()),
-    ];
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+                defines.push("ORDER == 0".to_string());
+            }
+            let replacements = vec![
+                ("WG_SIZE".to_string(), workgroup_size.to_string()),
+                (
+                    "ORDER".to_string(),
+                    if asc {
+                        "0".to_string()
+                    } else {
+                        "1".to_string()
+                    },
+                ),
+                ("SRC_TYPE".to_string(), src_type.to_string()),
+                ("KEY_BODY".to_string(), sort_key.to_string()),
+            ];
+            Some(preprocess(source, &defines, &replacements, DType::F32))
+        },
+    )
 }
 
-pub fn argsort_i32_shader(workgroup_size: u32, asc: bool) -> Option<String> {
+pub fn argsort_i32_shader(workgroup_size: u32, asc: bool) -> Option<ShaderSource> {
     argsort_keyed_shader(workgroup_size, asc, "i32", "orderable_from_i32(src[i])")
 }
 
-pub fn argsort_i16_shader(workgroup_size: u32, asc: bool) -> Option<String> {
+pub fn argsort_i16_shader(workgroup_size: u32, asc: bool) -> Option<ShaderSource> {
     // i16 stored as u32 words (2 per word) is not the layout here: the host
     // uploads a materialized i16 buffer reinterpreted as i32 lanes.
     argsort_keyed_shader(workgroup_size, asc, "i32", "orderable_from_i16(src[i])")
 }
 
-pub fn argsort_u8_shader(workgroup_size: u32, asc: bool) -> Option<String> {
+pub fn argsort_u8_shader(workgroup_size: u32, asc: bool) -> Option<ShaderSource> {
     argsort_keyed_shader(workgroup_size, asc, "u32", "orderable_from_u8(src[i])")
 }
 
-pub fn argsort_f16_shader(workgroup_size: u32, asc: bool) -> Option<String> {
+pub fn argsort_f16_shader(workgroup_size: u32, asc: bool) -> Option<ShaderSource> {
     argsort_keyed_shader(workgroup_size, asc, "f32", "orderable_from_f32(src[i])")
 }
 
-pub fn argsort_bf16_shader(workgroup_size: u32, asc: bool) -> Option<String> {
+pub fn argsort_bf16_shader(workgroup_size: u32, asc: bool) -> Option<ShaderSource> {
     argsort_keyed_shader(workgroup_size, asc, "f32", "orderable_from_f32(src[i])")
 }
 
-pub fn argsort_f8e4m3_shader(workgroup_size: u32, asc: bool) -> Option<String> {
+pub fn argsort_f8e4m3_shader(workgroup_size: u32, asc: bool) -> Option<ShaderSource> {
     argsort_keyed_shader(
         workgroup_size,
         asc,
@@ -448,38 +687,43 @@ fn argsort_merge_shader_for_type(
     asc: bool,
     src_type: &str,
     key_body: Option<&str>,
-) -> Option<String> {
-    let source = get("argsort_merge.wgsl")?.source();
-    let mut defines = vec!["WG_SIZE".to_string()];
-    if asc {
-        defines.push("ORDER == 0".to_string());
-    }
-    if key_body.is_some() {
-        defines.push("KEY_FN".to_string());
-    }
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        (
-            "ORDER".to_string(),
+) -> Option<ShaderSource> {
+    cached_shader(
+        (54u8, workgroup_size, asc as u8, src_type, key_body),
+        || {
+            let source = get("argsort_merge.wgsl")?.source();
+            let mut defines = vec!["WG_SIZE".to_string()];
             if asc {
-                "0".to_string()
-            } else {
-                "1".to_string()
-            },
-        ),
-    ];
-    let mut replacements = replacements;
-    replacements.push(("SRC_TYPE".to_string(), src_type.to_string()));
-    if let Some(body) = key_body {
-        replacements.push(("KEY_BODY".to_string(), body.to_string()));
-    }
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+                defines.push("ORDER == 0".to_string());
+            }
+            if key_body.is_some() {
+                defines.push("KEY_FN".to_string());
+            }
+            let replacements = vec![
+                ("WG_SIZE".to_string(), workgroup_size.to_string()),
+                (
+                    "ORDER".to_string(),
+                    if asc {
+                        "0".to_string()
+                    } else {
+                        "1".to_string()
+                    },
+                ),
+                ("SRC_TYPE".to_string(), src_type.to_string()),
+            ];
+            let mut replacements = replacements;
+            if let Some(body) = key_body {
+                replacements.push(("KEY_BODY".to_string(), body.to_string()));
+            }
+            Some(preprocess(source, &defines, &replacements, DType::F32))
+        },
+    )
 }
 
 /// F32 merge pass. The key MUST be the orderable transform (sign flip), not
 /// the raw bitcast: raw unsigned comparison orders negative floats above all
 /// positives, which produced unsorted multi-tile output.
-pub fn argsort_merge_shader(workgroup_size: u32, asc: bool) -> Option<String> {
+pub fn argsort_merge_shader(workgroup_size: u32, asc: bool) -> Option<ShaderSource> {
     argsort_merge_shader_for_type(
         workgroup_size,
         asc,
@@ -489,83 +733,123 @@ pub fn argsort_merge_shader(workgroup_size: u32, asc: bool) -> Option<String> {
 }
 
 /// U32 merge pass (also serves U8 keys widened to u32 words: identity order).
-pub fn argsort_u32_merge_shader(workgroup_size: u32, asc: bool) -> Option<String> {
+pub fn argsort_u32_merge_shader(workgroup_size: u32, asc: bool) -> Option<ShaderSource> {
     argsort_merge_shader_for_type(workgroup_size, asc, "u32", None)
 }
 
 /// F8E4M3 merge pass: storage is one f8 byte per u32 word; the key decodes
 /// the byte and applies the orderable transform (see KEY_F8E4M3 helpers in
 /// argsort_merge.wgsl).
-pub fn argsort_f8e4m3_merge_shader(workgroup_size: u32, asc: bool) -> Option<String> {
-    let source = get("argsort_merge.wgsl")?.source();
-    let mut defines = vec![
-        "WG_SIZE".to_string(),
-        "KEY_FN".to_string(),
-        "KEY_F8E4M3".to_string(),
-    ];
-    if asc {
-        defines.push("ORDER == 0".to_string());
-    }
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        (
-            "ORDER".to_string(),
-            if asc {
-                "0".to_string()
-            } else {
-                "1".to_string()
-            },
-        ),
-        ("SRC_TYPE".to_string(), "u32".to_string()),
-        (
-            "KEY_BODY".to_string(),
-            "orderable_from_f32(decode_f8e4m3(src[i]))".to_string(),
-        ),
-    ];
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+pub fn argsort_f8e4m3_merge_shader(workgroup_size: u32, asc: bool) -> Option<ShaderSource> {
+    cached_shader((55u8, workgroup_size, asc as u8), || {
+        let source = get("argsort_merge.wgsl")?.source();
+        let mut defines = vec![
+            "WG_SIZE".to_string(),
+            "KEY_FN".to_string(),
+            "KEY_F8E4M3".to_string(),
+        ];
+        if asc {
+            defines.push("ORDER == 0".to_string());
+        }
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            (
+                "ORDER".to_string(),
+                if asc {
+                    "0".to_string()
+                } else {
+                    "1".to_string()
+                },
+            ),
+            ("SRC_TYPE".to_string(), "u32".to_string()),
+            (
+                "KEY_BODY".to_string(),
+                "orderable_from_f32(decode_f8e4m3(src[i]))".to_string(),
+            ),
+        ];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
 }
 
 /// Orderable-key merge pass for widened integer keys (i32 words with sign
 /// flip) — mirrors argsort_keyed_shader's key construction.
-pub fn argsort_i32_merge_shader(workgroup_size: u32, asc: bool) -> Option<String> {
-    let source = get("argsort_merge.wgsl")?.source();
-    let mut defines = vec![
-        "WG_SIZE".to_string(),
-        "KEY_ORDERABLE".to_string(),
-        "KEY_FN".to_string(),
-    ];
-    if asc {
-        defines.push("ORDER == 0".to_string());
-    }
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        (
-            "ORDER".to_string(),
-            if asc {
-                "0".to_string()
-            } else {
-                "1".to_string()
-            },
-        ),
-        ("SRC_TYPE".to_string(), "i32".to_string()),
-        (
-            "KEY_BODY".to_string(),
-            "(bitcast<u32>(src[i]) ^ 0x80000000u)".to_string(),
-        ),
-    ];
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+pub fn argsort_i32_merge_shader(workgroup_size: u32, asc: bool) -> Option<ShaderSource> {
+    cached_shader((56u8, workgroup_size, asc as u8), || {
+        let source = get("argsort_merge.wgsl")?.source();
+        let mut defines = vec![
+            "WG_SIZE".to_string(),
+            "KEY_ORDERABLE".to_string(),
+            "KEY_FN".to_string(),
+        ];
+        if asc {
+            defines.push("ORDER == 0".to_string());
+        }
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            (
+                "ORDER".to_string(),
+                if asc {
+                    "0".to_string()
+                } else {
+                    "1".to_string()
+                },
+            ),
+            ("SRC_TYPE".to_string(), "i32".to_string()),
+            (
+                "KEY_BODY".to_string(),
+                "(bitcast<u32>(src[i]) ^ 0x80000000u)".to_string(),
+            ),
+        ];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
 }
 
-pub fn cumsum_shader(workgroup_size: u32) -> Option<String> {
-    cached_shader((10u8, workgroup_size), || {
+pub fn cumsum_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cumsum_shader_dtype(DType::F32, workgroup_size)
+}
+
+/// Last-dim cumsum for F32 (existing kernel) or native F16 (f32 accumulation,
+/// f16 output).
+pub fn cumsum_shader_dtype(dtype: DType, workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((10u8, dtype as u8, workgroup_size), || {
         let source = get("cumsum.wgsl")?.source();
+        let mut defines = vec!["WG_SIZE".to_string()];
+        let mut replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        match dtype {
+            DType::F32 => {
+                replacements.push(("TYPE".to_string(), "f32".to_string()));
+            }
+            DType::F16 => {
+                defines.push("TYPE_F16".to_string());
+                replacements.push(("TYPE".to_string(), "f16".to_string()));
+            }
+        }
+        Some(preprocess(source, &defines, &replacements, dtype))
+    })
+}
+
+/// Last-dim cumsum over packed BF16 (f32 accumulation, atomic half-word store).
+pub fn cumsum_bf16_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((74u8, workgroup_size), || {
+        let source = get("cumsum_bf16.wgsl")?.source();
         let defines = vec!["WG_SIZE".to_string()];
         let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
         Some(preprocess(source, &defines, &replacements, DType::F32))
     })
 }
 
-pub fn softmax_shader(workgroup_size: u32) -> Option<String> {
+/// Last-dim cumsum over packed F16 emulation (no `enable f16`; f32
+/// accumulation, exact RNE encode + atomic half-word store).
+pub fn cumsum_f16_emulated_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((78u8, workgroup_size), || {
+        let source = get("cumsum_f16_emulated.wgsl")?.source();
+        let defines = vec!["WG_SIZE".to_string()];
+        let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
+}
+
+pub fn softmax_shader(workgroup_size: u32) -> Option<ShaderSource> {
     cached_shader((11u8, workgroup_size), || {
         let source = get("soft_max.wgsl")?.source();
         let defines = vec!["WG_SIZE".to_string()];
@@ -574,7 +858,62 @@ pub fn softmax_shader(workgroup_size: u32) -> Option<String> {
     })
 }
 
-pub fn rms_norm_mul_shader(workgroup_size: u32) -> Option<String> {
+/// Expand `#include "flash_attn_io.tmpl"`, apply the dtype define and
+/// preprocess the flash-attention kernel family. `o_binding` is the output
+/// buffer binding index (3 ext, 5 varlen, 6 paged); `dim_max` is the tiled
+/// kernel's compile-time head-dim cap (64 or 128), absent for the other
+/// kernels.
+fn flash_attn_shader(
+    tag: u8,
+    name: &str,
+    dtype: FlashAttnDType,
+    o_binding: u32,
+    dim_max: Option<u32>,
+) -> Option<ShaderSource> {
+    cached_shader((tag, dtype.tag(), o_binding, dim_max.unwrap_or(0)), || {
+        let source = get(name)?.source().replace(
+            "#include \"flash_attn_io.tmpl\"",
+            get("flash_attn_io.tmpl")?.source(),
+        );
+        let defines = vec![dtype.define().to_string()];
+        let mut replacements = vec![("O_BINDING".to_string(), o_binding.to_string())];
+        if let Some(dim_max) = dim_max {
+            replacements.push(("DIM_MAX_VAL".to_string(), format!("{dim_max}u")));
+        }
+        Some(preprocess(
+            &source,
+            &defines,
+            &replacements,
+            dtype.preprocess_dtype(),
+        ))
+    })
+}
+
+/// Tiled Flash Attention 2 (`flash_attn_tiled.wgsl`) for head_dim and
+/// head_dim_v <= `dim_max` (64 or 128). Output binding is 3.
+pub fn flash_attn_tiled_shader(dtype: FlashAttnDType, dim_max: u32) -> Option<ShaderSource> {
+    flash_attn_shader(90, "flash_attn_tiled.wgsl", dtype, 3, Some(dim_max))
+}
+
+/// Scalar fallback Flash Attention (`flash_attn_simple.wgsl`) for head dims
+/// up to 512 or adapters without enough workgroup storage. Output binding 3.
+pub fn flash_attn_simple_shader(dtype: FlashAttnDType) -> Option<ShaderSource> {
+    flash_attn_shader(91, "flash_attn_simple.wgsl", dtype, 3, None)
+}
+
+/// Variable-length Flash Attention (`flash_attn_varlen.wgsl`). Output
+/// binding is 5 (after Q/K/V/cu_seq_q/cu_seq_k).
+pub fn flash_attn_varlen_shader(dtype: FlashAttnDType) -> Option<ShaderSource> {
+    flash_attn_shader(92, "flash_attn_varlen.wgsl", dtype, 5, None)
+}
+
+/// Paged-KV Flash Attention (`flash_attn_paged.wgsl`). Output binding is 6
+/// (after Q/K/V/cu_seq_q/cu_seq_k/block_table).
+pub fn flash_attn_paged_shader(dtype: FlashAttnDType) -> Option<ShaderSource> {
+    flash_attn_shader(93, "flash_attn_paged.wgsl", dtype, 6, None)
+}
+
+pub fn rms_norm_mul_shader(workgroup_size: u32) -> Option<ShaderSource> {
     cached_shader((12u8, workgroup_size), || {
         let source = get("rms_norm_mul.wgsl")?.source();
         let defines = vec!["WG_SIZE".to_string()];
@@ -583,7 +922,7 @@ pub fn rms_norm_mul_shader(workgroup_size: u32) -> Option<String> {
     })
 }
 
-pub fn get_rows_f32_shader(workgroup_size: u32) -> Option<String> {
+pub fn get_rows_f32_shader(workgroup_size: u32) -> Option<ShaderSource> {
     cached_shader((13u8, workgroup_size), || {
         let source = get("get_rows.wgsl")?.source().replace(
             "#include \"common_decls.tmpl\"",
@@ -600,7 +939,7 @@ pub fn get_rows_f32_shader(workgroup_size: u32) -> Option<String> {
     })
 }
 
-pub fn get_rows_f16_shader(workgroup_size: u32) -> Option<String> {
+pub fn get_rows_f16_shader(workgroup_size: u32) -> Option<ShaderSource> {
     cached_shader((17u8, workgroup_size), || {
         let source = get("get_rows.wgsl")?.source().replace(
             "#include \"common_decls.tmpl\"",
@@ -617,198 +956,266 @@ pub fn get_rows_f16_shader(workgroup_size: u32) -> Option<String> {
     })
 }
 
-pub fn get_rows_u32_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("get_rows.wgsl")?.source().replace(
-        "#include \"common_decls.tmpl\"",
-        get("common_decls.tmpl")?.source(),
-    );
-    let defines = vec!["U32".to_string()];
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        ("BLOCK_SIZE".to_string(), "1".to_string()),
-        ("SRC_TYPE".to_string(), "u32".to_string()),
-        ("DST_TYPE".to_string(), "u32".to_string()),
-    ];
-    Some(preprocess(&source, &defines, &replacements, DType::F32))
+pub fn get_rows_u32_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((44u8, workgroup_size), || {
+        let source = get("get_rows.wgsl")?.source().replace(
+            "#include \"common_decls.tmpl\"",
+            get("common_decls.tmpl")?.source(),
+        );
+        let defines = vec!["U32".to_string()];
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            ("BLOCK_SIZE".to_string(), "1".to_string()),
+            ("SRC_TYPE".to_string(), "u32".to_string()),
+            ("DST_TYPE".to_string(), "u32".to_string()),
+        ];
+        Some(preprocess(&source, &defines, &replacements, DType::F32))
+    })
 }
 
-pub fn set_rows_f32_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("set_rows.wgsl")?.source();
-    let defines = vec!["DST_F32".to_string()];
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        ("SRC_TYPE".to_string(), "f32".to_string()),
-        ("DST_INNER_TYPE".to_string(), "f32".to_string()),
-        ("DST_TYPE".to_string(), "f32".to_string()),
-        ("VEC_SIZE".to_string(), "1".to_string()),
-    ];
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+pub fn set_rows_f32_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((31u8, workgroup_size), || {
+        let source = get("set_rows.wgsl")?.source();
+        let defines = vec!["DST_F32".to_string()];
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            ("SRC_TYPE".to_string(), "f32".to_string()),
+            ("DST_INNER_TYPE".to_string(), "f32".to_string()),
+            ("DST_TYPE".to_string(), "f32".to_string()),
+            ("VEC_SIZE".to_string(), "1".to_string()),
+        ];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
 }
 
-pub fn set_rows_f16_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("set_rows.wgsl")?.source();
-    let defines = Vec::new();
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        ("SRC_TYPE".to_string(), "f16".to_string()),
-        ("DST_INNER_TYPE".to_string(), "f16".to_string()),
-        ("DST_TYPE".to_string(), "f16".to_string()),
-        ("VEC_SIZE".to_string(), "1".to_string()),
-    ];
-    Some(preprocess(source, &defines, &replacements, DType::F16))
+pub fn set_rows_f16_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((32u8, workgroup_size), || {
+        let source = get("set_rows.wgsl")?.source();
+        let defines = Vec::new();
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            ("SRC_TYPE".to_string(), "f16".to_string()),
+            ("DST_INNER_TYPE".to_string(), "f16".to_string()),
+            ("DST_TYPE".to_string(), "f16".to_string()),
+            ("VEC_SIZE".to_string(), "1".to_string()),
+        ];
+        Some(preprocess(source, &defines, &replacements, DType::F16))
+    })
 }
 
-pub fn set_rows_u32_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("set_rows.wgsl")?.source();
-    let defines = Vec::new();
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        ("SRC_TYPE".to_string(), "u32".to_string()),
-        ("DST_INNER_TYPE".to_string(), "u32".to_string()),
-        ("DST_TYPE".to_string(), "u32".to_string()),
-        ("VEC_SIZE".to_string(), "1".to_string()),
-    ];
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+pub fn set_rows_u32_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((33u8, workgroup_size), || {
+        let source = get("set_rows.wgsl")?.source();
+        let defines = Vec::new();
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            ("SRC_TYPE".to_string(), "u32".to_string()),
+            ("DST_INNER_TYPE".to_string(), "u32".to_string()),
+            ("DST_TYPE".to_string(), "u32".to_string()),
+            ("VEC_SIZE".to_string(), "1".to_string()),
+        ];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
 }
 
-pub fn set_rows_add_f32_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("set_rows.wgsl")?.source();
-    let defines = vec!["DST_F32".to_string(), "ADD".to_string()];
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        ("SRC_TYPE".to_string(), "f32".to_string()),
-        ("DST_INNER_TYPE".to_string(), "f32".to_string()),
-        ("DST_TYPE".to_string(), "f32".to_string()),
-        ("VEC_SIZE".to_string(), "1".to_string()),
-    ];
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+pub fn set_rows_add_f32_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((34u8, workgroup_size), || {
+        let source = get("set_rows.wgsl")?.source();
+        let defines = vec!["DST_F32".to_string(), "ADD".to_string()];
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            ("SRC_TYPE".to_string(), "f32".to_string()),
+            ("DST_INNER_TYPE".to_string(), "f32".to_string()),
+            ("DST_TYPE".to_string(), "f32".to_string()),
+            ("VEC_SIZE".to_string(), "1".to_string()),
+        ];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
 }
 
 /// Native f16 scatter-add (packed-half CAS). No F32 hub conversion.
-pub fn set_rows_add_f16_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("set_rows.wgsl")?.source();
-    let defines = vec!["ADD".to_string(), "ADD_F16".to_string()];
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        ("SRC_TYPE".to_string(), "f16".to_string()),
-        ("DST_INNER_TYPE".to_string(), "f16".to_string()),
-        ("DST_TYPE".to_string(), "f16".to_string()),
-        ("VEC_SIZE".to_string(), "1".to_string()),
-    ];
-    Some(preprocess(source, &defines, &replacements, DType::F16))
+pub fn set_rows_add_f16_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((35u8, workgroup_size), || {
+        let source = get("set_rows.wgsl")?.source();
+        let defines = vec!["ADD".to_string(), "ADD_F16".to_string()];
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            ("SRC_TYPE".to_string(), "f16".to_string()),
+            ("DST_INNER_TYPE".to_string(), "f16".to_string()),
+            ("DST_TYPE".to_string(), "f16".to_string()),
+            ("VEC_SIZE".to_string(), "1".to_string()),
+        ];
+        Some(preprocess(source, &defines, &replacements, DType::F16))
+    })
 }
 
 /// u32 scatter-add via native atomicAdd.
-pub fn set_rows_add_u32_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("set_rows.wgsl")?.source();
-    let defines = vec!["ADD".to_string(), "ADD_U32".to_string()];
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        ("SRC_TYPE".to_string(), "u32".to_string()),
-        ("DST_INNER_TYPE".to_string(), "u32".to_string()),
-        ("DST_TYPE".to_string(), "u32".to_string()),
-        ("VEC_SIZE".to_string(), "1".to_string()),
-    ];
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+pub fn set_rows_add_u32_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((36u8, workgroup_size), || {
+        let source = get("set_rows.wgsl")?.source();
+        let defines = vec!["ADD".to_string(), "ADD_U32".to_string()];
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            ("SRC_TYPE".to_string(), "u32".to_string()),
+            ("DST_INNER_TYPE".to_string(), "u32".to_string()),
+            ("DST_TYPE".to_string(), "u32".to_string()),
+            ("VEC_SIZE".to_string(), "1".to_string()),
+        ];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
 }
 
 /// u8 scatter-add: src is u8 elements (read as u32 words, lane extracted),
 /// dst updated with byte-lane CAS on the containing u32 word.
-pub fn set_rows_add_u8_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("set_rows.wgsl")?.source();
-    let defines = vec![
-        "ADD".to_string(),
-        "ADD_U32".to_string(),
-        "ADD_U8_MODE".to_string(),
-    ];
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        ("SRC_TYPE".to_string(), "u32".to_string()),
-        ("DST_INNER_TYPE".to_string(), "u32".to_string()),
-        ("DST_TYPE".to_string(), "u32".to_string()),
-        ("VEC_SIZE".to_string(), "1".to_string()),
-    ];
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+pub fn set_rows_add_u8_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((37u8, workgroup_size), || {
+        let source = get("set_rows.wgsl")?.source();
+        let defines = vec![
+            "ADD".to_string(),
+            "ADD_U32".to_string(),
+            "ADD_U8_MODE".to_string(),
+        ];
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            ("SRC_TYPE".to_string(), "u32".to_string()),
+            ("DST_INNER_TYPE".to_string(), "u32".to_string()),
+            ("DST_TYPE".to_string(), "u32".to_string()),
+            ("VEC_SIZE".to_string(), "1".to_string()),
+        ];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
 }
 
 /// i64 scatter-add: two u32 words per element, integer carry CAS pair.
-pub fn set_rows_add_i64_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("set_rows.wgsl")?.source();
-    let defines = vec![
-        "ADD".to_string(),
-        "ADD_U32".to_string(),
-        "ADD_I64_MODE".to_string(),
-    ];
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        ("SRC_TYPE".to_string(), "vec2<u32>".to_string()),
-        ("DST_INNER_TYPE".to_string(), "u32".to_string()),
-        ("DST_TYPE".to_string(), "u32".to_string()),
-        ("VEC_SIZE".to_string(), "1".to_string()),
-    ];
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+pub fn set_rows_add_i64_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((38u8, workgroup_size), || {
+        let source = get("set_rows.wgsl")?.source();
+        let defines = vec![
+            "ADD".to_string(),
+            "ADD_U32".to_string(),
+            "ADD_I64_MODE".to_string(),
+        ];
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            ("SRC_TYPE".to_string(), "vec2<u32>".to_string()),
+            ("DST_INNER_TYPE".to_string(), "u32".to_string()),
+            ("DST_TYPE".to_string(), "u32".to_string()),
+            ("VEC_SIZE".to_string(), "1".to_string()),
+        ];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
 }
 
-pub fn matmul_f32_shader() -> Option<String> {
-    let source = get("mul_mat.wgsl")?.source().replace(
-        "#include \"common_decls.tmpl\"",
-        get("common_decls.tmpl")?.source(),
-    );
-    let defines = vec!["FLOAT".to_string()];
-    let replacements = vec![
-        ("SRC0_TYPE".to_string(), "f32".to_string()),
-        ("SRC1_TYPE".to_string(), "f32".to_string()),
-    ];
-    Some(preprocess(&source, &defines, &replacements, DType::F32))
+pub fn matmul_f32_shader() -> Option<ShaderSource> {
+    cached_shader((39u8,), || {
+        let source = get("mul_mat.wgsl")?.source().replace(
+            "#include \"common_decls.tmpl\"",
+            get("common_decls.tmpl")?.source(),
+        );
+        let defines = vec!["FLOAT".to_string()];
+        let replacements = vec![
+            ("SRC0_TYPE".to_string(), "f32".to_string()),
+            ("SRC1_TYPE".to_string(), "f32".to_string()),
+            ("DST_TYPE".to_string(), "f32".to_string()),
+        ];
+        Some(preprocess(&source, &defines, &replacements, DType::F32))
+    })
 }
 
-pub fn matmul_bf16_shader() -> Option<String> {
-    let source = get("mul_mat_bf16.wgsl")?.source();
-    Some(source.to_string())
+pub fn matmul_bf16_shader() -> Option<ShaderSource> {
+    get_shader("mul_mat_bf16.wgsl")
 }
 
-pub fn matmul_f16_shader() -> Option<String> {
-    let source = get("mul_mat.wgsl")?.source().replace(
-        "#include \"common_decls.tmpl\"",
-        get("common_decls.tmpl")?.source(),
-    );
-    let defines = vec!["FLOAT".to_string()];
-    let replacements = vec![
-        ("SRC0_TYPE".to_string(), "f16".to_string()),
-        ("SRC1_TYPE".to_string(), "f16".to_string()),
-    ];
-    Some(preprocess(&source, &defines, &replacements, DType::F16))
+pub fn matmul_f16_shader() -> Option<ShaderSource> {
+    matmul_f16_shader_out(DType::F32)
 }
 
-pub fn matmul_f64_shader() -> Option<&'static str> {
-    get("mul_mat_f64.wgsl").map(|module| module.source())
+/// Native F16 dense GEMM (`mul_mat.wgsl`) with the requested dst element type.
+/// `dst_dtype == DType::F16` stores the f32 accumulator directly as an exact
+/// round-to-nearest-even f16 (same bits as the former f32-dst + copy-cast path),
+/// avoiding a full-size f32 dst allocation and conversion dispatch.
+pub fn matmul_f16_shader_out(dst_dtype: DType) -> Option<ShaderSource> {
+    cached_shader((40u8, dst_dtype as u8), || {
+        let source = get("mul_mat.wgsl")?.source().replace(
+            "#include \"common_decls.tmpl\"",
+            get("common_decls.tmpl")?.source(),
+        );
+        let dst_type = match dst_dtype {
+            DType::F32 => "f32",
+            DType::F16 => "f16",
+        };
+        let mut defines = vec!["FLOAT".to_string()];
+        if matches!(dst_dtype, DType::F16) {
+            defines.push("DST_F16".to_string());
+        }
+        let replacements = vec![
+            ("SRC0_TYPE".to_string(), "f16".to_string()),
+            ("SRC1_TYPE".to_string(), "f16".to_string()),
+            ("DST_TYPE".to_string(), dst_type.to_string()),
+        ];
+        Some(preprocess(&source, &defines, &replacements, DType::F16))
+    })
+}
+
+pub fn matmul_f64_shader() -> Option<ShaderSource> {
+    get_shader("mul_mat_f64.wgsl")
 }
 
 /// Dense m == 1 GEMV (decode-weight matmul fast path). Reads a contiguous [k, n]
 /// RHS with unit column stride and a contiguous [1, k] LHS; one thread per output
 /// column, f32 accumulation. `dtype` controls SRC_TYPE and whether `enable f16;`
 /// is injected (preprocess strips it for F32).
-pub fn gemv_shader(dtype: DType) -> Option<String> {
-    let src_type = match dtype {
-        DType::F32 => "f32",
-        DType::F16 => "f16",
-    };
-    let source = get("gemv.wgsl")?.source();
-    let replacements = vec![("SRC_TYPE".to_string(), src_type.to_string())];
-    Some(preprocess(source, &[], &replacements, dtype))
+pub fn gemv_shader(dtype: DType) -> Option<ShaderSource> {
+    gemv_shader_out(dtype, DType::F32)
+}
+
+/// Native dense m == 1 GEMV (`gemv.wgsl`) with explicit dst element type.
+/// `dst_dtype == DType::F16` writes the exact f16 rounding of the f32
+/// accumulator directly, skipping the former f32 dst + conversion dispatch.
+pub fn gemv_shader_out(src_dtype: DType, dst_dtype: DType) -> Option<ShaderSource> {
+    cached_shader((41u8, src_dtype as u8, dst_dtype as u8), || {
+        let src_type = match src_dtype {
+            DType::F32 => "f32",
+            DType::F16 => "f16",
+        };
+        let dst_type = match dst_dtype {
+            DType::F32 => "f32",
+            DType::F16 => "f16",
+        };
+        let source = get("gemv.wgsl")?.source().replace(
+            "#include \"common_decls.tmpl\"",
+            get("common_decls.tmpl")?.source(),
+        );
+        let mut defines = Vec::new();
+        if matches!(dst_dtype, DType::F16) {
+            defines.push("DST_F16".to_string());
+        }
+        let replacements = vec![
+            ("SRC_TYPE".to_string(), src_type.to_string()),
+            ("DST_TYPE".to_string(), dst_type.to_string()),
+        ];
+        let pre_dtype = if matches!(src_dtype, DType::F16) || matches!(dst_dtype, DType::F16) {
+            DType::F16
+        } else {
+            DType::F32
+        };
+        Some(preprocess(&source, &defines, &replacements, pre_dtype))
+    })
 }
 
 /// Compacted index-select (gather) for dense F32/F16 sources that exceed a single
 /// storage binding (index_select_map.wgsl). Reads explicit (relative-src-row,
 /// dst-offset) per output row; `dtype` controls SRC_TYPE and f16 gating.
-pub fn index_select_map_shader(dtype: DType) -> Option<String> {
-    let src_type = match dtype {
-        DType::F32 => "f32",
-        DType::F16 => "f16",
-    };
-    let source = get("index_select_map.wgsl")?.source();
-    let replacements = vec![("SRC_TYPE".to_string(), src_type.to_string())];
-    Some(preprocess(source, &[], &replacements, dtype))
+pub fn index_select_map_shader(dtype: DType) -> Option<ShaderSource> {
+    cached_shader((42u8, dtype as u8), || {
+        let src_type = match dtype {
+            DType::F32 => "f32",
+            DType::F16 => "f16",
+        };
+        let source = get("index_select_map.wgsl")?.source();
+        let replacements = vec![("SRC_TYPE".to_string(), src_type.to_string())];
+        Some(preprocess(source, &[], &replacements, dtype))
+    })
 }
 
 pub fn matmul_fast_tile_shape() -> (u32, u32, u32, u32, u32) {
@@ -828,8 +1235,8 @@ pub fn matmul_warptile_tile_shape() -> (u32, u32, u32) {
     (64, 64, 32)
 }
 
-pub fn matmul_warptile_shader() -> Option<&'static str> {
-    get("mul_mat_warptile.wgsl").map(|m| m.source())
+pub fn matmul_warptile_shader() -> Option<ShaderSource> {
+    get_shader("mul_mat_warptile.wgsl")
 }
 
 /// Cooperative-matrix GEMM workgroup tile (f16 A/B → f32 C): 128×64 (m×n), K=16.
@@ -844,25 +1251,25 @@ pub fn matmul_coop_64_tile_shape() -> (u32, u32, u32) {
     (64, 64, 16)
 }
 
-pub fn matmul_coop_shader() -> Option<&'static str> {
-    get("mul_mat_coop.wgsl").map(|m| m.source())
+pub fn matmul_coop_shader() -> Option<ShaderSource> {
+    get_shader("mul_mat_coop.wgsl")
 }
 
-pub fn matmul_coop_64_shader() -> Option<&'static str> {
-    get("mul_mat_coop_64.wgsl").map(|m| m.source())
+pub fn matmul_coop_64_shader() -> Option<ShaderSource> {
+    get_shader("mul_mat_coop_64.wgsl")
 }
 
 /// Batched m == 1 GEMV (attention score/ctx shapes): C[b,i] = sum_k A[b,k]*B[b,i,k].
 /// Single dispatch over all batches; port of the Vulkan `batched_gemv_f32.comp`.
-pub fn batched_gemv_f32_shader() -> Option<&'static str> {
-    get("batched_gemv_f32.wgsl").map(|m| m.source())
+pub fn batched_gemv_f32_shader() -> Option<ShaderSource> {
+    get_shader("batched_gemv_f32.wgsl")
 }
 
 /// Natural-layout m == 1 CONTEXT GEMV: out[b,i] = sum_l A[b,l]*V[b,l,i], reading V
 /// in its native (batch, l, head_dim) layout (no V^T materialization). Port of the
 /// Vulkan `ctx_gemv_f32.comp`.
-pub fn ctx_gemv_f32_shader() -> Option<&'static str> {
-    get("ctx_gemv_f32.wgsl").map(|m| m.source())
+pub fn ctx_gemv_f32_shader() -> Option<ShaderSource> {
+    get_shader("ctx_gemv_f32.wgsl")
 }
 
 /// Workgroup size of the context GEMV shader (256 = 8 l-slice warps x 32 lanes).
@@ -874,8 +1281,8 @@ pub const CTX_GEMV_F32_I_GROUP: u32 = 32;
 /// (flash) softmax over 64-position tiles. Replaces repeat_kv x2 + score GEMV +
 /// softmax + ctx matmul with ONE dispatch. Reads K/V via strides taken from the
 /// layouts so a `narrow`ed prefix of a grown KV-cache backing routes here.
-pub fn fused_decode_attn_f32_shader() -> Option<&'static str> {
-    get("fused_decode_attn_f32.wgsl").map(|m| m.source())
+pub fn fused_decode_attn_f32_shader() -> Option<ShaderSource> {
+    get_shader("fused_decode_attn_f32.wgsl")
 }
 
 /// Workgroup size of the fused decode attention shader (one 128-thread group per
@@ -888,69 +1295,87 @@ pub const BATCHED_GEMV_F32_WG_SIZE: u32 = 128;
 /// Number of output columns computed per workgroup (4 warps, one column each).
 pub const BATCHED_GEMV_F32_OUTPUTS_PER_WG: u32 = 4;
 
-pub fn matmul_fast_shader(dtype: DType, vectorized: bool) -> Option<String> {
-    cached_shader((18u8, dtype as u8, vectorized as u8), || {
-        let source = get("mul_mat_reg_tile.wgsl")?
-            .source()
-            .replace(
-                "#include \"common_decls.tmpl\"",
-                get("common_decls.tmpl")?.source(),
-            )
-            .replace(
-                "#include \"mul_mat_decls.tmpl\"",
-                get("mul_mat_decls.tmpl")?.source(),
-            );
-        let (inner_type, need_f16_enable) = match dtype {
-            // Dense F32 uses f32 workgroup memory for full precision (FLOAT_ACC_SHMEM).
-            DType::F32 => ("f32", false),
-            // F16 path keeps the historical f16 shmem staging.
-            DType::F16 => ("f16", true),
-        };
-        let mut defines = vec![
-            if vectorized {
-                "VEC".to_string()
-            } else {
-                "SCALAR".to_string()
-            },
-            "INIT_SRC0_SHMEM_FLOAT".to_string(),
-            "INIT_SRC1_SHMEM_FLOAT".to_string(),
-            "TILE_M".to_string(),
-            "TILE_N".to_string(),
-            "WORKGROUP_SIZE_M".to_string(),
-            "WORKGROUP_SIZE_N".to_string(),
-            "TILE_K".to_string(),
-        ];
-        if matches!(dtype, DType::F32) {
-            defines.push("FLOAT_ACC_SHMEM".to_string());
-        }
-        let replacements = vec![
-            ("SRC0_INNER_TYPE".to_string(), inner_type.to_string()),
-            ("SRC1_INNER_TYPE".to_string(), inner_type.to_string()),
-            ("TILE_M".to_string(), format!("{MUL_MAT_TILE_M}u")),
-            ("TILE_N".to_string(), format!("{MUL_MAT_TILE_N}u")),
-            (
+pub fn matmul_fast_shader(dtype: DType, vectorized: bool) -> Option<ShaderSource> {
+    matmul_fast_shader_out(dtype, vectorized, DType::F32)
+}
+
+/// Register-tiled dense GEMM (`mul_mat_reg_tile.wgsl`) with explicit dst
+/// element type. For native F16 (`dtype == F16`) and `dst_dtype == F16`, the
+/// f32 accumulator is rounded to exact f16 at the store, so no f32 dst temp or
+/// conversion dispatch is needed.
+pub fn matmul_fast_shader_out(
+    dtype: DType,
+    vectorized: bool,
+    dst_dtype: DType,
+) -> Option<ShaderSource> {
+    cached_shader(
+        (18u8, dtype as u8, vectorized as u8, dst_dtype as u8),
+        || {
+            let source = get("mul_mat_reg_tile.wgsl")?
+                .source()
+                .replace(
+                    "#include \"common_decls.tmpl\"",
+                    get("common_decls.tmpl")?.source(),
+                )
+                .replace(
+                    "#include \"mul_mat_decls.tmpl\"",
+                    get("mul_mat_decls.tmpl")?.source(),
+                );
+            let (inner_type, need_f16_enable) = match dtype {
+                // Dense F32 uses f32 workgroup memory for full precision (FLOAT_ACC_SHMEM).
+                DType::F32 => ("f32", false),
+                // F16 path keeps the historical f16 shmem staging.
+                DType::F16 => ("f16", true),
+            };
+            let mut defines = vec![
+                if vectorized {
+                    "VEC".to_string()
+                } else {
+                    "SCALAR".to_string()
+                },
+                "INIT_SRC0_SHMEM_FLOAT".to_string(),
+                "INIT_SRC1_SHMEM_FLOAT".to_string(),
+                "TILE_M".to_string(),
+                "TILE_N".to_string(),
                 "WORKGROUP_SIZE_M".to_string(),
-                format!("{MUL_MAT_WG_SIZE_M}u"),
-            ),
-            (
                 "WORKGROUP_SIZE_N".to_string(),
-                format!("{MUL_MAT_WG_SIZE_N}u"),
-            ),
-            ("TILE_K".to_string(), format!("{MUL_MAT_REG_TILE_K_FLOAT}u")),
-        ];
-        defines.push("TILE_M".to_string());
-        defines.push("TILE_N".to_string());
-        defines.push("WORKGROUP_SIZE_M".to_string());
-        defines.push("WORKGROUP_SIZE_N".to_string());
-        defines.push("TILE_K".to_string());
-        // preprocess's dtype controls whether `enable f16;` is injected.
-        let pre_dtype = if need_f16_enable {
-            DType::F16
-        } else {
-            DType::F32
-        };
-        Some(preprocess(&source, &defines, &replacements, pre_dtype))
-    })
+                "TILE_K".to_string(),
+            ];
+            if matches!(dtype, DType::F32) {
+                defines.push("FLOAT_ACC_SHMEM".to_string());
+            }
+            if matches!(dtype, DType::F16) && matches!(dst_dtype, DType::F16) {
+                defines.push("DST_F16".to_string());
+            }
+            let replacements = vec![
+                ("SRC0_INNER_TYPE".to_string(), inner_type.to_string()),
+                ("SRC1_INNER_TYPE".to_string(), inner_type.to_string()),
+                ("TILE_M".to_string(), format!("{MUL_MAT_TILE_M}u")),
+                ("TILE_N".to_string(), format!("{MUL_MAT_TILE_N}u")),
+                (
+                    "WORKGROUP_SIZE_M".to_string(),
+                    format!("{MUL_MAT_WG_SIZE_M}u"),
+                ),
+                (
+                    "WORKGROUP_SIZE_N".to_string(),
+                    format!("{MUL_MAT_WG_SIZE_N}u"),
+                ),
+                ("TILE_K".to_string(), format!("{MUL_MAT_REG_TILE_K_FLOAT}u")),
+            ];
+            defines.push("TILE_M".to_string());
+            defines.push("TILE_N".to_string());
+            defines.push("WORKGROUP_SIZE_M".to_string());
+            defines.push("WORKGROUP_SIZE_N".to_string());
+            defines.push("TILE_K".to_string());
+            // preprocess's dtype controls whether `enable f16;` is injected.
+            let pre_dtype = if need_f16_enable {
+                DType::F16
+            } else {
+                DType::F32
+            };
+            Some(preprocess(&source, &defines, &replacements, pre_dtype))
+        },
+    )
 }
 
 pub fn matvec_outputs_per_wg() -> u32 {
@@ -961,7 +1386,7 @@ pub fn matvec_workgroup_size() -> u32 {
     QUANT_MUL_MAT_VEC_WG_SIZE
 }
 
-pub fn matvec_shader(dtype: DType, vectorized: bool, use_subgroups: bool) -> Option<String> {
+pub fn matvec_shader(dtype: DType, vectorized: bool, use_subgroups: bool) -> Option<ShaderSource> {
     cached_shader(
         (19u8, dtype as u8, vectorized as u8, use_subgroups as u8),
         || {
@@ -1163,25 +1588,28 @@ pub fn quantized_matmul_fast_tile_shape() -> (u32, u32, u32, u32, u32) {
     )
 }
 
-pub fn quantized_matmul_shader(dtype: QuantizedDType, rhs_dtype: DType) -> Option<String> {
-    let source = get("mul_mat.wgsl")?.source().replace(
-        "#include \"common_decls.tmpl\"",
-        get("common_decls.tmpl")?.source(),
-    );
-    let (mut defines, src0_type, _) = quantized_shader_config(dtype);
-    defines.push("DECLARE_BYTE_LOADERS_SRC0".to_string());
-    let src1_type = match rhs_dtype {
-        DType::F32 => "f32",
-        DType::F16 => "f16",
-    };
-    let replacements = vec![
-        ("SRC0_TYPE".to_string(), src0_type.to_string()),
-        ("SRC1_TYPE".to_string(), src1_type.to_string()),
-    ];
-    Some(preprocess(&source, &defines, &replacements, DType::F16))
+pub fn quantized_matmul_shader(dtype: QuantizedDType, rhs_dtype: DType) -> Option<ShaderSource> {
+    cached_shader((57u8, dtype as u8, rhs_dtype as u8), || {
+        let source = get("mul_mat.wgsl")?.source().replace(
+            "#include \"common_decls.tmpl\"",
+            get("common_decls.tmpl")?.source(),
+        );
+        let (mut defines, src0_type, _) = quantized_shader_config(dtype);
+        defines.push("DECLARE_BYTE_LOADERS_SRC0".to_string());
+        let src1_type = match rhs_dtype {
+            DType::F32 => "f32",
+            DType::F16 => "f16",
+        };
+        let replacements = vec![
+            ("SRC0_TYPE".to_string(), src0_type.to_string()),
+            ("SRC1_TYPE".to_string(), src1_type.to_string()),
+            ("DST_TYPE".to_string(), "f32".to_string()),
+        ];
+        Some(preprocess(&source, &defines, &replacements, rhs_dtype))
+    })
 }
 
-pub fn quantized_matvec_shader(dtype: QuantizedDType, rhs_dtype: DType) -> Option<String> {
+pub fn quantized_matvec_shader(dtype: QuantizedDType, rhs_dtype: DType) -> Option<ShaderSource> {
     cached_shader((2u8, dtype as u8, rhs_dtype as u8), || {
         let source = get("mul_mat_vec.wgsl")?.source().replace(
             "#include \"common_decls.tmpl\"",
@@ -1215,11 +1643,14 @@ pub fn quantized_matvec_shader(dtype: QuantizedDType, rhs_dtype: DType) -> Optio
         ];
         defines.push("WG_SIZE".to_string());
         defines.push("OUTPUTS_PER_WG".to_string());
-        Some(preprocess(&source, &defines, &replacements, DType::F16))
+        Some(preprocess(&source, &defines, &replacements, rhs_dtype))
     })
 }
 
-pub fn quantized_matmul_fast_shader(dtype: QuantizedDType, rhs_dtype: DType) -> Option<String> {
+pub fn quantized_matmul_fast_shader(
+    dtype: QuantizedDType,
+    rhs_dtype: DType,
+) -> Option<ShaderSource> {
     cached_shader((3u8, dtype as u8, rhs_dtype as u8), || {
         let source = get("mul_mat_reg_tile.wgsl")?
             .source()
@@ -1278,11 +1709,14 @@ pub fn quantized_matmul_fast_shader(dtype: QuantizedDType, rhs_dtype: DType) -> 
         defines.push("WORKGROUP_SIZE_M".to_string());
         defines.push("WORKGROUP_SIZE_N".to_string());
         defines.push("TILE_K".to_string());
-        Some(preprocess(&source, &defines, &replacements, DType::F16))
+        Some(preprocess(&source, &defines, &replacements, rhs_dtype))
     })
 }
 
-pub fn quantized_get_rows_f32_shader(dtype: QuantizedDType, workgroup_size: u32) -> Option<String> {
+pub fn quantized_get_rows_f32_shader(
+    dtype: QuantizedDType,
+    workgroup_size: u32,
+) -> Option<ShaderSource> {
     cached_shader((20u8, dtype as u8, workgroup_size), || {
         let source = get("get_rows.wgsl")?.source().replace(
             "#include \"common_decls.tmpl\"",
@@ -1296,7 +1730,33 @@ pub fn quantized_get_rows_f32_shader(dtype: QuantizedDType, workgroup_size: u32)
             ("SRC_TYPE".to_string(), src_type.to_string()),
             ("DST_TYPE".to_string(), "f32".to_string()),
         ];
-        Some(preprocess(&source, &defines, &replacements, DType::F16))
+        Some(preprocess(&source, &defines, &replacements, DType::F32))
+    })
+}
+
+/// No-ids block dequantize for quantized weights: one invocation per quantized
+/// block, flat f32 destination. Reuses the `get_rows.wgsl` block decoders with
+/// the `DEQUANTIZE_ONLY` entry point; f16-free (unpack2x16float scales), so it
+/// runs on adapters without `SHADER_F16`.
+pub fn quantized_dequantize_f32_shader(
+    dtype: QuantizedDType,
+    workgroup_size: u32,
+) -> Option<ShaderSource> {
+    cached_shader((75u8, dtype as u8, workgroup_size), || {
+        let source = get("get_rows.wgsl")?.source().replace(
+            "#include \"common_decls.tmpl\"",
+            get("common_decls.tmpl")?.source(),
+        );
+        let (mut defines, src_type, block_size) = quantized_shader_config(dtype);
+        defines.push("DECLARE_BYTE_LOADERS_SRC".to_string());
+        defines.push("DEQUANTIZE_ONLY".to_string());
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            ("BLOCK_SIZE".to_string(), block_size.to_string()),
+            ("SRC_TYPE".to_string(), src_type.to_string()),
+            ("DST_TYPE".to_string(), "f32".to_string()),
+        ];
+        Some(preprocess(&source, &defines, &replacements, DType::F32))
     })
 }
 
@@ -1317,7 +1777,7 @@ fn quantized_mul_mat_id_init_define(dtype: QuantizedDType) -> &'static str {
     }
 }
 
-pub fn quantized_mul_mat_id_gather_shader(workgroup_size: u32) -> Option<String> {
+pub fn quantized_mul_mat_id_gather_shader(workgroup_size: u32) -> Option<ShaderSource> {
     cached_shader((21u8, workgroup_size), || {
         let source = get("mul_mat_id_gather.wgsl")?.source();
         let defines = Vec::new();
@@ -1326,7 +1786,10 @@ pub fn quantized_mul_mat_id_gather_shader(workgroup_size: u32) -> Option<String>
     })
 }
 
-pub fn quantized_mul_mat_id_shader(dtype: QuantizedDType, rhs_dtype: DType) -> Option<String> {
+pub fn quantized_mul_mat_id_shader(
+    dtype: QuantizedDType,
+    rhs_dtype: DType,
+) -> Option<ShaderSource> {
     cached_shader((22u8, dtype as u8, rhs_dtype as u8), || {
         let source = get("mul_mat_id.wgsl")?
             .source()
@@ -1374,137 +1837,149 @@ pub fn quantized_mul_mat_id_shader(dtype: QuantizedDType, rhs_dtype: DType) -> O
             ("WORKGROUP_SIZE_M".to_string(), "8u".to_string()),
             ("WORKGROUP_SIZE_N".to_string(), "8u".to_string()),
         ];
+        Some(preprocess(&source, &defines, &replacements, rhs_dtype))
+    })
+}
+
+pub fn conv2d_f32_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((45u8, workgroup_size), || {
+        let source = get("conv2d.wgsl")?.source().replace(
+            "#include \"common_decls.tmpl\"",
+            get("common_decls.tmpl")?.source(),
+        );
+        let defines = vec![
+            "WEIGHT_F32".to_string(),
+            "INPUT_F32".to_string(),
+            "OUTPUT_F32".to_string(),
+        ];
+        let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        Some(preprocess(&source, &defines, &replacements, DType::F32))
+    })
+}
+
+/// Native F16 conv2d/conv1d (CUDA parity: f16 in, f32 accumulate, f16 out).
+pub fn conv2d_f16_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((46u8, workgroup_size), || {
+        let source = get("conv2d.wgsl")?.source().replace(
+            "#include \"common_decls.tmpl\"",
+            get("common_decls.tmpl")?.source(),
+        );
+        let defines = vec![
+            "WEIGHT_F16".to_string(),
+            "INPUT_F16".to_string(),
+            "OUTPUT_F16".to_string(),
+        ];
+        let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
         Some(preprocess(&source, &defines, &replacements, DType::F16))
     })
 }
 
-pub fn conv2d_f32_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("conv2d.wgsl")?.source().replace(
-        "#include \"common_decls.tmpl\"",
-        get("common_decls.tmpl")?.source(),
-    );
-    let defines = vec![
-        "WEIGHT_F32".to_string(),
-        "INPUT_F32".to_string(),
-        "OUTPUT_F32".to_string(),
-    ];
-    let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
-    Some(preprocess(&source, &defines, &replacements, DType::F32))
-}
-
-/// Native F16 conv2d/conv1d (CUDA parity: f16 in, f32 accumulate, f16 out).
-pub fn conv2d_f16_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("conv2d.wgsl")?.source().replace(
-        "#include \"common_decls.tmpl\"",
-        get("common_decls.tmpl")?.source(),
-    );
-    let defines = vec![
-        "WEIGHT_F16".to_string(),
-        "INPUT_F16".to_string(),
-        "OUTPUT_F16".to_string(),
-    ];
-    let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
-    Some(preprocess(&source, &defines, &replacements, DType::F16))
-}
-
 /// Native BF16 conv2d/conv1d (CUDA parity: bf16 in, f32 accumulate, bf16 out;
 /// packed two-per-u32-word storage with atomic output word merge).
-pub fn conv2d_bf16_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("conv2d.wgsl")?.source().replace(
-        "#include \"common_decls.tmpl\"",
-        get("common_decls.tmpl")?.source(),
-    );
-    let defines = vec![
-        "WEIGHT_BF16".to_string(),
-        "INPUT_BF16".to_string(),
-        "OUTPUT_BF16".to_string(),
-    ];
-    let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
-    // BF16 uses only u32 bit-twiddling, no f16 scalar types: strip the f16
-    // enable so the shader also compiles on adapters without SHADER_F16.
-    Some(preprocess(&source, &defines, &replacements, DType::F32))
+pub fn conv2d_bf16_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((47u8, workgroup_size), || {
+        let source = get("conv2d.wgsl")?.source().replace(
+            "#include \"common_decls.tmpl\"",
+            get("common_decls.tmpl")?.source(),
+        );
+        let defines = vec![
+            "WEIGHT_BF16".to_string(),
+            "INPUT_BF16".to_string(),
+            "OUTPUT_BF16".to_string(),
+        ];
+        let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        // BF16 uses only u32 bit-twiddling, no f16 scalar types: strip the f16
+        // enable so the shader also compiles on adapters without SHADER_F16.
+        Some(preprocess(&source, &defines, &replacements, DType::F32))
+    })
 }
 
-pub fn im2col_f32_shader(workgroup_size: u32) -> Option<String> {
-    let source = get("im2col.wgsl")?.source().replace(
-        "#include \"common_decls.tmpl\"",
-        get("common_decls.tmpl")?.source(),
-    );
-    let defines = vec!["INPUT_F32".to_string(), "OUTPUT_F32".to_string()];
-    let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
-    Some(preprocess(&source, &defines, &replacements, DType::F32))
+pub fn im2col_f32_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((48u8, workgroup_size), || {
+        let source = get("im2col.wgsl")?.source().replace(
+            "#include \"common_decls.tmpl\"",
+            get("common_decls.tmpl")?.source(),
+        );
+        let defines = vec!["INPUT_F32".to_string(), "OUTPUT_F32".to_string()];
+        let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        Some(preprocess(&source, &defines, &replacements, DType::F32))
+    })
 }
 
-fn pool_shader(workgroup_size: u32, avg: bool, dtype: DType) -> Option<String> {
-    let source = get("pool.wgsl")?.source();
-    let mut defines = vec![
-        "WG_SIZE".to_string(),
-        if avg { "POOL_AVG" } else { "POOL_MAX" }.to_string(),
-    ];
-    let mut replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
-    match dtype {
-        DType::F32 => {
-            defines.push("SRC_F32".to_string());
-            defines.push("DST_F32".to_string());
-            replacements.push(("SRC_TYPE".to_string(), "f32".to_string()));
-            replacements.push(("DST_TYPE".to_string(), "f32".to_string()));
+fn pool_shader(workgroup_size: u32, avg: bool, dtype: DType) -> Option<ShaderSource> {
+    cached_shader((49u8, workgroup_size, avg as u8, dtype as u8), || {
+        let source = get("pool.wgsl")?.source();
+        let mut defines = vec![
+            "WG_SIZE".to_string(),
+            if avg { "POOL_AVG" } else { "POOL_MAX" }.to_string(),
+        ];
+        let mut replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        match dtype {
+            DType::F32 => {
+                defines.push("SRC_F32".to_string());
+                defines.push("DST_F32".to_string());
+                replacements.push(("SRC_TYPE".to_string(), "f32".to_string()));
+                replacements.push(("DST_TYPE".to_string(), "f32".to_string()));
+            }
+            DType::F16 => {
+                defines.push("SRC_F16".to_string());
+                defines.push("DST_F16".to_string());
+                replacements.push(("SRC_TYPE".to_string(), "f16".to_string()));
+                replacements.push(("DST_TYPE".to_string(), "f16".to_string()));
+            }
         }
-        DType::F16 => {
-            defines.push("SRC_F16".to_string());
-            defines.push("DST_F16".to_string());
-            replacements.push(("SRC_TYPE".to_string(), "f16".to_string()));
-            replacements.push(("DST_TYPE".to_string(), "f16".to_string()));
-        }
-    }
-    Some(preprocess(source, &defines, &replacements, dtype))
+        Some(preprocess(source, &defines, &replacements, dtype))
+    })
 }
 
 /// BF16 2D pool: tensors are u32 words with two BF16 halves per word; the
 /// shader decodes to f32, reduces there, and CAS-writes the halves back.
-fn pool_bf16_shader(workgroup_size: u32, avg: bool) -> Option<String> {
-    let source = get("pool.wgsl")?.source();
-    let defines = vec![
-        "WG_SIZE".to_string(),
-        if avg { "POOL_AVG" } else { "POOL_MAX" }.to_string(),
-        "SRC_BF16".to_string(),
-        "DST_BF16".to_string(),
-    ];
-    let replacements = vec![
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-        ("SRC_TYPE".to_string(), "u32".to_string()),
-        ("DST_TYPE".to_string(), "u32".to_string()),
-    ];
-    Some(preprocess(source, &defines, &replacements, DType::F32))
+fn pool_bf16_shader(workgroup_size: u32, avg: bool) -> Option<ShaderSource> {
+    cached_shader((50u8, workgroup_size, avg as u8), || {
+        let source = get("pool.wgsl")?.source();
+        let defines = vec![
+            "WG_SIZE".to_string(),
+            if avg { "POOL_AVG" } else { "POOL_MAX" }.to_string(),
+            "SRC_BF16".to_string(),
+            "DST_BF16".to_string(),
+        ];
+        let replacements = vec![
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+            ("SRC_TYPE".to_string(), "u32".to_string()),
+            ("DST_TYPE".to_string(), "u32".to_string()),
+        ];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
 }
 
-pub fn pool_max_f32_shader(workgroup_size: u32) -> Option<String> {
+pub fn pool_max_f32_shader(workgroup_size: u32) -> Option<ShaderSource> {
     pool_shader(workgroup_size, false, DType::F32)
 }
 
-pub fn pool_max_f16_shader(workgroup_size: u32) -> Option<String> {
+pub fn pool_max_f16_shader(workgroup_size: u32) -> Option<ShaderSource> {
     pool_shader(workgroup_size, false, DType::F16)
 }
 
-pub fn pool_max_bf16_shader(workgroup_size: u32) -> Option<String> {
+pub fn pool_max_bf16_shader(workgroup_size: u32) -> Option<ShaderSource> {
     pool_bf16_shader(workgroup_size, false)
 }
 
-pub fn pool_avg_f32_shader(workgroup_size: u32) -> Option<String> {
+pub fn pool_avg_f32_shader(workgroup_size: u32) -> Option<ShaderSource> {
     pool_shader(workgroup_size, true, DType::F32)
 }
 
-pub fn pool_avg_f16_shader(workgroup_size: u32) -> Option<String> {
+pub fn pool_avg_f16_shader(workgroup_size: u32) -> Option<ShaderSource> {
     pool_shader(workgroup_size, true, DType::F16)
 }
 
-pub fn pool_avg_bf16_shader(workgroup_size: u32) -> Option<String> {
+pub fn pool_avg_bf16_shader(workgroup_size: u32) -> Option<ShaderSource> {
     pool_bf16_shader(workgroup_size, true)
 }
 
 /// Native gather conv_transpose2d: one thread per output element, f32
 /// accumulation, native dtype in/out. `dtype` selects SRC/DST types (BF16 is
 /// packed u32 with CAS stores) and whether `enable f16;` survives preprocess.
-fn conv_transpose2d_shader(workgroup_size: u32, dtype: DType) -> Option<String> {
+fn conv_transpose2d_shader(workgroup_size: u32, dtype: DType) -> Option<ShaderSource> {
     let source = get("conv_transpose2d.wgsl")?.source();
     let (src_type, src_define) = match dtype {
         DType::F32 => ("f32", "SRC_F32"),
@@ -1532,15 +2007,15 @@ fn conv_transpose2d_shader(workgroup_size: u32, dtype: DType) -> Option<String> 
     })
 }
 
-pub fn conv_transpose2d_f32_shader(workgroup_size: u32) -> Option<String> {
+pub fn conv_transpose2d_f32_shader(workgroup_size: u32) -> Option<ShaderSource> {
     conv_transpose2d_shader(workgroup_size, DType::F32)
 }
 
-pub fn conv_transpose2d_f16_shader(workgroup_size: u32) -> Option<String> {
+pub fn conv_transpose2d_f16_shader(workgroup_size: u32) -> Option<ShaderSource> {
     conv_transpose2d_shader(workgroup_size, DType::F16)
 }
 
-pub fn conv_transpose2d_bf16_shader(workgroup_size: u32) -> Option<String> {
+pub fn conv_transpose2d_bf16_shader(workgroup_size: u32) -> Option<ShaderSource> {
     let tag = (26u8, workgroup_size);
     cached_shader(tag, || {
         let source = get("conv_transpose2d.wgsl")?.source();
@@ -1565,104 +2040,113 @@ pub fn conv_transpose2d_bf16_shader(workgroup_size: u32) -> Option<String> {
 /// for bf16). `SRC_TYPE` is replaced token-wise and the matching SRC_F32/
 /// SRC_F16/SRC_BF16 `#ifdef` is enabled so the shader's load/store helpers
 /// (and `enable f16` for the F16 variant) are selected consistently.
-fn upsample_shader(mode: &str, src_type: &str, workgroup_size: u32) -> Option<String> {
-    let source = get("upsample.wgsl")?.source();
-    let dtype_def = match src_type {
-        "f32" => "SRC_F32",
-        "f16" => "SRC_F16",
-        _ => "SRC_BF16",
-    };
-    let defines = vec![
-        mode.to_string(),
-        dtype_def.to_string(),
-        "WG_SIZE".to_string(),
-    ];
-    let replacements = vec![
-        ("SRC_TYPE".to_string(), src_type.to_string()),
-        ("WG_SIZE".to_string(), workgroup_size.to_string()),
-    ];
-    let pre_dtype = if src_type == "f16" {
-        DType::F16
-    } else {
-        DType::F32
-    };
-    Some(preprocess(source, &defines, &replacements, pre_dtype))
+fn upsample_shader(mode: &str, src_type: &str, workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((51u8, mode, src_type, workgroup_size), || {
+        let source = get("upsample.wgsl")?.source();
+        let dtype_def = match src_type {
+            "f32" => "SRC_F32",
+            "f16" => "SRC_F16",
+            _ => "SRC_BF16",
+        };
+        let defines = vec![
+            mode.to_string(),
+            dtype_def.to_string(),
+            "WG_SIZE".to_string(),
+        ];
+        let replacements = vec![
+            ("SRC_TYPE".to_string(), src_type.to_string()),
+            ("WG_SIZE".to_string(), workgroup_size.to_string()),
+        ];
+        let pre_dtype = if src_type == "f16" {
+            DType::F16
+        } else {
+            DType::F32
+        };
+        Some(preprocess(source, &defines, &replacements, pre_dtype))
+    })
 }
 
 /// Native nearest1d upsample. `src_type` = "f32" | "f16" | "u32" (bf16 halves).
-pub fn upsample_nearest1d_shader(workgroup_size: u32, src_type: &str) -> Option<String> {
+pub fn upsample_nearest1d_shader(workgroup_size: u32, src_type: &str) -> Option<ShaderSource> {
     upsample_shader("NEAREST1D", src_type, workgroup_size)
 }
 
 /// Native nearest2d upsample. `src_type` = "f32" | "f16" | "u32" (bf16 halves).
-pub fn upsample_nearest2d_shader(workgroup_size: u32, src_type: &str) -> Option<String> {
+pub fn upsample_nearest2d_shader(workgroup_size: u32, src_type: &str) -> Option<ShaderSource> {
     upsample_shader("NEAREST2D", src_type, workgroup_size)
 }
 
 /// Native bilinear2d upsample (per-axis host weights, interpolation in f32).
 /// `src_type` = "f32" | "f16" | "u32" (bf16 halves).
-pub fn upsample_bilinear2d_shader(workgroup_size: u32, src_type: &str) -> Option<String> {
+pub fn upsample_bilinear2d_shader(workgroup_size: u32, src_type: &str) -> Option<ShaderSource> {
     upsample_shader("BILINEAR2D", src_type, workgroup_size)
 }
 
-pub fn fill_inplace_shader(dtype: DType, workgroup_size: u32) -> String {
-    let mut defines = vec![
-        "WG_SIZE".to_string(),
-        "INPLACE".to_string(),
-        UnaryOp::Fill.define().to_string(),
-    ];
-    let mut replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
-    match dtype {
-        DType::F32 => {
-            defines.push("TYPE_F32".to_string());
-            replacements.push(("TYPE".to_string(), "f32".to_string()));
+pub fn fill_inplace_shader(dtype: DType, workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((43u8, dtype as u8, workgroup_size), || {
+        let mut defines = vec![
+            "WG_SIZE".to_string(),
+            "INPLACE".to_string(),
+            UnaryOp::Fill.define().to_string(),
+        ];
+        let mut replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        match dtype {
+            DType::F32 => {
+                defines.push("TYPE_F32".to_string());
+                replacements.push(("TYPE".to_string(), "f32".to_string()));
+            }
+            DType::F16 => {
+                defines.push("TYPE_F16".to_string());
+                replacements.push(("TYPE".to_string(), "f16".to_string()));
+            }
         }
-        DType::F16 => {
-            defines.push("TYPE_F16".to_string());
-            replacements.push(("TYPE".to_string(), "f16".to_string()));
-        }
-    }
-    preprocess(UNARY_WGSL.source(), &defines, &replacements, dtype)
+        Some(preprocess(
+            UNARY_WGSL.source(),
+            &defines,
+            &replacements,
+            dtype,
+        ))
+    })
 }
 
-pub fn quantize_q8_1_shader() -> Option<String> {
-    Some(get("quantize_q8_1.wgsl")?.source().to_string())
+pub fn quantize_q8_1_shader() -> Option<ShaderSource> {
+    get_shader("quantize_q8_1.wgsl")
 }
 
-pub fn quantize_q8_1_roundtrip_shader() -> Option<String> {
-    Some(get("quantize_q8_1_roundtrip.wgsl")?.source().to_string())
+pub fn quantize_q8_1_roundtrip_shader() -> Option<ShaderSource> {
+    get_shader("quantize_q8_1_roundtrip.wgsl")
 }
 
-pub fn quantize_q8_k_roundtrip_shader() -> Option<String> {
-    Some(get("quantize_q8_k_roundtrip.wgsl")?.source().to_string())
+pub fn quantize_q8_k_roundtrip_shader() -> Option<ShaderSource> {
+    get_shader("quantize_q8_k_roundtrip.wgsl")
 }
 
-pub fn quantize_q8_0_shader() -> Option<String> {
-    Some(get("quantize_q8_0.wgsl")?.source().to_string())
+pub fn quantize_q8_0_shader() -> Option<ShaderSource> {
+    get_shader("quantize_q8_0.wgsl")
 }
 
-pub fn quantize_q4_0_shader() -> Option<String> {
-    Some(get("quantize_q4_0.wgsl")?.source().to_string())
+pub fn quantize_q4_0_shader() -> Option<ShaderSource> {
+    get_shader("quantize_q4_0.wgsl")
 }
 
-pub fn quantize_q4_1_shader() -> Option<String> {
-    Some(get("quantize_q4_1.wgsl")?.source().to_string())
+pub fn quantize_q4_1_shader() -> Option<ShaderSource> {
+    get_shader("quantize_q4_1.wgsl")
 }
 
-pub fn quantize_q5_0_shader() -> Option<String> {
-    Some(get("quantize_q5_0.wgsl")?.source().to_string())
+pub fn quantize_q5_0_shader() -> Option<ShaderSource> {
+    get_shader("quantize_q5_0.wgsl")
 }
 
-pub fn quantize_q5_1_shader() -> Option<String> {
-    Some(get("quantize_q5_1.wgsl")?.source().to_string())
+pub fn quantize_q5_1_shader() -> Option<ShaderSource> {
+    get_shader("quantize_q5_1.wgsl")
 }
 
-pub fn dequant_nvfp4_shader() -> Option<String> {
-    Some(get("dequant_nvfp4.wgsl")?.source().to_string())
+pub fn dequant_nvfp4_shader() -> Option<ShaderSource> {
+    get_shader("dequant_nvfp4.wgsl")
 }
 
-pub fn dequant_mxfp4_shader() -> Option<String> {
-    Some(get("dequant_mxfp4.wgsl")?.source().to_string())
+pub fn dequant_mxfp4_shader() -> Option<ShaderSource> {
+    get_shader("dequant_mxfp4.wgsl")
 }
 
 #[derive(Clone, Copy)]
@@ -1819,8 +2303,25 @@ fn replace_token(line: &str, name: &str, value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{shader, BinaryOp, DType, ShaderOp, UnaryOp};
-    type PoolShaderFn = fn(u32) -> Option<String>;
+    use super::{shader, BinaryOp, DType, ShaderOp, ShaderSource, UnaryOp};
+    type PoolShaderFn = fn(u32) -> Option<ShaderSource>;
+
+    #[test]
+    fn cpy_template_has_float_to_int_sat_helpers() {
+        let module = super::get("cpy.wgsl").expect("cpy.wgsl embedded");
+        let src = module.source();
+        assert!(src.contains("fn f32_to_i32_sat"), "missing i32 sat helper");
+        assert!(src.contains("fn f32_to_u32_sat"), "missing u32 sat helper");
+        assert!(
+            src.contains("FLOAT_TO_INT_SAT_I32"),
+            "missing i32 sat conversion branch"
+        );
+        assert!(
+            src.contains("FLOAT_TO_INT_SAT_U32"),
+            "missing u32 sat conversion branch"
+        );
+        assert!(src.contains("fn f32_is_nan"), "missing bitwise NaN guard");
+    }
 
     #[test]
     fn preprocesses_rand_uniform_wgsl() {
@@ -1905,6 +2406,68 @@ mod tests {
         }
     }
 
+    fn assert_no_f16_type_tokens(source: &str, label: &str) {
+        for (idx, line) in source.lines().enumerate() {
+            let code = match line.find("//") {
+                Some(pos) => &line[..pos],
+                None => line,
+            };
+            let mut token = String::new();
+            for ch in code.chars().chain(std::iter::once(' ')) {
+                if ch == '_' || ch.is_ascii_alphanumeric() {
+                    token.push(ch);
+                } else {
+                    assert!(
+                        token != "f16",
+                        "{label}: f16 type token at line {}: {line}",
+                        idx + 1
+                    );
+                    token.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quantized_f32_activation_shaders_have_no_f16() {
+        use super::QuantizedDType::*;
+        for dt in [
+            Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K,
+        ] {
+            let variants: [(&str, Option<ShaderSource>); 6] = [
+                ("matmul", super::quantized_matmul_shader(dt, DType::F32)),
+                ("matvec", super::quantized_matvec_shader(dt, DType::F32)),
+                (
+                    "matmul_fast",
+                    super::quantized_matmul_fast_shader(dt, DType::F32),
+                ),
+                ("get_rows", super::quantized_get_rows_f32_shader(dt, 256)),
+                (
+                    "dequantize",
+                    super::quantized_dequantize_f32_shader(dt, 256),
+                ),
+                (
+                    "mul_mat_id",
+                    super::quantized_mul_mat_id_shader(dt, DType::F32),
+                ),
+            ];
+            for (name, shader) in variants {
+                let source = shader.unwrap_or_else(|| panic!("{name} shader {dt:?} missing"));
+                assert!(
+                    !source.contains("enable f16"),
+                    "{name} {dt:?} must not enable f16 for F32 activations"
+                );
+                assert_no_f16_type_tokens(&source, &format!("{name} {dt:?}"));
+            }
+            let f16_variant =
+                super::quantized_matvec_shader(dt, DType::F16).expect("matvec f16 shader");
+            assert!(
+                f16_variant.contains("enable f16;"),
+                "matvec f16 {dt:?} must keep enable f16"
+            );
+        }
+    }
+
     #[test]
     fn pool_f32_shader_resolves_types() {
         let shaders: &[(PoolShaderFn, &str)] = &[
@@ -1980,7 +2543,7 @@ mod tests {
         for (mode, accessor) in [
             (
                 "NEAREST1D",
-                super::upsample_nearest1d_shader as fn(u32, &str) -> Option<String>,
+                super::upsample_nearest1d_shader as fn(u32, &str) -> Option<ShaderSource>,
             ),
             ("NEAREST2D", super::upsample_nearest2d_shader),
             ("BILINEAR2D", super::upsample_bilinear2d_shader),
@@ -2024,6 +2587,92 @@ mod tests {
                 !bf16s.contains("SRC_TYPE"),
                 "{mode} bf16 must replace SRC_TYPE"
             );
+        }
+    }
+
+    #[test]
+    fn flash_attn_shader_variants_preprocess_cleanly() {
+        use super::{
+            flash_attn_paged_shader, flash_attn_simple_shader, flash_attn_tiled_shader,
+            flash_attn_varlen_shader, FlashAttnDType,
+        };
+        let bare_enable_f16 = |s: &str| s.lines().any(|l| l.trim() == "enable f16;");
+        let kernels: [(&str, fn(FlashAttnDType) -> Option<ShaderSource>); 3] = [
+            ("simple", flash_attn_simple_shader),
+            ("varlen", flash_attn_varlen_shader),
+            ("paged", flash_attn_paged_shader),
+        ];
+        for (label, get) in kernels {
+            for (dtype, kind) in [
+                (FlashAttnDType::F32, 0u8),
+                (FlashAttnDType::F16, 1),
+                (FlashAttnDType::F16Emulated, 2),
+                (FlashAttnDType::BF16, 3),
+            ] {
+                let s = get(dtype).unwrap_or_else(|| panic!("{label} {dtype:?} shader"));
+                assert!(s.contains("fn main"), "{label} {dtype:?}: entry point");
+                assert!(
+                    !s.contains("#include"),
+                    "{label} {dtype:?}: include must be expanded"
+                );
+                assert!(
+                    !s.contains("O_BINDING"),
+                    "{label} {dtype:?}: O_BINDING must be replaced"
+                );
+                assert!(
+                    !s.contains("#ifdef"),
+                    "{label} {dtype:?}: directives must be resolved"
+                );
+                match kind {
+                    0 => {
+                        assert!(s.contains("array<f32>"), "{label} f32 array");
+                        assert!(!bare_enable_f16(&s), "{label} f32 must not keep enable f16");
+                    }
+                    1 => {
+                        assert!(
+                            bare_enable_f16(&s),
+                            "{label} native f16 must keep enable f16"
+                        );
+                        assert!(s.contains("array<f16>"), "{label} native f16 array");
+                    }
+                    2 | 3 => {
+                        assert!(s.contains("array<u32>"), "{label} packed array");
+                        assert!(
+                            s.contains("array<atomic<u32>>"),
+                            "{label} packed output must be atomic"
+                        );
+                        assert!(
+                            !bare_enable_f16(&s),
+                            "{label} packed must not keep enable f16"
+                        );
+                        assert!(
+                            s.contains("atomicCompareExchangeWeak"),
+                            "{label} packed CAS store"
+                        );
+                        assert_no_f16_type_tokens(&s, label);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        for (dim, expected) in [
+            (64u32, "const DIM_MAX: u32 = 64u;"),
+            (128u32, "const DIM_MAX: u32 = 128u;"),
+        ] {
+            for dtype in [
+                FlashAttnDType::F32,
+                FlashAttnDType::F16,
+                FlashAttnDType::F16Emulated,
+                FlashAttnDType::BF16,
+            ] {
+                let s = flash_attn_tiled_shader(dtype, dim).expect("tiled shader");
+                assert!(
+                    s.contains(expected),
+                    "tiled {dtype:?} dim {dim} missing `{expected}`"
+                );
+                assert!(!s.contains("DIM_MAX_VAL"), "DIM_MAX_VAL must be replaced");
+                assert!(!s.contains("#ifdef") && !s.contains("O_BINDING"));
+            }
         }
     }
 }

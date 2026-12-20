@@ -44,8 +44,9 @@ fn multiply_add(src0_idx_base: u32, src1_idx_base: u32, offset: u32) -> f32 {
 #ifdef Q4_1
 fn multiply_add(src0_idx_base: u32, src1_idx_base: u32, offset: u32) -> f32 {
     let block_q4_1 = src0[src0_idx_base + offset];
-    let d = f32(block_q4_1.d);
-    let m = f32(block_q4_1.m);
+    let dm = unpack2x16float(block_q4_1.dm);
+    let d = dm.x;
+    let m = dm.y;
     var sum: f32 = 0.0;
     for (var j: u32 = 0; j < 4; j++) {
         let q_packed = block_q4_1.qs[j];
@@ -89,8 +90,9 @@ fn multiply_add(src0_idx_base: u32, src1_idx_base: u32, offset: u32) -> f32 {
 #ifdef Q5_1
 fn multiply_add(src0_idx_base: u32, src1_idx_base: u32, offset: u32) -> f32 {
     let block_q5_1 = src0[src0_idx_base + offset];
-    let d = f32(block_q5_1.d);
-    let m = f32(block_q5_1.m);
+    let dm = unpack2x16float(block_q5_1.dm);
+    let d = dm.x;
+    let m = dm.y;
     var sum: f32 = 0.0;
     for (var j: u32 = 0; j < 4; j++) {
         let q_packed = block_q5_1.qs[j];
@@ -131,7 +133,7 @@ fn multiply_add(src0_idx_base: u32, src1_idx_base: u32, offset: u32) -> f32 {
 #ifdef Q8_1
 fn multiply_add(src0_idx_base: u32, src1_idx_base: u32, offset: u32) -> f32 {
     let block_q8_1 = src0[src0_idx_base + offset];
-    let d = f32(block_q8_1.d);
+    let d = unpack2x16float(block_q8_1.ds).x;
     var sum: f32 = 0.0;
     for (var j: u32 = 0; j < 8; j++) {
         let q_packed = block_q8_1.qs[j];
@@ -150,8 +152,9 @@ fn multiply_add(src0_idx_base: u32, src1_idx_base: u32, offset: u32) -> f32 {
 // 16 blocks of 16 elements each
 fn multiply_add(src0_idx_base: u32, src1_idx_base: u32, offset: u32) -> f32 {
     let block = src0[src0_idx_base + offset];
-    let d = f32(block.d);
-    let m = f32(block.dmin);
+    let dm = unpack2x16float(block.dm);
+    let d = dm.x;
+    let m = dm.y;
     var sum = 0.0;
     var src1_i = src1_idx_base + offset * 256;
     var is: u32 = 0;
@@ -250,8 +253,9 @@ fn multiply_add(src0_idx_base: u32, src1_idx_base: u32, offset: u32) -> f32 {
 // 8 blocks of 32 elements each
 fn multiply_add(src0_idx_base: u32, src1_idx_base: u32, offset: u32) -> f32 {
     let block = src0[src0_idx_base + offset];
-    let d = f32(block.d);
-    let m = f32(block.dmin);
+    let dm = unpack2x16float(block.dm);
+    let d = dm.x;
+    let m = dm.y;
     var sum = 0.0;
     var src1_i = src1_idx_base + offset * 256;
     var is: u32 = 0;
@@ -279,8 +283,9 @@ fn multiply_add(src0_idx_base: u32, src1_idx_base: u32, offset: u32) -> f32 {
 // 8 blocks of 32 elements each
 fn multiply_add(src0_idx_base: u32, src1_idx_base: u32, offset: u32) -> f32 {
     let block = src0[src0_idx_base + offset];
-    let d = f32(block.d);
-    let m = f32(block.dmin);
+    let dm = unpack2x16float(block.dm);
+    let d = dm.x;
+    let m = dm.y;
     var sum = 0.0;
     var src1_i = src1_idx_base + offset * 256;
     var is: u32 = 0;
@@ -702,7 +707,7 @@ struct MulMatParams {
 
 @group(0) @binding(0) var<storage, read_write> src0: array<SRC0_TYPE>; // M rows, K columns
 @group(0) @binding(1) var<storage, read_write> src1: array<SRC1_TYPE>; // K rows, N columns (transposed)
-@group(0) @binding(2) var<storage, read_write> dst: array<f32>; // M rows, N columns
+@group(0) @binding(2) var<storage, read_write> dst: array<DST_TYPE>; // M rows, N columns
 
 @group(0) @binding(3) var<uniform> params: MulMatParams;
 
@@ -742,5 +747,5 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>,
     for (var i: u32 = 0u; i < params.k/BLOCK_SIZE; i = i + 1u) {
         sum += multiply_add(src0_idx_base, src1_idx_base, i);
     }
-    dst[params.offset_dst + dst3_idx * dst3_stride + dst2_idx * dst2_stride + row * params.m + col] = sum;
+    dst[params.offset_dst + dst3_idx * dst3_stride + dst2_idx * dst2_stride + row * params.m + col] = dst_value(sum);
 }

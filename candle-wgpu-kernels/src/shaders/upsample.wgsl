@@ -35,7 +35,11 @@ enable f16;
 
 #ifdef SRC_BF16
 fn bf16_bits(v: f32) -> u32 {
-    return ((bitcast<u32>(v) + (0x7fffu + ((bitcast<u32>(v) >> 16u) & 1u))) >> 16u) & 0xffffu;
+    let bits = bitcast<u32>(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return (bits >> 16u) | 0x0040u;
+    }
+    return ((bits + (0x7fffu + ((bits >> 16u) & 1u))) >> 16u) & 0xffffu;
 }
 fn bf16_to_f32(word: u32, half: u32) -> f32 {
     let shift = half * 16u;

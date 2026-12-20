@@ -1,4 +1,6 @@
+#ifdef TYPE_F16
 enable f16;
+#endif
 
 #ifdef TYPE_F32
 #define DataType f32
@@ -71,9 +73,13 @@ fn main(
     let b_i = r / params.ne2;
 
     let row_stride = params.ne1 * params.ne0;
-    let src_base = params.offset_src + b_i * params.ne2 * row_stride + h_i * row_stride + t_i * params.ne0;
-    let i_lo = src_base + j;
-    let i_hi = src_base + j + half;
+    let local_base = b_i * params.ne2 * row_stride + h_i * row_stride + t_i * params.ne0;
+    let src_base = params.offset_src + local_base;
+    let dst_base = params.offset_dst + local_base;
+    let i_src_lo = src_base + j;
+    let i_src_hi = src_base + j + half;
+    let i_dst_lo = dst_base + j;
+    let i_dst_hi = dst_base + j + half;
 
     let cs_base = t_i * half + j;
     let cs_idx = select(params.offset_cos + b_i * (params.ne1 * half) + cs_base,
@@ -85,14 +91,14 @@ fn main(
 
     let cosm = cos[cs_idx];
     let sinm = sin[si_idx];
-    let x_lo = src[i_lo];
-    let x_hi = src[i_hi];
+    let x_lo = src[i_src_lo];
+    let x_hi = src[i_src_hi];
 
 #ifdef INPLACE
-    src[i_lo] = x_lo * cosm - x_hi * sinm;
-    src[i_hi] = x_hi * cosm + x_lo * sinm;
+    src[i_src_lo] = x_lo * cosm - x_hi * sinm;
+    src[i_src_hi] = x_hi * cosm + x_lo * sinm;
 #else
-    dst[i_lo] = x_lo * cosm - x_hi * sinm;
-    dst[i_hi] = x_hi * cosm + x_lo * sinm;
+    dst[i_dst_lo] = x_lo * cosm - x_hi * sinm;
+    dst[i_dst_hi] = x_hi * cosm + x_lo * sinm;
 #endif
 }

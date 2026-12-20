@@ -12,8 +12,15 @@
 // accumulate against the shared V tile.
 //
 // Host must dispatch (ceil(seq_q/64), num_heads, batch_size) workgroups and
-// only select this shader when head_dim <= 64 && head_dim_v <= 64 and the
-// adapter allows 16 KiB of workgroup storage (2 x 32x64 f32 tiles).
+// only select this shader when head_dim <= DIM_MAX && head_dim_v <= DIM_MAX
+// and the adapter allows the shared-tile storage (2 x 32 x DIM_MAX f32:
+// 16 KiB for DIM_MAX=64, 32 KiB for DIM_MAX=128). Private arrays are fixed
+// to DIM_MAX and the d loops use a compile-time bound so the per-lane
+// registers stay bounded/unrollable (no runtime-indexed 2 KiB o_acc[512]).
+enable f16;
+
+#include "flash_attn_io.tmpl"
+
 struct Params {
     seq_q: u32,
     seq_kv: u32,
@@ -30,16 +37,12 @@ struct Params {
     has_alibi: u32,
 };
 
-@group(0) @binding(0) var<storage, read> Q: array<f32>;
-@group(0) @binding(1) var<storage, read> K: array<f32>;
-@group(0) @binding(2) var<storage, read> V: array<f32>;
-@group(0) @binding(3) var<storage, read_write> O: array<f32>;
 @group(0) @binding(4) var<uniform> params: Params;
 @group(0) @binding(5) var<storage, read> alibi_slopes: array<f32>;
 
 const Q_WG: u32 = 64u;
 const KV_TILE: u32 = 32u;
-const DIM_MAX: u32 = 64u;
+const DIM_MAX: u32 = DIM_MAX_VAL;
 const NEG_BIG: f32 = -3.0e38;
 
 var<workgroup> k_tile: array<f32, KV_TILE * DIM_MAX>;
@@ -74,8 +77,12 @@ fn main(
     var q_reg = array<f32, DIM_MAX>();
     var o_acc = array<f32, DIM_MAX>();
     if (tile_active) {
-        for (var d: u32 = 0u; d < D; d++) {
-            q_reg[d] = Q[q_base + s * D + d];
+        for (var d: u32 = 0u; d < DIM_MAX; d++) {
+            if (d < D) {
+                q_reg[d] = fa_q(q_base + s * D + d);
+            } else {
+                q_reg[d] = 0.0;
+            }
             o_acc[d] = 0.0;
         }
     }
@@ -85,12 +92,18 @@ fn main(
         let tile_start = tile * KV_TILE;
         let kv_count = min(KV_TILE, params.seq_kv - tile_start);
 
-        // Cooperative K/V tile load into shared memory.
+        // Cooperative K/V tile load into shared memory. K and V may have
+        // different head dims (head_dim vs head_dim_v), so load them
+        // separately with their own row stride.
         for (var off: u32 = lid.x; off < kv_count * D; off += Q_WG) {
             let kv_i = off / D;
             let d_i = off - kv_i * D;
-            k_tile[kv_i * DIM_MAX + d_i] = K[k_base + (tile_start + kv_i) * D + d_i];
-            v_tile[kv_i * DIM_MAX + d_i] = V[v_base + (tile_start + kv_i) * Dv + d_i];
+            k_tile[kv_i * DIM_MAX + d_i] = fa_k(k_base + (tile_start + kv_i) * D + d_i);
+        }
+        for (var off: u32 = lid.x; off < kv_count * Dv; off += Q_WG) {
+            let kv_i = off / Dv;
+            let d_i = off - kv_i * Dv;
+            v_tile[kv_i * DIM_MAX + d_i] = fa_v(v_base + (tile_start + kv_i) * Dv + d_i);
         }
         workgroupBarrier();
 
@@ -110,8 +123,10 @@ fn main(
                 var score: f32 = NEG_BIG;
                 if (!masked) {
                     var dot: f32 = 0.0;
-                    for (var d: u32 = 0u; d < D; d++) {
-                        dot += q_reg[d] * k_tile[j * DIM_MAX + d];
+                    for (var d: u32 = 0u; d < DIM_MAX; d++) {
+                        if (d < D) {
+                            dot += q_reg[d] * k_tile[j * DIM_MAX + d];
+                        }
                     }
                     score = dot * params.scale;
                     if (params.has_alibi != 0u) {
@@ -129,7 +144,7 @@ fn main(
             let m_new = max(m, block_max);
             let correction = exp(m - m_new);
             l *= correction;
-            for (var d: u32 = 0u; d < Dv; d++) {
+            for (var d: u32 = 0u; d < DIM_MAX; d++) {
                 o_acc[d] *= correction;
             }
             m = m_new;
@@ -139,9 +154,15 @@ fn main(
             // contribution vanishes without a branch.
             for (var j: u32 = 0u; j < kv_count; j++) {
                 let w = exp(scores[j] - m_new);
-                if (w > 0.0) {
-                    for (var d: u32 = 0u; d < Dv; d++) {
-                        o_acc[d] += w * v_tile[j * DIM_MAX + d];
+                // Masked scores are NEG_BIG; when every score in the tile is
+                // masked m_new also stays at the -1e30 floor, so w would be
+                // exp(0) = 1. Guard on the score itself so fully masked rows
+                // keep l == 0 and emit zeros instead of averaging V.
+                if (scores[j] > NEG_BIG && w > 0.0) {
+                    for (var d: u32 = 0u; d < DIM_MAX; d++) {
+                        if (d < Dv) {
+                            o_acc[d] += w * v_tile[j * DIM_MAX + d];
+                        }
                     }
                     l += w;
                 }
@@ -151,9 +172,11 @@ fn main(
     }
 
     if (tile_active) {
-        for (var d: u32 = 0u; d < Dv; d++) {
-            let norm = select(0.0, o_acc[d] / l, l > 0.0);
-            O[o_base + s * Dv + d] = norm;
+        for (var d: u32 = 0u; d < DIM_MAX; d++) {
+            if (d < Dv) {
+                let norm = select(0.0, o_acc[d] / l, l > 0.0);
+                fa_store_o(o_base + s * Dv + d, norm);
+            }
         }
     }
 }

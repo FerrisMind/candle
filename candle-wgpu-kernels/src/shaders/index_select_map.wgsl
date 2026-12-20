@@ -38,8 +38,9 @@ const WG_SIZE: u32 = 256u;
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
-    let i = wg.x * WG_SIZE + lid.x;
+    let i = (wg.x + wg.y * num_wg.x) * WG_SIZE + lid.x;
     if (i >= params.count) {
         return;
     }

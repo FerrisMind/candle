@@ -91,7 +91,11 @@ fn load_w(elem: u32) -> f32 {
 var<storage, read_write> dst: array<atomic<u32>>;
 
 fn bf16_bits(v: f32) -> u32 {
-    return ((bitcast<u32>(v) + (0x7fffu + ((bitcast<u32>(v) >> 16u) & 1u))) >> 16u) & 0xffffu;
+    let bits = bitcast<u32>(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return (bits >> 16u) | 0x0040u;
+    }
+    return ((bits + (0x7fffu + ((bits >> 16u) & 1u))) >> 16u) & 0xffffu;
 }
 
 fn store_dst(elem: u32, v: f32) {
@@ -125,8 +129,11 @@ fn store_dst(elem: u32, v: f32) {
 var<uniform> params: Params;
 
 @compute @workgroup_size(WG_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let lin = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let lin = gid.x + gid.y * num_wg.x * WG_SIZE;
     if (lin >= params.ne) {
         return;
     }

@@ -5,6 +5,11 @@
 // Supports different QK and V head dimensions.
 //
 // Each thread processes one Q row across all KV positions.
+// Fallback for head_dim/head_dim_v > 128 (tiled kernel covers <= 128) or
+// adapters without enough workgroup storage for the shared K/V tiles.
+enable f16;
+
+#include "flash_attn_io.tmpl"
 
 struct Params {
     seq_q: u32,
@@ -22,22 +27,22 @@ struct Params {
     has_alibi: u32,
 };
 
-@group(0) @binding(0) var<storage, read> Q: array<f32>;
-@group(0) @binding(1) var<storage, read> K: array<f32>;
-@group(0) @binding(2) var<storage, read> V: array<f32>;
-@group(0) @binding(3) var<storage, read_write> O: array<f32>;
 @group(0) @binding(4) var<uniform> params: Params;
 @group(0) @binding(5) var<storage, read> alibi_slopes: array<f32>;
 
 @compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let linear = gid.x + gid.y * num_wg.x * 256u;
     let total_q_rows = params.batch_size * params.num_heads * params.seq_q;
-    if (gid.x >= total_q_rows) { return; }
+    if (linear >= total_q_rows) { return; }
 
     let D = params.head_dim;
     let Dv = params.head_dim_v;
-    let bh = gid.x / params.seq_q;
-    let s = gid.x % params.seq_q;
+    let bh = linear / params.seq_q;
+    let s = linear % params.seq_q;
     let b = bh / params.num_heads;
     let h_q = bh % params.num_heads;
 
@@ -72,7 +77,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Compute score = dot(Q[s], K[kv]) * scale
         var score: f32 = 0.0;
         for (var d: u32 = 0u; d < D; d++) {
-            score += Q[q_base + s * D + d] * K[k_base + kv * D + d];
+            score += fa_q(q_base + s * D + d) * fa_k(k_base + kv * D + d);
         }
         score *= params.scale;
 
@@ -94,7 +99,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         // Rescale accumulator and add V contribution
         for (var d: u32 = 0u; d < Dv; d++) {
-            o_acc[d] = o_acc[d] * exp_diff + w * V[v_base + kv * Dv + d];
+            o_acc[d] = o_acc[d] * exp_diff + w * fa_v(v_base + kv * Dv + d);
         }
 
         l = l * exp_diff + w;
@@ -104,6 +109,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Normalize and write output
     let inv_l = select(0.0, 1.0 / l, l > 0.0);
     for (var d: u32 = 0u; d < Dv; d++) {
-        O[o_base + s * Dv + d] = o_acc[d] * inv_l;
+        fa_store_o(o_base + s * Dv + d, o_acc[d] * inv_l);
     }
 }

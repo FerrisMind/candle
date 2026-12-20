@@ -21,11 +21,16 @@
 //
 // Each invocation handles one (global q row, q head) pair and runs online
 // softmax over the KV span of the owning sequence (bounded by cu_seq_k).
-// Accumulator and running max/sum are f32 (CUDA flash-attn parity).
+// Accumulator and running max/sum are f32 (CUDA flash-attn parity); Q/K/V
+// loads and O stores are native F16/BF16 (or packed-u16 emulated) via
+// flash_attn_io.tmpl — no F32 materialization/cast on the host.
 //
 // Grid: gid.x = global q row (+params.offset_q for row-chunked dispatch),
 //       gid.y = q head.
 // Workgroup: 256 threads; dispatch (ceil(rows/256), num_heads, 1).
+enable f16;
+
+#include "flash_attn_io.tmpl"
 
 struct Params {
     total_q: u32,
@@ -46,13 +51,9 @@ struct Params {
     _pad1: u32,
 };
 
-@group(0) @binding(0) var<storage, read> Q: array<f32>;
-@group(0) @binding(1) var<storage, read> K: array<f32>;
-@group(0) @binding(2) var<storage, read> V: array<f32>;
 @group(0) @binding(3) var<storage, read> cu_seq_q: array<i32>;
 @group(0) @binding(4) var<storage, read> cu_seq_k: array<i32>;
 @group(0) @binding(5) var<storage, read> block_table: array<i32>;
-@group(0) @binding(6) var<storage, read_write> O: array<f32>;
 @group(0) @binding(7) var<uniform> params: Params;
 
 @compute @workgroup_size(256)
@@ -111,7 +112,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var score: f32 = 0.0;
         let k_off = kv_row * params.num_kv_heads * D + h_kv * D;
         for (var d: u32 = 0u; d < D; d++) {
-            score += Q[q_base + d] * K[k_off + d];
+            score += fa_q(q_base + d) * fa_k(k_off + d);
         }
         score *= params.scale;
 
@@ -121,7 +122,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let v_off = kv_row * params.num_kv_heads * Dv + h_kv * Dv;
         for (var d: u32 = 0u; d < Dv; d++) {
-            o_acc[d] = o_acc[d] * exp_diff + w * V[v_off + d];
+            o_acc[d] = o_acc[d] * exp_diff + w * fa_v(v_off + d);
         }
         l = l * exp_diff + w;
         m = m_new;
@@ -129,6 +130,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let inv_l = select(0.0, 1.0 / l, l > 0.0);
     for (var d: u32 = 0u; d < Dv; d++) {
-        O[o_base + d] = o_acc[d] * inv_l;
+        fa_store_o(o_base + d, o_acc[d] * inv_l);
     }
 }

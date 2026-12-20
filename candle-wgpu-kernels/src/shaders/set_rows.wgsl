@@ -179,14 +179,18 @@ fn atomic_add_f16(f16_elem_idx: u32, value: f16) {
 #endif
 
 @compute @workgroup_size(WG_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= (params.ne3 * params.ne2 * params.n_rows * params.ne0) / VEC_SIZE) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let linear = gid.x + gid.y * num_wg.x * WG_SIZE;
+    if (linear >= (params.ne3 * params.ne2 * params.n_rows * params.ne0) / VEC_SIZE) {
         return;
     }
 
     // getting the row from gid
     let elems_per_row = params.ne0 / VEC_SIZE;
-    var i = gid.x / elems_per_row;
+    var i = linear / elems_per_row;
 
     let i_src3 = i / (params.ne2 * params.n_rows);
 
@@ -217,7 +221,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i_dst_row = params.offset_dst + idx_val * params.stride_dst1 + i_src2 * params.stride_dst2 + i_src3 * params.stride_dst3;
     let i_src_row = params.offset_src + i_src1 * params.stride_src1 + i_src2 * params.stride_src2 + i_src3 * params.stride_src3;
 
-    let col_idx = (gid.x % elems_per_row);
+    let col_idx = (linear % elems_per_row);
 #ifdef ADD
 #ifdef ADD_F16
     atomic_add_f16(i_dst_row/VEC_SIZE + col_idx, f16(src[i_src_row/VEC_SIZE + col_idx]));

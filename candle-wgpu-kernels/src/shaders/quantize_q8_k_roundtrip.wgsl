@@ -1,5 +1,3 @@
-enable f16;
-
 // Reproduce the CPU QMatMul A-side (LHS/activation) quantization contract for
 // the k-quants (Q2_K..Q6_K), whose `GgmlType::VecDotType` is `BlockQ8K`:
 // `from_float` rounds the activation per **256**-element block with the signed
@@ -25,6 +23,9 @@ struct QuantizeParams {
     // Linearizes 2D dispatches above the 65535-per-dimension wgpu limit:
     // block id = wid.x + wid.y * num_wg_x.
     num_wg_x: u32,
+    // Element offset of the source view (contiguous offset views are read
+    // without materializing a copy).
+    offset_src: u32,
 };
 
 @group(0) @binding(0) var<storage, read> src: array<u32>;
@@ -35,11 +36,12 @@ var<workgroup> wg_amax: array<f32, 64>;
 var<workgroup> wg_maxv: array<f32, 64>;
 
 fn load_elem(idx: u32) -> f32 {
+    let sidx = params.offset_src + idx;
     if (params.src_is_f16 == 0u) {
-        return bitcast<f32>(src[idx]);
+        return bitcast<f32>(src[sidx]);
     }
-    let word = src[idx / 2u];
-    let half = idx % 2u;
+    let word = src[sidx / 2u];
+    let half = sidx % 2u;
     return f32(unpack2x16float(word)[half]);
 }
 

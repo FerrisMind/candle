@@ -4,7 +4,11 @@ enable f16;
 // BF16 tensors are stored packed two-per-u32-word (element 2i in the low
 // half, 2i+1 in the high half), same as CpuStorage::BF16 / mul_mat_bf16.
 fn bf16_bits(v: f32) -> u32 {
-    return ((bitcast<u32>(v) + (0x7fffu + ((bitcast<u32>(v) >> 16u) & 1u))) >> 16u) & 0xffffu;
+    let bits = bitcast<u32>(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return (bits >> 16u) | 0x0040u;
+    }
+    return ((bits + (0x7fffu + ((bits >> 16u) & 1u))) >> 16u) & 0xffffu;
 }
 fn bf16_to_f32(word: u32, half: u32) -> f32 {
     let shift = half * 16u;

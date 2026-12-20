@@ -73,8 +73,9 @@ fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
 #ifdef Q4_1
 fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
     let block_q4_1 = src[src_base + offset];
-    let d = f32(block_q4_1.d);
-    let m = f32(block_q4_1.m);
+    let dm = unpack2x16float(block_q4_1.dm);
+    let d = dm.x;
+    let m = dm.y;
     for (var j: u32 = 0; j < 4; j++) {
         let q_packed = block_q4_1.qs[j];
         for (var k: u32 = 0; k < 4; k++) {
@@ -118,8 +119,9 @@ fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
 #ifdef Q5_1
 fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
     let block_q5_1 = src[src_base + offset];
-    let d = f32(block_q5_1.d);
-    let m = f32(block_q5_1.m);
+    let dm = unpack2x16float(block_q5_1.dm);
+    let d = dm.x;
+    let m = dm.y;
     for (var j: u32 = 0; j < 4; j++) {
         let q_packed = block_q5_1.qs[j];
         for (var k: u32 = 0; k < 4; k++) {
@@ -156,7 +158,7 @@ fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
 #ifdef Q8_1
 fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
     let block_q8_1 = src[src_base + offset];
-    let d = f32(block_q8_1.d);
+    let d = unpack2x16float(block_q8_1.ds).x;
     for (var j: u32 = 0u; j < 8u; j++) {
         let q_packed = block_q8_1.qs[j];
         for (var k: u32 = 0u; k < 4u; k++) {
@@ -172,8 +174,9 @@ fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
 #ifdef Q2_K
 fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
     let block = src[src_base + offset];
-    let d = f32(block.d);
-    let m = f32(block.dmin);
+    let dm = unpack2x16float(block.dm);
+    let d = dm.x;
+    let m = dm.y;
     var dst_i = dst_base + offset * 256;
     var is: u32 = 0;
     // 2 halves of the block (128 elements each)
@@ -269,8 +272,9 @@ fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
 // 8 blocks of 32 elements each
 fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
     let block = src[src_base + offset];
-    let d = f32(block.d);
-    let m = f32(block.dmin);
+    let dm = unpack2x16float(block.dm);
+    let d = dm.x;
+    let m = dm.y;
     var dst_i = dst_base + offset * 256;
     var is: u32 = 0;
     // 2 blocks each iteration
@@ -295,8 +299,9 @@ fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
 #ifdef Q5_K
 fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
     let block = src[src_base + offset];
-    let d = f32(block.d);
-    let m = f32(block.dmin);
+    let dm = unpack2x16float(block.dm);
+    let d = dm.x;
+    let m = dm.y;
     var dst_i = dst_base + offset * 256;
     var is: u32 = 0;
     var u: u32 = 1;
@@ -688,6 +693,37 @@ fn copy_elements(src_base: u32, dst_base: u32, offset: u32) {
 }
 #endif
 
+#ifdef DEQUANTIZE_ONLY
+// No-ids block dequantize: one invocation per quantized block, dst is flat f32.
+@group(0) @binding(0)
+var<storage, read_write> src: array<SRC_TYPE>;
+
+@group(0) @binding(1)
+var<storage, read_write> dst: array<DST_TYPE>;
+
+struct DequantParams {
+    ne: u32, // number of quantized blocks
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(2)
+var<uniform> params: DequantParams;
+
+@compute @workgroup_size(WG_SIZE)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let linear = (wid.x + wid.y * num_wg.x) * WG_SIZE + lid.x;
+    if (linear >= params.ne) {
+        return;
+    }
+    copy_elements(0u, 0u, linear);
+}
+#else
 @group(0) @binding(0)
 var<storage, read_write> src: array<SRC_TYPE>;
 
@@ -730,17 +766,21 @@ struct Params {
 var<uniform> params: Params;
 
 @compute @workgroup_size(WG_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let linear = gid.x + gid.y * num_wg.x * WG_SIZE;
 #ifdef FLOAT_PARALLEL
     let blocks_per_row = params.ne0 / BLOCK_SIZE;
     let row_count = params.n_rows * params.ne2 * params.ne3;
 
-    if (gid.x >= blocks_per_row * row_count) {
+    if (linear >= blocks_per_row * row_count) {
         return;
     }
 
-    let block_idx = gid.x % blocks_per_row;
-    var row_idx = gid.x / blocks_per_row;
+    let block_idx = linear % blocks_per_row;
+    var row_idx = linear / blocks_per_row;
     let i_dst3 = row_idx / (params.ne2 * params.n_rows);
 
     row_idx = row_idx % (params.ne2 * params.n_rows);
@@ -760,10 +800,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     copy_elements(i_src_row, i_dst_row, block_idx);
 #else
-    if (gid.x >= params.n_rows * params.ne2 * params.ne3) {
+    if (linear >= params.n_rows * params.ne2 * params.ne3) {
         return;
     }
-    var i = gid.x;
+    var i = linear;
     let i_dst3 = i / (params.ne2 * params.n_rows);
 
     i = i % (params.ne2 * params.n_rows);
@@ -786,3 +826,4 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 #endif
 }
+#endif

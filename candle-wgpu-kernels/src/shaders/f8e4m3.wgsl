@@ -139,8 +139,11 @@ struct Params {
 #ifdef DECODE
 // f8e4m3 -> f32: src is packed u32 (4 bytes per word), dst is f32 bits
 @compute @workgroup_size(WG_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let wi = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let wi = gid.x + gid.y * num_wg.x * WG_SIZE;
     let base = wi * 4u;
     if base >= params.ne { return; }
     let word = src[wi];
@@ -162,8 +165,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 #ifdef ENCODE
 // f32 -> f8e4m3: src is f32 bits (array<u32>), dst is packed u32
 @compute @workgroup_size(WG_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let wi = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let wi = gid.x + gid.y * num_wg.x * WG_SIZE;
     let base = wi * 4u;
     if base >= params.ne { return; }
     var b0 = 0u;

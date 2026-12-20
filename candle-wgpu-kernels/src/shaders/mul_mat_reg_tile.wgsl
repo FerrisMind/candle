@@ -180,48 +180,48 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
     // single row0 check covers the whole vec4.
     if (col0 < params.n && row0 < params.m) {
         let b = (dst_batch_offset + col0 * params.m + row0) / VEC_SIZE;
-        dst[b] = vec4<f32>(acc00, acc10, acc20, acc30);
+        dst[b] = DST_TYPE(dst_value(acc00), dst_value(acc10), dst_value(acc20), dst_value(acc30));
     }
     if (col1 < params.n && row0 < params.m) {
         let b = (dst_batch_offset + col1 * params.m + row0) / VEC_SIZE;
-        dst[b] = vec4<f32>(acc01, acc11, acc21, acc31);
+        dst[b] = DST_TYPE(dst_value(acc01), dst_value(acc11), dst_value(acc21), dst_value(acc31));
     }
     if (col2 < params.n && row0 < params.m) {
         let b = (dst_batch_offset + col2 * params.m + row0) / VEC_SIZE;
-        dst[b] = vec4<f32>(acc02, acc12, acc22, acc32);
+        dst[b] = DST_TYPE(dst_value(acc02), dst_value(acc12), dst_value(acc22), dst_value(acc32));
     }
     if (col3 < params.n && row0 < params.m) {
         let b = (dst_batch_offset + col3 * params.m + row0) / VEC_SIZE;
-        dst[b] = vec4<f32>(acc03, acc13, acc23, acc33);
+        dst[b] = DST_TYPE(dst_value(acc03), dst_value(acc13), dst_value(acc23), dst_value(acc33));
     }
 #else
     if (col0 < params.n) {
         let b = dst_batch_offset + col0 * params.m + row0;
-        if (row0 < params.m) { dst[b] = acc00; }
-        if (row1 < params.m) { dst[b + 1u] = acc10; }
-        if (row2 < params.m) { dst[b + 2u] = acc20; }
-        if (row3 < params.m) { dst[b + 3u] = acc30; }
+        if (row0 < params.m) { dst[b] = dst_value(acc00); }
+        if (row1 < params.m) { dst[b + 1u] = dst_value(acc10); }
+        if (row2 < params.m) { dst[b + 2u] = dst_value(acc20); }
+        if (row3 < params.m) { dst[b + 3u] = dst_value(acc30); }
     }
     if (col1 < params.n) {
         let b = dst_batch_offset + col1 * params.m + row0;
-        if (row0 < params.m) { dst[b] = acc01; }
-        if (row1 < params.m) { dst[b + 1u] = acc11; }
-        if (row2 < params.m) { dst[b + 2u] = acc21; }
-        if (row3 < params.m) { dst[b + 3u] = acc31; }
+        if (row0 < params.m) { dst[b] = dst_value(acc01); }
+        if (row1 < params.m) { dst[b + 1u] = dst_value(acc11); }
+        if (row2 < params.m) { dst[b + 2u] = dst_value(acc21); }
+        if (row3 < params.m) { dst[b + 3u] = dst_value(acc31); }
     }
     if (col2 < params.n) {
         let b = dst_batch_offset + col2 * params.m + row0;
-        if (row0 < params.m) { dst[b] = acc02; }
-        if (row1 < params.m) { dst[b + 1u] = acc12; }
-        if (row2 < params.m) { dst[b + 2u] = acc22; }
-        if (row3 < params.m) { dst[b + 3u] = acc32; }
+        if (row0 < params.m) { dst[b] = dst_value(acc02); }
+        if (row1 < params.m) { dst[b + 1u] = dst_value(acc12); }
+        if (row2 < params.m) { dst[b + 2u] = dst_value(acc22); }
+        if (row3 < params.m) { dst[b + 3u] = dst_value(acc32); }
     }
     if (col3 < params.n) {
         let b = dst_batch_offset + col3 * params.m + row0;
-        if (row0 < params.m) { dst[b] = acc03; }
-        if (row1 < params.m) { dst[b + 1u] = acc13; }
-        if (row2 < params.m) { dst[b + 2u] = acc23; }
-        if (row3 < params.m) { dst[b + 3u] = acc33; }
+        if (row0 < params.m) { dst[b] = dst_value(acc03); }
+        if (row1 < params.m) { dst[b + 1u] = dst_value(acc13); }
+        if (row2 < params.m) { dst[b + 2u] = dst_value(acc23); }
+        if (row3 < params.m) { dst[b + 3u] = dst_value(acc33); }
     }
 #endif
 }
