@@ -1,5 +1,5 @@
-#include "common_decls.tmpl"
 enable f16;
+#include "common_decls.tmpl"
 
 // BF16 tensors are stored packed two-per-u32-word (element 2i in the low
 // half, 2i+1 in the high half), same as CpuStorage::BF16 / mul_mat_bf16.

@@ -2838,6 +2838,73 @@ mod tests {
         }
     }
     #[test]
+    fn conv_shaders_enable_f16_before_global_decls() {
+        // `enable f16;` is a module-level directive and must precede every
+        // global declaration (common_decls.tmpl emits `fn dst_value`). F32 and
+        // packed BF16 variants must strip it for non-SHADER_F16 adapters.
+        let bare_enable_f16 = |s: &str| s.lines().any(|l| l.trim() == "enable f16;");
+        let enable_before_globals = |s: &str| {
+            let enable = s.lines().position(|l| l.trim() == "enable f16;");
+            let global = s.lines().position(|l| {
+                let t = l.trim();
+                t.starts_with("fn ")
+                    || t.starts_with("struct ")
+                    || t.starts_with("var")
+                    || t.starts_with('@')
+            });
+            matches!((enable, global), (Some(e), Some(g)) if e < g)
+        };
+        let conv2d_f16 = super::conv2d_f16_shader(256).expect("conv2d f16");
+        assert!(
+            enable_before_globals(&conv2d_f16),
+            "conv2d f16 enable order"
+        );
+        assert!(conv2d_f16.contains("array<f16>"));
+        for (label, s) in [
+            (
+                "conv2d f32",
+                super::conv2d_f32_shader(256).expect("conv2d f32"),
+            ),
+            (
+                "conv2d bf16",
+                super::conv2d_bf16_shader(256).expect("conv2d bf16"),
+            ),
+        ] {
+            assert!(!bare_enable_f16(&s), "{label} must not keep enable f16");
+            assert!(
+                !s.lines().any(|l| l.trim_start().starts_with('#')),
+                "{label} must resolve directives"
+            );
+        }
+        let ct2d_f16 = super::conv_transpose2d_f16_shader(256).expect("ct2d f16");
+        assert!(
+            enable_before_globals(&ct2d_f16),
+            "conv_transpose2d f16 enable order"
+        );
+        for (label, s) in [
+            (
+                "conv_transpose2d f32",
+                super::conv_transpose2d_f32_shader(256).expect("ct2d f32"),
+            ),
+            (
+                "conv_transpose2d bf16",
+                super::conv_transpose2d_bf16_shader(256).expect("ct2d bf16"),
+            ),
+        ] {
+            assert!(!bare_enable_f16(&s), "{label} must not keep enable f16");
+            assert!(
+                !s.lines().any(|l| l.trim_start().starts_with('#')),
+                "{label} must resolve directives"
+            );
+        }
+        let bilinear_bf16 = super::upsample_bilinear2d_shader(256, "u32").expect("bilinear bf16");
+        assert!(!bare_enable_f16(&bilinear_bf16));
+        assert!(
+            bilinear_bf16.contains("(v10 - v00) * ww"),
+            "bilinear bf16 must use nested f32 lerp"
+        );
+    }
+    #[test]
     fn upsample_shaders_preprocess_modes_and_types() {
         // Distinguish the actual `enable f16;` directive from the header comment
         // mentioning it (comments are not stripped by preprocess).

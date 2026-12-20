@@ -160,9 +160,12 @@ fn main(
     let v10 = load_src(idx10);
     let v01 = load_src(idx01);
     let v11 = load_src(idx11);
-    let v_top = v00 * (1.0 - ww) + v10 * ww;
-    let v_bottom = v01 * (1.0 - ww) + v11 * ww;
-    let value = v_top * (1.0 - wh) + v_bottom * wh;
+    // Nested f32 lerp (width first, then height) matches the F32 hub's matmul
+    // order and rounds each stage in f32, avoiding the 1-ulp BF16/F16 boundary
+    // flips caused by expanding v*(1-w) + v*w around exact ties.
+    let v_top = v00 + (v10 - v00) * ww;
+    let v_bottom = v01 + (v11 - v01) * ww;
+    let value = v_top + (v_bottom - v_top) * wh;
     store_dst(params.offset_dst + i, value);
 #endif
 }

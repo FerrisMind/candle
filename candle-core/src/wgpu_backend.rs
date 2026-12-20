@@ -22054,6 +22054,7 @@ mod wgpu_upsample_tests {
                 ((4, 4, 2, 2, false), "down"),
                 ((2, 2, 4, 4, true), "align"),
                 ((3, 3, 7, 7, false), "odd"),
+                ((3, 3, 5, 7, true), "odd_align"),
             ] {
                 let ((in_h, in_w, out_h, out_w, align), label) = args;
                 let src = gen(&[1, 2, in_h, in_w], 0.7);
