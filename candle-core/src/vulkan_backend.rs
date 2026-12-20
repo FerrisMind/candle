@@ -18359,7 +18359,7 @@ mod tests {
     fn vulkan_index_add_offset_views_match_cpu() -> Result<()> {
         let device = VulkanDevice::new(0)?;
         let dtypes = [DType::F32, DType::F16, DType::BF16];
-        // fixcheck index_add_offset repro:
+        // Regression: index_add_offset on an offset view.
         // t.reshape(20).narrow(0,3,6).reshape(2,3).index_add(ids, src, 1)
         for dtype in dtypes {
             let base_vals: Vec<f32> = (0..20).map(|i| i as f32).collect();
@@ -18642,7 +18642,7 @@ mod tests {
         for dtype in [DType::F32, DType::F16, DType::BF16] {
             let tol = if dtype == DType::F32 { 1e-5 } else { 2e-2 };
             let dtn = format!("{dtype:?}");
-            // fixcheck repro through the Tensor API.
+            // Regression: scatter through the Tensor API.
             let base_vals: Vec<f32> = (0..20).map(|i| i as f32).collect();
             let base_cpu = crate::Tensor::from_vec(base_vals.clone(), 20, &cpu)?.to_dtype(dtype)?;
             let view_cpu = base_cpu
