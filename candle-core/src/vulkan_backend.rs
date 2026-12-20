@@ -123,7 +123,12 @@ fn vulkan_unaligned_f32_coopmat_enabled() -> bool {
 fn vulkan_q8_coopmat_mode() -> Option<&'static str> {
     static MODE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        match std::env::var("CANDLE_VK_Q8_COOPMAT").ok()?.trim().to_ascii_lowercase().as_str() {
+        match std::env::var("CANDLE_VK_Q8_COOPMAT")
+            .ok()?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "1" | "true" | "f16" => Some("auto"),
             // An explicit off value overrides the CANDLE_VK_FAST umbrella.
             // "int8" is gone (see above) and also counts as off.
@@ -1166,10 +1171,6 @@ struct VulkanPendingSubmission {
     /// Batch sequence number (per queue). Retirement advances the queue's
     /// `retired_*_batch_seq`, which unblocks deferred frees.
     seq: u64,
-    dispatch_count: u32,
-    copy_count: u32,
-    transfer_bytes: usize,
-    compute_bytes: usize,
     retained_buffers: Vec<Arc<VulkanBuffer>>,
     /// Pipelines referenced by this submission's command buffer, kept alive
     /// until retirement so cache eviction cannot destroy an in-flight pipeline.
@@ -1723,7 +1724,10 @@ fn readback_trace_enabled() -> bool {
 /// origin is process-global so timestamps stored by different devices compare.
 fn vulkan_pool_clock_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }
 
 /// `(pending_peak, deferred_peak_entries, deferred_peak_bytes, pool_peak_bytes)`.
@@ -1745,7 +1749,8 @@ pub fn vulkan_deferred_total_bytes() -> u64 {
     DEFERRED_TOTAL.load(Ordering::Relaxed) as u64
 }
 
-pub fn vulkan_flush_reason_report() -> Option<Vec<(&'static str, u64)>> {    if !VULKAN_CPU_PROFILE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+pub fn vulkan_flush_reason_report() -> Option<Vec<(&'static str, u64)>> {
+    if !VULKAN_CPU_PROFILE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
     let map = FLUSH_REASONS.lock().ok()?;
@@ -3140,12 +3145,7 @@ pub fn triplane_sample(
     {
         crate::bail!("triplane_sample: all tensors must be on the same Vulkan device");
     }
-    for (name, tensor) in [
-        ("xy", xy),
-        ("xz", xz),
-        ("yz", yz),
-        ("positions", positions),
-    ] {
+    for (name, tensor) in [("xy", xy), ("xz", xz), ("yz", yz), ("positions", positions)] {
         if tensor.dtype() != DType::F32 {
             crate::bail!(
                 "triplane_sample: {name} must be F32, got {:?}",
@@ -3201,17 +3201,15 @@ pub fn triplane_sample(
     let pos_extent: u32 = n
         .checked_mul(3)
         .and_then(|extent| u32::try_from(extent).ok())
-        .ok_or_else(|| Error::Msg("triplane_sample: positions element count exceeds u32".into()).bt())?;
+        .ok_or_else(|| {
+            Error::Msg("triplane_sample: positions element count exceeds u32".into()).bt()
+        })?;
 
     let xy_offset: u32 = xy.layout().start_offset().try_into()?;
     let xz_offset: u32 = xz.layout().start_offset().try_into()?;
     let yz_offset: u32 = yz.layout().start_offset().try_into()?;
     let pos_offset: u32 = positions.layout().start_offset().try_into()?;
-    for (name, offset) in [
-        ("xy", xy_offset),
-        ("xz", xz_offset),
-        ("yz", yz_offset),
-    ] {
+    for (name, offset) in [("xy", xy_offset), ("xz", xz_offset), ("yz", yz_offset)] {
         if offset as u64 + plane_extent as u64 > u32::MAX as u64 {
             crate::bail!(
                 "triplane_sample: {name} offset {offset} + extent {plane_extent} exceeds u32"
@@ -3613,10 +3611,6 @@ impl VulkanDevice {
         })
     }
 
-    /// Whether each queue submission waits on the previous submission's
-    /// binary semaphore. Enabled by default so the recycle pool's ordering is
-    /// explicit on the GPU timeline; `CANDLE_VK_SUBMIT_SEMAPHORES=0` disables
-    /// it (same-queue submissions are already ordered by Vulkan).
     /// Whether a dedicated transfer-only queue family is used for large
     /// copies. Enabled when the driver exposes one; `CANDLE_VK_TRANSFER_QUEUE=0`
     /// keeps every copy on the compute queue, which removes the cross-queue
@@ -4007,11 +4001,7 @@ impl VulkanDevice {
         if fences.is_empty() {
             return Ok(());
         }
-        let result = unsafe {
-            self.inner
-                .device
-                .wait_for_fences(fences, wait_all, timeout)
-        };
+        let result = unsafe { self.inner.device.wait_for_fences(fences, wait_all, timeout) };
         match result {
             Ok(()) => return Ok(()),
             Err(err) if Self::retryable_submit_result(err) && fences.len() > 1 => {
@@ -4329,8 +4319,9 @@ impl VulkanDevice {
             return Err(Error::wrap(err));
         }
         // The query pool is shared by all compute batches in flight; resetting
-        // the whole pool at batch start keeps each batch's timestamps confined
-        // to query indices [0, 2*dispatch_count).
+        // only this batch's slot range at batch start keeps each batch's
+        // timestamps confined to its own query indices
+        // [slot * GPU_PROFILE_QUERIES_PER_BATCH, +2*dispatch_count).
         let mut profile_slot = 0;
         if queue_kind == SubmissionQueueKind::Compute {
             if let Some(profiler) = &self.inner.gpu_profile {
@@ -4352,16 +4343,18 @@ impl VulkanDevice {
             resources,
             queue_kind,
             seq: match queue_kind {
-                SubmissionQueueKind::Compute => self
-                    .inner
-                    .next_compute_batch_seq
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1,
-                SubmissionQueueKind::Transfer => self
-                    .inner
-                    .next_transfer_batch_seq
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1,
+                SubmissionQueueKind::Compute => {
+                    self.inner
+                        .next_compute_batch_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1
+                }
+                SubmissionQueueKind::Transfer => {
+                    self.inner
+                        .next_transfer_batch_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1
+                }
             },
             dispatch_count: 0,
             copy_count: 0,
@@ -4460,9 +4453,6 @@ impl VulkanDevice {
         }
     }
 
-    /// Bytes this submission holds that no other owner (live tensor, weight,
-    /// or another pending submission) still references. Retiring this fence
-    /// can free them; duplicates and shared buffers cannot be credited twice.
     /// Bytes a dispatch adds to the active batch's resident set. Only buffers
     /// allocated while the batch has been open count; pre-loaded weights are
     /// already resident and must not close the batch. Bindings the batch
@@ -4496,25 +4486,32 @@ impl VulkanDevice {
         })
     }
 
+    /// Bytes this submission holds that no other owner (live tensor, weight,
+    /// or another pending submission) still references. Retiring this fence
+    /// can free them; duplicates and shared buffers cannot be credited twice.
     fn reclaimable_retained_bytes(retained: &[Arc<VulkanBuffer>]) -> u64 {
         if retained.is_empty() {
             return 0;
         }
-        let mut occurrences: HashMap<vk::Buffer, usize> = HashMap::default();
+        // Retained sets are small (one submission's buffers); a stack-backed
+        // SmallVec with a linear dedup avoids two HashMaps per retired
+        // submission.
+        let mut unique: SmallVec<[(&Arc<VulkanBuffer>, usize); 16]> = SmallVec::new();
         for buffer in retained {
-            *occurrences.entry(buffer.buffer).or_insert(0) += 1;
-        }
-        let mut counted: HashMap<vk::Buffer, ()> = HashMap::default();
-        let mut bytes = 0u64;
-        for buffer in retained {
-            if counted.insert(buffer.buffer, ()).is_some() {
-                continue;
-            }
-            if Arc::strong_count(buffer) == occurrences[&buffer.buffer] {
-                bytes += buffer.size as u64;
+            if let Some((_, count)) = unique
+                .iter_mut()
+                .find(|(seen, _)| seen.buffer == buffer.buffer)
+            {
+                *count += 1;
+            } else {
+                unique.push((buffer, 1));
             }
         }
-        bytes
+        unique
+            .iter()
+            .filter(|(buffer, count)| Arc::strong_count(*buffer) == *count)
+            .map(|(buffer, _)| buffer.size as u64)
+            .sum()
     }
 
     fn flush_active_batch(
@@ -4749,10 +4746,6 @@ impl VulkanDevice {
                 resources: batch.resources,
                 queue_kind: batch.queue_kind,
                 seq: batch.seq,
-                dispatch_count: batch.dispatch_count,
-                copy_count: batch.copy_count,
-                transfer_bytes: batch.transfer_bytes,
-                compute_bytes: batch.compute_bytes,
                 retained_buffers: retained_strong,
                 retained_pipelines: std::mem::take(&mut batch.retained_pipelines),
                 wait_semaphore,
@@ -4963,9 +4956,7 @@ impl VulkanDevice {
         // reload: a submission pushed by another recording thread after our
         // scan must leave `transfer_deps_seen` behind so the next call drains
         // it instead of being skipped.
-        self.inner
-            .transfer_deps_seen
-            .store(seq, Ordering::Relaxed);
+        self.inner.transfer_deps_seen.store(seq, Ordering::Relaxed);
         Ok(())
     }
 
@@ -6140,7 +6131,9 @@ impl VulkanDevice {
                     .lock()
                     .map_err(|e| Error::wrap(e.to_string()))?
                     .iter()
-                    .map(|submission| Self::reclaimable_retained_bytes(&submission.retained_buffers))
+                    .map(|submission| {
+                        Self::reclaimable_retained_bytes(&submission.retained_buffers)
+                    })
                     .sum::<u64>()
             });
             if in_flight <= budget {
@@ -6693,7 +6686,10 @@ impl VulkanDevice {
             return Ok(());
         }
         let staging = cpu_phase!("upload_staging", self.create_upload_staging_buffer(len))?;
-        cpu_phase!("upload_map", self.map_write_host_buffer(staging.as_ref(), bytes))?;
+        cpu_phase!(
+            "upload_map",
+            self.map_write_host_buffer(staging.as_ref(), bytes)
+        )?;
         cpu_phase!(
             "upload_copy",
             self.submit_copy_and_track(&staging, buffer, len, true)
@@ -10978,21 +10974,16 @@ impl VulkanStorage {
             VulkanBinding::Storage(&dst.buffer),
         ];
         let spirv_name = match vulkan_softmax_variant() {
-            "shared"
-                if dims[0] <= 1088 && vulkan_spirv_exists("soft_max_f32_shared_small") =>
-            {
+            "shared" if dims[0] <= 1088 && vulkan_spirv_exists("soft_max_f32_shared_small") => {
                 "soft_max_f32_shared_small"
             }
-            "shared"
-                if dims[0] <= 3072 && vulkan_spirv_exists("soft_max_f32_shared") =>
-            {
+            "shared" if dims[0] <= 3072 && vulkan_spirv_exists("soft_max_f32_shared") => {
                 "soft_max_f32_shared"
             }
             _ => "soft_max_f32",
         };
-        let spirv = candle_vulkan_kernels::spirv(spirv_name).ok_or_else(|| {
-            Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt()
-        })?;
+        let spirv = candle_vulkan_kernels::spirv(spirv_name)
+            .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
         self.device.run_compute_specialized(
             spirv,
             &bindings,
@@ -14293,13 +14284,8 @@ impl VulkanStorage {
             while start < input_m {
                 let len = (input_m - start).min(VULKAN_MUL_MAT_VEC_MAX_COLS);
                 let chunk_layout = layout.narrow(0, start, len)?;
-                let (chunk_dst, _) = self.quantized_matvec(
-                    qdtype,
-                    qshape,
-                    storage,
-                    &chunk_layout,
-                    force_q8_1_rhs,
-                )?;
+                let (chunk_dst, _) =
+                    self.quantized_matvec(qdtype, qshape, storage, &chunk_layout, force_q8_1_rhs)?;
                 let chunk_dst_layout = Layout::contiguous(Shape::from((len, n)));
                 chunk_dst.copy_strided_src(&mut dst, start * n, &chunk_dst_layout)?;
                 start += len;
@@ -15253,10 +15239,6 @@ impl Drop for VulkanInner {
                                         resources: batch.resources,
                                         queue_kind: batch.queue_kind,
                                         seq: batch.seq,
-                                        dispatch_count: batch.dispatch_count,
-                                        copy_count: batch.copy_count,
-                                        transfer_bytes: batch.transfer_bytes,
-                                        compute_bytes: batch.compute_bytes,
                                         retained_buffers: retained_strong,
                                         retained_pipelines: std::mem::take(
                                             &mut batch.retained_pipelines,
@@ -15302,12 +15284,22 @@ impl Drop for VulkanInner {
                     destroy_submission_resources(submission.resources);
                 }
             }
-            if let Ok(mut last) = self.submit_sync.last_signal.lock() {
+            {
+                let mut last = self
+                    .submit_sync
+                    .last_signal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if let Some(semaphore) = last.take() {
                     self.device.destroy_semaphore(semaphore, None);
                 }
             }
-            if let Ok(mut free) = self.submit_sync.free.lock() {
+            {
+                let mut free = self
+                    .submit_sync
+                    .free
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 for semaphore in free.drain(..) {
                     self.device.destroy_semaphore(semaphore, None);
                 }
@@ -16617,26 +16609,26 @@ impl BackendDevice for VulkanDevice {
             None
         } else {
             queue_families
-            .iter()
-            .enumerate()
-            .find_map(|(index, props)| {
-                let flags = props.queue_flags;
-                (flags.contains(vk::QueueFlags::TRANSFER)
-                    && !flags.contains(vk::QueueFlags::COMPUTE)
-                    && !flags.contains(vk::QueueFlags::GRAPHICS))
-                .then_some(index as u32)
-            })
-            .or_else(|| {
-                queue_families
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, props)| {
-                        (props.queue_flags.contains(vk::QueueFlags::TRANSFER)
-                            && index as u32 != queue_family_index)
-                            .then_some(index as u32)
-                    })
-            })
-            .filter(|idx| *idx != queue_family_index)
+                .iter()
+                .enumerate()
+                .find_map(|(index, props)| {
+                    let flags = props.queue_flags;
+                    (flags.contains(vk::QueueFlags::TRANSFER)
+                        && !flags.contains(vk::QueueFlags::COMPUTE)
+                        && !flags.contains(vk::QueueFlags::GRAPHICS))
+                    .then_some(index as u32)
+                })
+                .or_else(|| {
+                    queue_families
+                        .iter()
+                        .enumerate()
+                        .find_map(|(index, props)| {
+                            (props.queue_flags.contains(vk::QueueFlags::TRANSFER)
+                                && index as u32 != queue_family_index)
+                                .then_some(index as u32)
+                        })
+                })
+                .filter(|idx| *idx != queue_family_index)
         };
         let robust_buffer_access = physical_features2.features.robust_buffer_access == vk::TRUE;
         let shader_int64 = physical_features2.features.shader_int64 == vk::TRUE;
@@ -20147,7 +20139,16 @@ mod tests {
             rx.try_recv().is_err(),
             "worker acquired with one depth held"
         );
-        assert_eq!(lock.waiter_count(), 1, "worker should still be parked");
+        // A spurious condvar wake can transiently observe zero waiters before
+        // the worker re-parks; wait briefly for it to be parked again.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while lock.waiter_count() != 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker should still be parked"
+            );
+            std::thread::yield_now();
+        }
         drop(outer);
         rx.recv_timeout(std::time::Duration::from_secs(5))
             .expect("worker did not acquire the lock after the last guard dropped");
