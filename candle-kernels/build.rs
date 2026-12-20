@@ -53,12 +53,19 @@ fn main() -> Result<()> {
 
     // Disable bf16 WMMA kernels on GPUs older than sm_80 (Ampere).
     // bf16 WMMA fragments require compute capability >= 8.0.
-    let compute_cap = cudaforge::detect_compute_cap()
-        .map(|arch| arch.base())
-        .unwrap_or(80);
+    let compute_arch = cudaforge::detect_compute_cap().unwrap_or_else(|_| cudaforge::GpuArch::new(80));
+    let compute_cap = compute_arch.base();
     if compute_cap < 80 {
         moe_builder = moe_builder.arg("-DNO_BF16_KERNEL");
     }
+    // Also embed PTX for the same virtual architecture. The cubin only runs on
+    // devices with the same major version and an equal or newer minor version,
+    // while PTX is JIT-compiled by the driver on any newer architecture. This
+    // keeps a release binary built for sm_80 usable on sm_86/sm_89 (cubin) and
+    // sm_90+/sm_120 (PTX JIT) without rebuilding.
+    let nvcc_arch = compute_arch.to_nvcc_arch();
+    let ptx_arch = nvcc_arch.replacen("sm_", "compute_", 1);
+    moe_builder = moe_builder.arg(&format!("-gencode=arch={ptx_arch},code={ptx_arch}"));
 
     let mut is_target_msvc = false;
     if let Ok(target) = std::env::var("TARGET") {
