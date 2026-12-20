@@ -12,19 +12,95 @@ const WG_SIZE: u32 = 256;
 /// wgpu validates dispatch dims <= 65535 even when the adapter reports 65536.
 const WGPU_DISPATCH_WG_CAP: u32 = 65535;
 
-/// Budget (bytes) of retained in-flight submission buffers before
-/// `flush_active_batch` drains the queue. The 32-submission count cap alone
-/// lets 10+ GiB of chunky attention-score buffers (325-604 MB each) pile up
-/// and exhaust a 12 GiB card. 512 MiB matches the measured-optimal vulkan
-/// value on the same WDDM system. Override via `CANDLE_WGPU_INFLIGHT_MAX_BYTES`.
-fn wgpu_inflight_byte_budget() -> u64 {
-    static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("CANDLE_WGPU_INFLIGHT_MAX_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(512 * 1024 * 1024)
-    })
+const WGPU_MIB: u64 = 1024 * 1024;
+const WGPU_GIB: u64 = 1024 * WGPU_MIB;
+
+fn wgpu_env_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok())
+}
+
+/// Heuristic VRAM estimate from wgpu adapter limits.
+///
+/// wgpu exposes no direct VRAM size (`AdapterInfo` has no memory field).
+/// `max_buffer_size` is a driver capability that tracks the GPU class in
+/// practice: Vulkan AMD reports `maxMemoryAllocationSize` (RX 570: 2 GiB ->
+/// 8 GiB estimate) while NVIDIA reports a huge cap (RTX 3060: 1 TiB -> 12 GiB
+/// cap); WebGPU/D3D12 report smaller values -> 2 GiB floor (conservative
+/// small-device budgets). Override with `CANDLE_WGPU_VRAM_HINT_BYTES`.
+fn wgpu_vram_hint_bytes(limits: &wgpu::Limits) -> u64 {
+    if let Some(v) = wgpu_env_u64("CANDLE_WGPU_VRAM_HINT_BYTES") {
+        return v.max(1);
+    }
+    limits
+        .max_buffer_size
+        .saturating_mul(4)
+        .clamp(2 * WGPU_GIB, 12 * WGPU_GIB)
+}
+
+/// Retention budgets scaled to the adapter's VRAM class.
+///
+/// The old fixed caps (512 MiB in-flight + 512 MiB recycle pool + 512 MiB
+/// recycle backlog + 32-entry hot rings = ~1.7 GiB) were sized for a 12 GiB
+/// card and are too much idle retention on an 8 GiB card or an iGPU. Defaults
+/// for a VRAM hint V (each overridable by env; overrides win):
+/// - in-flight retained buffers: `min(512 MiB, V / 20)` — `CANDLE_WGPU_INFLIGHT_MAX_BYTES`
+/// - free size-class recycle pool: `min(512 MiB, V / 20)` — `CANDLE_WGPU_POOL_MAX_BYTES`
+/// - pending recycle backlog: `min(512 MiB, V / 20)` — `CANDLE_WGPU_BACKLOG_MAX_BYTES`
+/// - hot-ring entries per size class: `clamp(32 * V / 12 GiB, 8, 32)` — `CANDLE_WGPU_HOT_RING_MAX`
+///
+/// Large-GPU defaults (V >= 12 GiB) are unchanged from the fixed values. wasm32
+/// keeps the fixed 512 MiB / 512 MiB / 512 MiB / 32 defaults (WebGPU reports no
+/// useful `max_buffer_size`).
+#[derive(Clone, Copy, Debug)]
+struct WgpuMemoryBudgets {
+    vram_hint_bytes: u64,
+    inflight_max_bytes: u64,
+    pool_max_bytes: usize,
+    backlog_max_bytes: usize,
+    hot_ring_max: usize,
+}
+
+impl WgpuMemoryBudgets {
+    fn for_limits(limits: &wgpu::Limits) -> Self {
+        let vram_hint_bytes = wgpu_vram_hint_bytes(limits);
+        #[cfg(target_arch = "wasm32")]
+        let (def_inflight, def_pool, def_backlog, def_hot) =
+            (512 * WGPU_MIB, 512 * WGPU_MIB, 512 * WGPU_MIB, 32usize);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (def_inflight, def_pool, def_backlog, def_hot) = (
+            (vram_hint_bytes / 20).min(512 * WGPU_MIB),
+            (vram_hint_bytes / 20).min(512 * WGPU_MIB),
+            (vram_hint_bytes / 20).min(512 * WGPU_MIB),
+            (((32 * vram_hint_bytes) / (12 * WGPU_GIB)).clamp(8, 32)) as usize,
+        );
+        let inflight_max_bytes =
+            wgpu_env_u64("CANDLE_WGPU_INFLIGHT_MAX_BYTES").unwrap_or(def_inflight);
+        let pool_max_bytes =
+            wgpu_env_u64("CANDLE_WGPU_POOL_MAX_BYTES").unwrap_or(def_pool) as usize;
+        let backlog_max_bytes =
+            wgpu_env_u64("CANDLE_WGPU_BACKLOG_MAX_BYTES").unwrap_or(def_backlog) as usize;
+        let hot_ring_max =
+            wgpu_env_u64("CANDLE_WGPU_HOT_RING_MAX").unwrap_or(def_hot as u64) as usize;
+        Self {
+            vram_hint_bytes,
+            inflight_max_bytes,
+            pool_max_bytes,
+            backlog_max_bytes,
+            hot_ring_max,
+        }
+    }
+
+    fn summary(&self) -> String {
+        let mib = |bytes: u64| bytes as f64 / WGPU_MIB as f64;
+        format!(
+            "vram_hint={:.0}MiB inflight_max={:.1}MiB pool_max={:.1}MiB backlog_max={:.1}MiB hot_ring_max={}",
+            mib(self.vram_hint_bytes),
+            mib(self.inflight_max_bytes),
+            mib(self.pool_max_bytes as u64),
+            mib(self.backlog_max_bytes as u64),
+            self.hot_ring_max,
+        )
+    }
 }
 
 fn wgpu_no_pressure() -> bool {
@@ -790,6 +866,8 @@ struct WgpuInner {
     /// Cached `CANDLE_WGPU_COOP_MATMUL` (default false — f16 MMA breaks the
     /// DType::F32 accuracy contract; opt in explicitly).
     coop_matmul_enabled: bool,
+    /// VRAM-scaled retention budgets (computed once from adapter limits).
+    mem_budgets: WgpuMemoryBudgets,
     gpu_profile: std::sync::Mutex<Option<std::sync::Arc<WgpuGpuProfile>>>,
     /// Last uncaptured / device-lost error message (worker-safe; no panic).
     runtime_error: Arc<Mutex<Option<String>>>,
@@ -798,6 +876,8 @@ struct WgpuInner {
     seed_value: RwLock<u64>,
     pipeline_cache: Mutex<HashMap<WgpuPipelineCacheKey, Arc<WgpuCachedPipeline>>>,
     buffer_registry: Mutex<HashMap<usize, (Weak<wgpu::Buffer>, u64)>>,
+    /// Prune cadence for `buffer_registry` (every 256 inserts past 4096).
+    buffer_registry_prune_tick: std::sync::atomic::AtomicU64,
     /// Monotonic per-buffer object id. Survives pool reuse (same live Arc keeps
     /// its id) but changes when an Arc dies and a DIFFERENT wgpu buffer is
     /// allocated at the same address — so address-reuse can never alias a stale
@@ -807,10 +887,16 @@ struct WgpuInner {
     /// GPU drain (`synchronize` / pending cleanup) so recycled buffers are never
     /// still referenced by in-flight dispatches.
     storage_buffer_pool: Mutex<HashMap<u64, Vec<Arc<wgpu::Buffer>>>>,
+    /// Cached total bytes of `storage_buffer_pool` (avoid per-flush O(pool) sum).
+    storage_buffer_pool_bytes: std::sync::atomic::AtomicU64,
     /// Dropped storage buffers waiting for GPU drain before pool reuse.
     /// Immediate pool push was unsafe with elementwise `skip_retain` batches.
     storage_pool_pending: Mutex<Vec<Arc<wgpu::Buffer>>>,
+    /// Cached total bytes of `storage_pool_pending` (avoid O(n) sum per drop).
+    storage_pool_pending_bytes: std::sync::atomic::AtomicU64,
     pending_submissions: Mutex<Vec<WgpuPendingSubmission>>,
+    /// Cached sum of `WgpuPendingSubmission::retained_bytes`.
+    pending_submissions_bytes: std::sync::atomic::AtomicU64,
     active_batch: Mutex<Option<WgpuActiveBatch>>,
     /// Ring of reusable uniform buffers (avoids per-dispatch create_buffer).
     /// Used by non-dynamic uniform bindings (`as_entire_binding`).
@@ -818,8 +904,8 @@ struct WgpuInner {
     /// Content-addressed uniform params cache. Decode calls `mul_mat_vec` etc.
     /// with byte-identical param structs every token; writing the same bytes
     /// through the ring each time wastes a `queue.write_buffer` + ring lock.
-    /// Key is the full params hash; bytes are stored for collision check.
-    uniform_params_cache: Mutex<Vec<(u64, Vec<u8>, wgpu::Buffer)>>,
+    /// Hash-bucketed (O(1) lookup); bytes retained for collision check.
+    uniform_params_cache: Mutex<WgpuUniformParamsCache>,
     /// Single large uniform buffer for dynamic-offset slots (elementwise host path).
     /// Slot size is `uniform_dyn_slot` (aligned to min_uniform_buffer_offset_alignment).
     /// Cursor is atomic so reserve_uniform_slot avoids a Mutex on the hot path.
@@ -829,7 +915,9 @@ struct WgpuInner {
     /// Permanent size-class rings for latency-sensitive elementwise outputs.
     /// Buffers are never destroyed; cursor resets on synchronize when safe so
     /// bind-group cache hits across microbench samples.
-    hot_rings: Mutex<HashMap<u64, WgpuHotRing>>,
+    hot_rings: Mutex<WgpuHotRings>,
+    /// Small ring of reusable MAP_READ staging buffers for readback.
+    readback_staging: Mutex<Vec<wgpu::Buffer>>,
     /// Reusable dedup set for retain_from_bindings (hot dispatch path).
     retain_seen: Mutex<HashSet<usize>>,
     /// Bind groups for elementwise dyn-uniform path (src+dst+params permanent).
@@ -861,19 +949,28 @@ impl Drop for WgpuInner {
 #[derive(Debug)]
 struct WgpuHotRing {
     buffers: Vec<Arc<wgpu::Buffer>>,
-    /// O(1) membership of `buffers` (identity keys) — checked on every
-    /// WgpuStorage::drop, so avoid the O(n) scan (perf-book coll-set-membership).
-    buffer_keys: std::collections::HashSet<usize>,
     /// Ready to hand out (GPU-idle, may still be pinned by bind-group cache).
     free: Vec<Arc<wgpu::Buffer>>,
     /// Dropped since last synchronize; moved to `free` after GPU drain.
     pending_free: Vec<Arc<wgpu::Buffer>>,
 }
 
-impl WgpuHotRing {
-    fn contains(&self, key: usize) -> bool {
-        self.buffer_keys.contains(&key)
-    }
+/// Hot-ring state with an O(1) buffer-key -> size-class index so
+/// `recycle_storage_buffer` / `release_hot_ring_buffer` (called on every
+/// `WgpuStorage::drop`) do not scan every ring.
+#[derive(Debug, Default)]
+struct WgpuHotRings {
+    rings: HashMap<u64, WgpuHotRing>,
+    by_buffer: HashMap<usize, u64>,
+}
+
+/// Bounded content-addressed uniform params cache. Buckets by 64-bit content
+/// hash; each bucket stores the exact bytes for collision checking. Replaces
+/// the old linear reverse scan over up to 1024 entries.
+#[derive(Debug, Default)]
+struct WgpuUniformParamsCache {
+    buckets: HashMap<u64, Vec<(Vec<u8>, wgpu::Buffer)>>,
+    entries: usize,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -1171,35 +1268,22 @@ fn wgpu_buffer_key(buffer: &wgpu::Buffer) -> usize {
 /// Bytes this submission keeps alive that no other owner holds.
 ///
 /// A dispatch retains every binding, including long-lived weights and
-/// intermediates that a live `WgpuStorage` still owns, and repeated bindings
-/// of the same buffer add it again. Summing all retained sizes therefore
-/// overstates the in-flight footprint by an order of magnitude and makes the
-/// byte budget drain the whole queue on nearly every batch. Count a buffer
-/// only when this submission holds the last references (its occurrence count
-/// equals the `Arc` strong count), i.e. when retiring this submission can
-/// actually release the memory.
+/// intermediates that a live `WgpuStorage` still owns. Summing all retained
+/// sizes therefore overstates the in-flight footprint by an order of magnitude
+/// and makes the byte budget drain the whole queue on nearly every batch. Count
+/// a buffer only when this submission holds the last reference
+/// (`Arc::strong_count == 1`), i.e. when retiring this submission can actually
+/// release the memory.
+///
+/// `retained` is deduplicated by `retain_buffers_into`, so no occurrence map /
+/// set allocation is needed per flush (duplicates, if any, have count > 1 and
+/// are conservatively skipped).
 fn wgpu_reclaimable_retained_bytes(retained: &[Arc<wgpu::Buffer>]) -> u64 {
-    if retained.is_empty() {
-        return 0;
-    }
-    let mut occurrences: HashMap<usize, usize> = HashMap::new();
-    for buffer in retained {
-        *occurrences
-            .entry(wgpu_buffer_key(buffer.as_ref()))
-            .or_insert(0) += 1;
-    }
-    let mut counted: HashSet<usize> = HashSet::new();
-    let mut bytes = 0u64;
-    for buffer in retained {
-        let key = wgpu_buffer_key(buffer.as_ref());
-        if !counted.insert(key) {
-            continue;
-        }
-        if Arc::strong_count(buffer) == occurrences[&key] {
-            bytes += buffer.size();
-        }
-    }
-    bytes
+    retained
+        .iter()
+        .filter(|buffer| Arc::strong_count(buffer) == 1)
+        .map(|buffer| buffer.size())
+        .sum()
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -1339,6 +1423,22 @@ impl WgpuDevice {
     /// gpu-allocator report for the device (allocated vs reserved block bytes).
     pub fn allocator_report(&self) -> Option<wgpu::AllocatorReport> {
         self.inner.device.generate_allocator_report()
+    }
+
+    /// Human-readable VRAM-scaled retention budgets plus current retained
+    /// pool/backlog/in-flight byte counters (diagnostics/probes).
+    pub fn memory_budget_summary(&self) -> String {
+        let mib = |bytes: u64| bytes as f64 / WGPU_MIB as f64;
+        format!(
+            "{} | retained: pool={:.1}MiB backlog={:.1}MiB inflight={:.1}MiB",
+            self.inner.mem_budgets.summary(),
+            mib(self.inner.storage_buffer_pool_bytes.load(Ordering::Relaxed)),
+            mib(self
+                .inner
+                .storage_pool_pending_bytes
+                .load(Ordering::Relaxed)),
+            mib(self.inner.pending_submissions_bytes.load(Ordering::Relaxed)),
+        )
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -1795,9 +1895,9 @@ impl WgpuDevice {
         // to bound memory (`CANDLE_WGPU_LARGE_ALLOC_FLUSH_BYTES`).
         // Standalone copy/readback paths must call flush_before_standalone_submit.
         let large_alloc = wgpu_large_alloc_flush_bytes();
-        /// Hot rings for latency-sensitive sizes (stable Arc → BG cache hits).
-        /// 1MiB: tall matmul C/A (64×4096 f32). 4MiB: 1024² elementwise / GEMM C.
-        const HOT_RING_MAX: usize = 32;
+        // Hot rings for latency-sensitive sizes (stable Arc → BG cache hits).
+        // 1MiB: tall matmul C/A (64×4096 f32). 4MiB: 1024² elementwise / GEMM C.
+        let hot_ring_max = self.inner.mem_budgets.hot_ring_max;
         let key = wgpu_copy_size(size) as u64;
         const HOT_1M: u64 = 1024 * 1024;
         const HOT_4M: u64 = 4 * 1024 * 1024;
@@ -1807,27 +1907,33 @@ impl WgpuDevice {
             || key == wgpu_copy_size(HOT_4M as usize) as u64;
         if hot {
             if let Ok(mut rings) = self.inner.hot_rings.lock() {
-                let ring = rings.entry(key).or_insert_with(|| WgpuHotRing {
-                    buffers: Vec::new(),
-                    buffer_keys: std::collections::HashSet::new(),
-                    free: Vec::new(),
-                    pending_free: Vec::new(),
-                });
-                if let Some(arc) = ring.free.pop() {
-                    return arc;
-                }
-                if ring.buffers.len() < HOT_RING_MAX {
-                    let buffer = self.inner.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("candle-wgpu-hot-ring"),
-                        size: key,
-                        usage: wgpu::BufferUsages::COPY_SRC
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::STORAGE,
-                        mapped_at_creation: false,
+                let created = {
+                    let ring = rings.rings.entry(key).or_insert_with(|| WgpuHotRing {
+                        buffers: Vec::new(),
+                        free: Vec::new(),
+                        pending_free: Vec::new(),
                     });
-                    let arc = Arc::new(buffer);
-                    ring.buffers.push(Arc::clone(&arc));
-                    ring.buffer_keys.insert(wgpu_buffer_key(arc.as_ref()));
+                    if let Some(arc) = ring.free.pop() {
+                        return arc;
+                    }
+                    if ring.buffers.len() < hot_ring_max {
+                        let buffer = self.inner.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("candle-wgpu-hot-ring"),
+                            size: key,
+                            usage: wgpu::BufferUsages::COPY_SRC
+                                | wgpu::BufferUsages::COPY_DST
+                                | wgpu::BufferUsages::STORAGE,
+                            mapped_at_creation: false,
+                        });
+                        let arc = Arc::new(buffer);
+                        ring.buffers.push(Arc::clone(&arc));
+                        Some(arc)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(arc) = created {
+                    rings.by_buffer.insert(wgpu_buffer_key(arc.as_ref()), key);
                     return arc;
                 }
             }
@@ -1928,6 +2034,7 @@ impl WgpuDevice {
         // Fast path: exact size-class present and non-empty.
         if let Some(bucket) = pool.get_mut(&key) {
             if let Some(arc) = bucket.pop() {
+                self.sub_storage_pool_bytes(arc.size());
                 return Some(arc);
             }
         }
@@ -1942,7 +2049,11 @@ impl WgpuDevice {
                 best_key = Some(*k);
             }
         }
-        best_key.and_then(|bk| pool.get_mut(&bk).and_then(|b| b.pop()))
+        let popped = best_key.and_then(|bk| pool.get_mut(&bk).and_then(|b| b.pop()));
+        if let Some(ref arc) = popped {
+            self.sub_storage_pool_bytes(arc.size());
+        }
+        popped
     }
 
     /// Opportunistically recycle dropped storage buffers back into the free
@@ -2022,7 +2133,9 @@ impl WgpuDevice {
         }
         let excess = pending.len() - WORKING_SET;
         // Drain from the front (oldest) so the most recently dropped buffers stay.
+        let drained_bytes: u64 = pending[..excess].iter().map(|b| b.size()).sum();
         pending.drain(..excess);
+        self.sub_storage_pool_pending_bytes(drained_bytes);
     }
 
     /// After GPU drain, promote pending_free → free for hot-ring reuse.
@@ -2030,7 +2143,7 @@ impl WgpuDevice {
     /// when sample N reuses the same dst sequence as sample 1).
     fn reset_hot_rings_if_idle(&self) {
         if let Ok(mut rings) = self.inner.hot_rings.lock() {
-            for ring in rings.values_mut() {
+            for ring in rings.rings.values_mut() {
                 while let Some(b) = ring.pending_free.pop() {
                     ring.free.push(b);
                 }
@@ -2041,13 +2154,42 @@ impl WgpuDevice {
     fn release_hot_ring_buffer(&self, buffer: &Arc<wgpu::Buffer>) {
         let key = wgpu_buffer_key(buffer.as_ref());
         if let Ok(mut rings) = self.inner.hot_rings.lock() {
-            for ring in rings.values_mut() {
-                if ring.contains(key) {
+            if let Some(&ring_key) = rings.by_buffer.get(&key) {
+                if let Some(ring) = rings.rings.get_mut(&ring_key) {
                     ring.pending_free.push(Arc::clone(buffer));
-                    return;
                 }
             }
         }
+    }
+
+    fn add_storage_pool_bytes(&self, bytes: u64) {
+        self.inner
+            .storage_buffer_pool_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn sub_storage_pool_bytes(&self, bytes: u64) {
+        let _ = self.inner.storage_buffer_pool_bytes.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |v| Some(v.saturating_sub(bytes)),
+        );
+    }
+
+    fn sub_storage_pool_pending_bytes(&self, bytes: u64) {
+        let _ = self.inner.storage_pool_pending_bytes.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |v| Some(v.saturating_sub(bytes)),
+        );
+    }
+
+    fn sub_pending_submissions_bytes(&self, bytes: u64) {
+        let _ = self.inner.pending_submissions_bytes.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |v| Some(v.saturating_sub(bytes)),
+        );
     }
 
     /// Schedule a free storage buffer for pool reuse after the next GPU drain.
@@ -2060,21 +2202,26 @@ impl WgpuDevice {
         // Hot-ring buffers are permanent; never put them in the free pool.
         let key = wgpu_buffer_key(buffer.as_ref());
         if let Ok(rings) = self.inner.hot_rings.lock() {
-            for ring in rings.values() {
-                if ring.contains(key) {
-                    return;
-                }
+            if rings.by_buffer.contains_key(&key) {
+                return;
             }
         }
+        let max_bytes = self.inner.mem_budgets.backlog_max_bytes as u64;
         if let Ok(mut pending) = self.inner.storage_pool_pending.lock() {
             // Byte-cap the backlog: between pool flushes a dense forward can
-            // recycle hundreds of chunky intermediates, and 512 count-only
-            // entries of 300-700 MB attention-score buffers hold multiple GiB
-            // of VRAM invisibly. Mirror the free-pool ceiling.
-            const BACKLOG_MAX_BYTES: usize = 512 * 1024 * 1024;
-            let bytes: usize = pending.iter().map(|b| b.size() as usize).sum();
-            if pending.len() < 512 && bytes + buffer.size() as usize <= BACKLOG_MAX_BYTES {
+            // recycle hundreds of chunky intermediates, and count-only entries
+            // of 300-700 MB attention-score buffers hold multiple GiB of VRAM
+            // invisibly. Mirror the free-pool ceiling (scaled by adapter VRAM).
+            let bytes = self
+                .inner
+                .storage_pool_pending_bytes
+                .load(Ordering::Relaxed);
+            let size = buffer.size();
+            if pending.len() < 512 && bytes.saturating_add(size) <= max_bytes {
                 pending.push(Arc::clone(buffer));
+                self.inner
+                    .storage_pool_pending_bytes
+                    .fetch_add(size, Ordering::Relaxed);
             }
         }
     }
@@ -2098,46 +2245,37 @@ impl WgpuDevice {
         // SD-512 re-carve compounding applies to single ~1 GiB intermediates;
         // those exceed the cap by design and get destroyed + re-carved, which
         // is bounded because the inflight budget drains them each step.
-        // Override via CANDLE_WGPU_POOL_MAX_BYTES.
-        fn pool_max_bytes() -> usize {
-            static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *CAP.get_or_init(|| {
-                std::env::var("CANDLE_WGPU_POOL_MAX_BYTES")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(512 * 1024 * 1024)
-            })
-        }
+        // Scaled default: min(512 MiB, VRAM hint / 20); override via
+        // CANDLE_WGPU_POOL_MAX_BYTES.
         #[cfg(not(target_arch = "wasm32"))]
         const BUCKET_CAP: usize = 4;
         #[cfg(target_arch = "wasm32")]
         const BUCKET_CAP: usize = 8;
-        #[cfg(not(target_arch = "wasm32"))]
-        let max_bytes = pool_max_bytes();
-        // D8 (wasm): the recycled free pool is the largest *persistent* holder on
-        // WebGPU and never auto-shrinks, so a 3 GiB cap lets it retain ~700 MiB+
-        // of whisper scratch while the GPU delta is ~4x that in gpu-allocator
-        // blocks. Cap it to real scratch (512 MiB) on wasm32 — small models are
-        // well under this and the size-class pool is repopulated each step, so
-        // dropping the over-cap Arc (wgpu destroys the buffer, its block returns
-        // to gpu-allocator) is safe at a confirmed-drain point.
-        #[cfg(target_arch = "wasm32")]
-        let max_bytes = 512 * 1024 * 1024; // 512 MiB on wasm (WebGPU)
+        let max_bytes = self.inner.mem_budgets.pool_max_bytes;
         let pending = match self.inner.storage_pool_pending.lock() {
-            Ok(mut g) => std::mem::take(&mut *g),
+            Ok(mut g) => {
+                let taken = std::mem::take(&mut *g);
+                if !taken.is_empty() {
+                    let bytes: u64 = taken.iter().map(|b| b.size()).sum();
+                    self.sub_storage_pool_pending_bytes(bytes);
+                }
+                taken
+            }
             Err(_) => return,
         };
         if pending.is_empty() {
             return;
         }
         if let Ok(mut pool) = self.inner.storage_buffer_pool.lock() {
-            let mut total_bytes: usize = pool.values().flatten().map(|b| b.size() as usize).sum();
+            let mut total_bytes =
+                self.inner.storage_buffer_pool_bytes.load(Ordering::Relaxed) as usize;
             for buffer in pending {
                 let size = buffer.size() as usize;
                 let bucket = pool.entry(size as u64).or_default();
                 if bucket.len() < BUCKET_CAP && total_bytes + size <= max_bytes {
                     total_bytes += size;
                     bucket.push(buffer);
+                    self.add_storage_pool_bytes(size as u64);
                 }
                 // else: drop `buffer` → wgpu Buffer destroyed → block freed.
             }
@@ -2156,7 +2294,7 @@ impl WgpuDevice {
         // Content cache: decode/refill dispatches feed byte-identical param
         // structs token after token. Reusing the buffer avoids a per-dispatch
         // `queue.write_buffer` + ring lock (measured ~5µs/op for 452 ops).
-        // Bounded LRU-by-recent: evict overalloc only (≤ 1024 entries).
+        // Hash-bucketed O(1) lookup; bounded to 1024 entries then cleared.
         {
             let mut cache = self
                 .inner
@@ -2168,14 +2306,14 @@ impl WgpuDevice {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 bytes.hash(&mut hasher);
                 let key = hasher.finish();
-                for entry in cache.iter().rev() {
-                    if entry.0 == key && entry.1.as_slice() == bytes {
-                        let buf = entry.2.clone();
-                        return Ok(buf);
+                if let Some(bucket) = cache.buckets.get(&key) {
+                    if let Some((_, buf)) = bucket.iter().find(|(b, _)| b.as_slice() == bytes) {
+                        return Ok(buf.clone());
                     }
                 }
-                if cache.len() >= 1024 {
-                    cache.clear();
+                if cache.entries >= 1024 {
+                    cache.buckets.clear();
+                    cache.entries = 0;
                 }
                 let buf = self.inner.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("candle-wgpu-uniform-cache"),
@@ -2184,7 +2322,12 @@ impl WgpuDevice {
                     mapped_at_creation: false,
                 });
                 self.inner.queue.write_buffer(&buf, 0, bytes);
-                cache.push((key, bytes.to_vec(), buf.clone()));
+                cache
+                    .buckets
+                    .entry(key)
+                    .or_default()
+                    .push((bytes.to_vec(), buf.clone()));
+                cache.entries += 1;
                 return Ok(buf);
             }
         }
@@ -2300,21 +2443,23 @@ impl WgpuDevice {
     }
 
     fn create_zeroed_storage_buffer(&self, size: usize, label: &'static str) -> wgpu::Buffer {
-        // ponytail: 1MiB chunks + submit — caps in-flight write_buffer staging vs vec![0; nbytes].
-        const ZERO_CHUNK: usize = 1024 * 1024;
         let copy_size = wgpu_copy_size(size);
         let buffer = self.create_storage_buffer(size, label);
-        let zeros = vec![0u8; ZERO_CHUNK];
-        let mut off = 0usize;
-        while off < copy_size {
-            let n = ZERO_CHUNK.min(copy_size - off);
-            self.inner
-                .queue
-                .write_buffer(&buffer, off as u64, &zeros[..n]);
-            off += n;
-        }
+        // GPU-side clear instead of host memset + 1 MiB `write_buffer` chunks:
+        // the old path staged the whole tensor through the queue's host
+        // write-buffer (plus a trailing empty submit) for every zeroed tensor.
+        // Flush prior work first so this standalone clear submit is ordered
+        // after any pending host writes / active batch and before later
+        // uploads and dispatches (same ordering the old path established).
         let _ = self.flush_before_standalone_submit();
-        let _ = self.inner.queue.submit([]);
+        let mut encoder =
+            self.inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("candle-wgpu-clear"),
+                });
+        encoder.clear_buffer(&buffer, 0, Some(copy_size as u64));
+        self.inner.queue.submit([encoder.finish()]);
         buffer
     }
 
@@ -2370,6 +2515,18 @@ impl WgpuDevice {
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     });
                 registry.insert(key, (Arc::downgrade(&arc), oid));
+                // Bound registry growth between explicit prunes: once it
+                // accumulates many dead Weak entries, drop them every 256
+                // inserts (live entries are kept).
+                if registry.len() >= 4096 {
+                    let tick = self
+                        .inner
+                        .buffer_registry_prune_tick
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if tick % 256 == 0 {
+                        registry.retain(|_, (weak, _)| weak.strong_count() > 0);
+                    }
+                }
                 oid
             }
             Err(_) => self
@@ -2432,6 +2589,18 @@ impl WgpuDevice {
     }
 
     fn cleanup_pending_submissions(&self, wait: bool) -> Result<()> {
+        // Poll-only cleanup with nothing pending is a no-op (avoid a driver
+        // poll + Vec allocation on every allocation/flush hot path). A
+        // blocking wait must still poll to drain all queued work.
+        if !wait {
+            let has_pending = match self.inner.pending_submissions.lock() {
+                Ok(pending) => !pending.is_empty(),
+                Err(e) => !e.into_inner().is_empty(),
+            };
+            if !has_pending {
+                return Ok(());
+            }
+        }
         if wait {
             self.inner
                 .device
@@ -2445,20 +2614,26 @@ impl WgpuDevice {
             .pending_submissions
             .lock()
             .map_err(|e| Error::wrap(e.to_string()))?;
-        let mut keep = Vec::with_capacity(pending.len());
-        for submission in pending.drain(..) {
+        let mut removed_bytes = 0u64;
+        // In-place compaction (no per-call Vec allocation).
+        pending.retain_mut(|submission| {
             if submission.completed.load(Ordering::Acquire) {
+                removed_bytes = removed_bytes.saturating_add(submission.retained_bytes);
                 // GPU finished — recycle sole-owner storage buffers.
-                for buf in submission.retained_buffers {
-                    if Arc::strong_count(&buf) == 1 {
-                        self.recycle_storage_buffer(&buf);
+                for buf in &submission.retained_buffers {
+                    if Arc::strong_count(buf) == 1 {
+                        self.recycle_storage_buffer(buf);
                     }
                 }
+                false
             } else {
-                keep.push(submission);
+                true
             }
+        });
+        if removed_bytes > 0 {
+            self.sub_pending_submissions_bytes(removed_bytes);
         }
-        *pending = keep;
+        drop(pending);
         if wait {
             self.prune_buffer_registry();
         }
@@ -2821,6 +2996,9 @@ impl WgpuDevice {
             retained_bytes,
             completed,
         });
+        self.inner
+            .pending_submissions_bytes
+            .fetch_add(retained_bytes, Ordering::Relaxed);
         // Byte-budget drain: the 32-submission cap above only bounds the
         // COUNT, but a naive multi-head attention holds one or two 325-604 MB
         // score matrices per submission, so 32 in flight is 10+ GiB — enough
@@ -2834,19 +3012,12 @@ impl WgpuDevice {
         // alone is under budget but the total is over, a pool flush
         // (promotes backlog → pool, drops over-cap Arcs to the allocator)
         // brings the total down without any GPU wait.
-        let in_flight_bytes: u64 = pending.iter().map(|s| s.retained_bytes).sum();
-        let pool_bytes: u64 = self
+        let in_flight_bytes = self.inner.pending_submissions_bytes.load(Ordering::Relaxed);
+        let pool_bytes = self.inner.storage_buffer_pool_bytes.load(Ordering::Relaxed);
+        let backlog_bytes = self
             .inner
-            .storage_buffer_pool
-            .lock()
-            .map(|pool| pool.values().flatten().map(|b| b.size()).sum())
-            .unwrap_or(0);
-        let backlog_bytes: u64 = self
-            .inner
-            .storage_pool_pending
-            .lock()
-            .map(|backlog| backlog.iter().map(|b| b.size()).sum())
-            .unwrap_or(0);
+            .storage_pool_pending_bytes
+            .load(Ordering::Relaxed);
         // Grace band (ported from the vulkan backend): blocking drains cost
         // ~10+ ms of WDDM fence-signal latency each, so only drain when
         // in-flight bytes exceed budget x grace; inside the band the
@@ -2866,7 +3037,7 @@ impl WgpuDevice {
                     .unwrap_or(1.0)
             })
         }
-        let budget = wgpu_inflight_byte_budget();
+        let budget = self.inner.mem_budgets.inflight_max_bytes;
         let blocking_threshold = (budget as f64 * wgpu_inflight_grace_multiplier()) as u64;
         if in_flight_bytes > blocking_threshold {
             drop(pending);
@@ -2938,6 +3109,47 @@ impl WgpuDevice {
         Ok(())
     }
 
+    /// Take a reusable MAP_READ staging buffer >= `copy_size`, or create one.
+    /// Reuses small staging buffers (decode logits/argmax readbacks) instead of
+    /// allocating a fresh device buffer per readback; large readbacks are not
+    /// retained (see `return_readback_staging`).
+    fn take_readback_staging(&self, copy_size: u64) -> wgpu::Buffer {
+        if let Ok(mut ring) = self.inner.readback_staging.lock() {
+            let mut best: Option<(usize, u64)> = None;
+            for (i, buf) in ring.iter().enumerate() {
+                let size = buf.size();
+                if size >= copy_size && best.map(|(_, bs)| size < bs).unwrap_or(true) {
+                    best = Some((i, size));
+                }
+            }
+            if let Some((i, _)) = best {
+                return ring.swap_remove(i);
+            }
+        }
+        self.inner.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("candle-wgpu-readback"),
+            size: copy_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Return an unmapped staging buffer to the small reuse ring. Buffers
+    /// larger than 16 MiB are dropped so a one-off large readback does not pin
+    /// VRAM for the lifetime of the device.
+    fn return_readback_staging(&self, buffer: wgpu::Buffer) {
+        const READBACK_STAGING_RING: usize = 4;
+        const READBACK_STAGING_MAX_KEEP_BYTES: u64 = 16 * 1024 * 1024;
+        if buffer.size() > READBACK_STAGING_MAX_KEEP_BYTES {
+            return;
+        }
+        if let Ok(mut ring) = self.inner.readback_staging.lock() {
+            if ring.len() < READBACK_STAGING_RING {
+                ring.push(buffer);
+            }
+        }
+    }
+
     fn read_buffer(&self, buffer: &wgpu::Buffer, size: usize) -> Result<Vec<u8>> {
         #[cfg(target_arch = "wasm32")]
         {
@@ -2966,12 +3178,7 @@ impl WgpuDevice {
         // cost ~8.3ms; the retry path below re-trims on the rare map failure).
         self.flush_active_batch("readback")?;
         let try_read = || -> Result<Vec<u8>> {
-            let staging = self.inner.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("candle-wgpu-readback"),
-                size: copy_size as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
+            let staging = self.take_readback_staging(copy_size as u64);
             let mut encoder =
                 self.inner
                     .device
@@ -2981,7 +3188,9 @@ impl WgpuDevice {
             encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, copy_size as u64);
             let sub_idx = self.inner.queue.submit([encoder.finish()]);
 
-            let slice = staging.slice(..);
+            // Map only the used range: a reused staging buffer may be larger
+            // than this readback (copying the whole buffer would waste host work).
+            let slice = staging.slice(0..copy_size as u64);
             let (tx, rx) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
@@ -3051,6 +3260,7 @@ impl WgpuDevice {
             let mut data = slice.get_mapped_range().to_vec();
             data.truncate(size);
             staging.unmap();
+            self.return_readback_staging(staging);
             Ok(data)
         };
         match try_read() {
@@ -3090,12 +3300,7 @@ impl WgpuDevice {
         let copy_size = wgpu_copy_size(size);
         self.flush_active_batch("readback")?;
 
-        let staging = self.inner.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("candle-wgpu-readback"),
-            size: copy_size as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let staging = self.take_readback_staging(copy_size as u64);
         let mut encoder =
             self.inner
                 .device
@@ -3105,7 +3310,9 @@ impl WgpuDevice {
         encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, copy_size as u64);
         let sub_idx = self.inner.queue.submit([encoder.finish()]);
 
-        let slice = staging.slice(..);
+        // Map only the used range: a reused staging buffer may be larger than
+        // this readback (copying the whole buffer would waste host work).
+        let slice = staging.slice(0..copy_size as u64);
         let (tx, rx) = futures_channel::oneshot::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
@@ -3173,6 +3380,7 @@ impl WgpuDevice {
         let mut data = slice.get_mapped_range().to_vec();
         data.truncate(size);
         staging.unmap();
+        self.return_readback_staging(staging);
 
         self.cleanup_pending_submissions(false)?;
         self.reset_hot_rings_if_idle();
@@ -3488,12 +3696,14 @@ impl WgpuDevice {
                         });
                     if cache.len() >= 256 {
                         // LRU eviction: drop the oldest quarter by tick.
+                        // Collect only the u64 ticks (no key clones/sort) and
+                        // retain entries newer than the cutoff.
                         let drop_n = cache.len() / 4;
-                        let mut ticks: Vec<(u64, WgpuElemBgKey)> =
-                            cache.iter().map(|(k, (_, t))| (*t, k.clone())).collect();
-                        ticks.sort_unstable_by_key(|(t, _)| *t);
-                        for (_, k) in ticks.into_iter().take(drop_n) {
-                            cache.remove(&k);
+                        if drop_n > 0 {
+                            let mut ticks: Vec<u64> = cache.values().map(|(_, t)| *t).collect();
+                            ticks.select_nth_unstable(drop_n - 1);
+                            let cutoff = ticks[drop_n - 1];
+                            cache.retain(|_, (_, t)| *t > cutoff);
                         }
                     }
                     cache.insert(key, (bg.clone(), tick));
@@ -17247,6 +17457,10 @@ impl BackendStorage for WgpuStorage {
                     retained_bytes,
                     completed,
                 });
+                self.device
+                    .inner
+                    .pending_submissions_bytes
+                    .fetch_add(retained_bytes, Ordering::Relaxed);
             }
             return Ok(Self {
                 buffer,
@@ -18732,29 +18946,58 @@ fn wgpu_required_features(adapter_features: wgpu::Features) -> wgpu::Features {
     }
 }
 
-/// wgpu-hal's sub-allocation block size for device buffers.
+/// wgpu-hal's sub-allocation block range for device buffers.
 ///
-/// `MemoryHints::MemoryUsage` uses 8-64 MiB blocks; a multi-GiB checkpoint
-/// with thousands of differently sized tensors leaves a large fraction of
-/// those blocks unused (measured ~2.5 GiB of slack for the 7.4 GiB TripoSG
-/// weights). A 2 MiB block makes every tensor buffer above 2 MiB take a
-/// dedicated exact-sized allocation (gpu-allocator's
-/// `requires_personal_block`) while small tensors still pack into shared
-/// blocks. Measured dedicated peaks across repeated runs: TripoSG 8.6-9.8 GiB
-/// (CUDA 8.5), VGGT 6.1-7.0 GiB (CUDA 6.7); 256 KiB helps TripoSG slightly
-/// but pushes VGGT to 7.2 GiB, so 2 MiB is the balance.
-/// `CANDLE_WGPU_BLOCK_BYTES=0` restores the old `MemoryUsage` policy.
-fn wgpu_memory_hints() -> wgpu::MemoryHints {
-    let bytes = std::env::var("CANDLE_WGPU_BLOCK_BYTES")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(2 * 1024 * 1024);
-    if bytes > 0 {
-        wgpu::MemoryHints::Manual {
-            suballocated_device_memory_block_size: bytes..bytes.saturating_add(1),
+/// The old fixed 2 MiB hint (wgpu-hal clamps it to 4 MiB..4 MiB) made every
+/// buffer above 4 MiB take a dedicated `vkAllocateMemory`; a multi-GiB
+/// checkpoint is thousands of device-memory objects (`maxMemoryAllocationCount`
+/// is 4096 on several drivers). Use a VRAM-scaled growing block range instead:
+/// `min_block = clamp(vram_hint / 512, 4 MiB, 32 MiB)` (RX 570 8 GiB -> 16 MiB,
+/// RTX 3060 12 GiB -> 24 MiB) so small/medium tensors suballocate from the
+/// first block, and `max_block = clamp(vram_hint / 128, 64 MiB, 256 MiB)`
+/// (RX 570 -> 64 MiB, RTX 3060 -> 96 MiB) for the doubling growth cap.
+/// Buffers up to the current block size share a block; only larger ones get
+/// dedicated allocations. `CANDLE_WGPU_BLOCK_BYTES=N` overrides with a fixed
+/// block size; `CANDLE_WGPU_BLOCK_BYTES=0` restores the old `MemoryUsage`
+/// policy.
+fn wgpu_memory_hints(limits: &wgpu::Limits) -> wgpu::MemoryHints {
+    if let Ok(raw) = std::env::var("CANDLE_WGPU_BLOCK_BYTES") {
+        if let Ok(bytes) = raw.parse::<u64>() {
+            if bytes > 0 {
+                return wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: bytes..bytes.saturating_add(1),
+                };
+            }
+            return wgpu::MemoryHints::MemoryUsage;
         }
-    } else {
-        wgpu::MemoryHints::MemoryUsage
+    }
+    let vram = wgpu_vram_hint_bytes(limits);
+    let align = |bytes: u64| bytes & !(4 * WGPU_MIB - 1);
+    let min_block = align((vram / 512).clamp(4 * WGPU_MIB, 32 * WGPU_MIB));
+    let max_block = align((vram / 128).clamp(64 * WGPU_MIB, 256 * WGPU_MIB)).max(min_block);
+    wgpu::MemoryHints::Manual {
+        suballocated_device_memory_block_size: min_block..max_block,
+    }
+}
+
+/// Percent-of-budget thresholds for wgpu's D3D12/Vulkan memory-budget checks
+/// (VK_EXT_memory_budget / DXGI budget). Both checks are disabled by default:
+/// on RX 570 the driver reports a budget well below the usable 8 GiB heap
+/// (shared with the desktop) so a 95-99% creation threshold caused premature
+/// OOM, and on RTX 3060 the 98% device-loss check falsely invalidated the
+/// device during a ~200 MiB linear forward. Opt in with
+/// `CANDLE_WGPU_BUDGET_CREATE_PCT` / `CANDLE_WGPU_BUDGET_LOSS_PCT`
+/// (1..=100; `0` or unset disables that check).
+fn wgpu_memory_budget_thresholds() -> wgpu::MemoryBudgetThresholds {
+    fn pct(name: &str) -> Option<u8> {
+        match wgpu_env_u64(name) {
+            Some(0) | None => None,
+            Some(v) => Some(v.min(100) as u8),
+        }
+    }
+    wgpu::MemoryBudgetThresholds {
+        for_resource_creation: pct("CANDLE_WGPU_BUDGET_CREATE_PCT"),
+        for_device_loss: pct("CANDLE_WGPU_BUDGET_LOSS_PCT"),
     }
 }
 
@@ -18852,6 +19095,10 @@ fn wgpu_finish_device(
     );
     // WebGPU requires dynamic uniform offsets multiple of this alignment.
     let uniform_dyn_slot = u64::from(adapter_limits.min_uniform_buffer_offset_alignment).max(256);
+    let mem_budgets = WgpuMemoryBudgets::for_limits(&adapter_limits);
+    if std::env::var_os("CANDLE_WGPU_MEMORY_TRACE").is_some() {
+        eprintln!("[candle-wgpu] memory budgets: {}", mem_budgets.summary());
+    }
     WgpuDevice {
         inner: Arc::new(WgpuInner {
             ordinal,
@@ -18865,23 +19112,29 @@ fn wgpu_finish_device(
             features: required_features,
             limits: adapter_limits,
             coop_matmul_enabled,
+            mem_budgets,
             gpu_profile: std::sync::Mutex::new(None),
             runtime_error,
             device_lost,
             seed_value: RwLock::new(299_792_458),
             pipeline_cache: Mutex::new(HashMap::new()),
             buffer_registry: Mutex::new(HashMap::new()),
+            buffer_registry_prune_tick: std::sync::atomic::AtomicU64::new(0),
             buffer_oid_next: std::sync::atomic::AtomicU64::new(1),
             storage_buffer_pool: Mutex::new(HashMap::new()),
+            storage_buffer_pool_bytes: std::sync::atomic::AtomicU64::new(0),
             storage_pool_pending: Mutex::new(Vec::new()),
+            storage_pool_pending_bytes: std::sync::atomic::AtomicU64::new(0),
             pending_submissions: Mutex::new(Vec::new()),
+            pending_submissions_bytes: std::sync::atomic::AtomicU64::new(0),
             active_batch: Mutex::new(None),
             uniform_ring: Mutex::new((Vec::new(), 0)),
-            uniform_params_cache: Mutex::new(Vec::new()),
+            uniform_params_cache: Mutex::new(WgpuUniformParamsCache::default()),
             uniform_dyn: Mutex::new(None),
             uniform_dyn_cursor: AtomicUsize::new(0),
             uniform_dyn_slot,
-            hot_rings: Mutex::new(HashMap::new()),
+            hot_rings: Mutex::new(WgpuHotRings::default()),
+            readback_staging: Mutex::new(Vec::new()),
             retain_seen: Mutex::new(HashSet::new()),
             elem_bg_cache: Mutex::new(HashMap::new()),
             elem_bg_tick: std::sync::atomic::AtomicU64::new(0),
@@ -18929,10 +19182,10 @@ async fn wgpu_device_from_adapter(ordinal: usize, adapter: wgpu::Adapter) -> Res
             required_limits: required_limits.clone(),
             experimental_features,
             // Favor smaller gpu-allocator device blocks (MemoryUsage => 8-64
-            // MiB vs Performance => 128-256 MiB). The KV-cat loop allocates
-            // many small buffers that are recycled, so large blocks carve
-            // fresh VRAM per alloc and never get returned -> OOM at low VRAM.
-            memory_hints: wgpu_memory_hints(),
+            // MiB vs Performance => 128-256 MiB), with a VRAM-scaled growth
+            // cap so medium tensors share blocks instead of each taking a
+            // dedicated allocation. See `wgpu_memory_hints`.
+            memory_hints: wgpu_memory_hints(&adapter_limits),
             ..Default::default()
         })
         .await
@@ -18948,7 +19201,7 @@ async fn wgpu_device_from_adapter(ordinal: usize, adapter: wgpu::Adapter) -> Res
                     required_features,
                     required_limits: required_limits.clone(),
                     experimental_features,
-                    memory_hints: wgpu_memory_hints(),
+                    memory_hints: wgpu_memory_hints(&adapter_limits),
                     ..Default::default()
                 })
                 .await
@@ -18977,6 +19230,7 @@ async fn wgpu_new_async_wasm(ordinal: usize) -> Result<WgpuDevice> {
     }
     let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
     instance_desc.backends = wgpu::Backends::BROWSER_WEBGPU;
+    instance_desc.memory_budget_thresholds = wgpu_memory_budget_thresholds();
     let instance = wgpu::Instance::new(instance_desc);
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
@@ -18992,6 +19246,7 @@ async fn wgpu_new_async_wasm(ordinal: usize) -> Result<WgpuDevice> {
 #[cfg(not(target_arch = "wasm32"))]
 fn wgpu_select_native_adapter(ordinal: usize) -> Result<wgpu::Adapter> {
     let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    instance_desc.memory_budget_thresholds = wgpu_memory_budget_thresholds();
     // Prefer native Vulkan under wgpu when available — DX12 compute has
     // historically shown higher dispatch/overhead for our GEMM kernels on
     // NVIDIA Windows. Fall back to all backends if Vulkan is unavailable.
@@ -19017,6 +19272,7 @@ fn wgpu_select_native_adapter(ordinal: usize) -> Result<wgpu::Adapter> {
         // Fallback if preferred backend had no adapters.
         let mut fallback = wgpu::InstanceDescriptor::new_without_display_handle();
         fallback.backends = wgpu::Backends::all();
+        fallback.memory_budget_thresholds = wgpu_memory_budget_thresholds();
         let fb_backends = fallback.backends;
         let fb_instance = wgpu::Instance::new(fallback);
         adapters = pollster::block_on(fb_instance.enumerate_adapters(fb_backends));
