@@ -11780,7 +11780,12 @@ fn main(
         } else {
             let shader_source = candle_wgpu_kernels::flash_attn_simple_shader(fa_dtype)
                 .ok_or_else(|| Error::Msg("wgpu flash_attn_simple shader not found".into()).bt())?;
-            q.device.run_compute_linear(
+            // Simple fallback: one 64-lane workgroup per (batch, head, q_row)
+            // cooperates on the QK dot and splits the V/output dim across
+            // lanes (8 private f32 accumulators per lane instead of a 2 KiB
+            // array). run_compute splits the workgroup count across 2D when
+            // it exceeds the per-dimension dispatch limit.
+            q.device.run_compute(
                 &shader_source,
                 &entries,
                 &bindings,

@@ -898,8 +898,10 @@ pub fn flash_attn_tiled_shader(dtype: FlashAttnDType, dim_max: u32) -> Option<Sh
     flash_attn_shader(90, "flash_attn_tiled.wgsl", dtype, 3, Some(dim_max))
 }
 
-/// Scalar fallback Flash Attention (`flash_attn_simple.wgsl`) for head dims
-/// up to 512 or adapters without enough workgroup storage. Output binding 3.
+/// Generic fallback Flash Attention (`flash_attn_simple.wgsl`) for head dims
+/// over 128 or adapters without enough workgroup storage. One 64-lane
+/// workgroup per Q row; each lane holds 8 f32 V accumulators. Host must
+/// dispatch one workgroup per (batch, head, q_row). Output binding 3.
 pub fn flash_attn_simple_shader(dtype: FlashAttnDType) -> Option<ShaderSource> {
     flash_attn_shader(91, "flash_attn_simple.wgsl", dtype, 3, None)
 }
