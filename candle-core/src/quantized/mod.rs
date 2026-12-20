@@ -419,19 +419,24 @@ impl QWgpuStorage {
 
     fn quantize(&mut self, src: &crate::WgpuStorage) -> Result<()> {
         // GPU-path block quantize avoids a CPU round-trip of the source
-        // weights. Only contiguous F32 sources sized to whole blocks are
-        // handled on device; everything else keeps the CPU fallback.
+        // weights. Only contiguous F32 sources sized to whole blocks on the
+        // same device are handled on device; cross-device sources fall through
+        // to CPU staging so the result lands on `self.device()`, matching
+        // `transfer_to_device` and keeping Vulkan/WGPU behavior consistent.
+        // Same-device behavior is unchanged.
         #[cfg(feature = "wgpu")]
         {
-            match wgpu_quantize_gpu(src, self.dtype, src.count()) {
-                Ok(Some((quant, len_bytes))) => {
-                    self.len_bytes = len_bytes;
-                    self.storage = quant;
-                    return Ok(());
+            if self.device().same_device(src.device()) {
+                match wgpu_quantize_gpu(src, self.dtype, src.count()) {
+                    Ok(Some((quant, len_bytes))) => {
+                        self.len_bytes = len_bytes;
+                        self.storage = quant;
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(err) if should_quantized_backend_fallback(&err, "wgpu") => {}
+                    Err(err) => return Err(err),
                 }
-                Ok(None) => {}
-                Err(err) if should_quantized_backend_fallback(&err, "wgpu") => {}
-                Err(err) => return Err(err),
             }
         }
         let src = src.to_cpu_storage()?;
@@ -444,6 +449,8 @@ impl QWgpuStorage {
         imatrix_weights: &[f32],
         n_per_row: usize,
     ) -> Result<()> {
+        // Always CPU-stage: works across devices (result lands on
+        // `self.device()`) and matches the Vulkan imatrix path.
         let src = src.to_cpu_storage()?;
         self.quantize_from_cpu(&src, Some((imatrix_weights, n_per_row)))
     }
@@ -466,16 +473,24 @@ impl QWgpuStorage {
         // handled inside the same backend entry point). No SHADER_F16 needed;
         // the CPU fallback is kept only for genuinely unsupported dtype/shape
         // errors and must not be hit by the supported quantized dtypes.
-        match self
-            .storage
-            .quantized_dequantize_f32(self.dtype, elem_count)
+        //
+        // The direct backend entry point only exists when the `wgpu` feature is
+        // enabled; default-feature builds use the dummy `WgpuStorage` which has
+        // no `quantized_dequantize_f32`, so gate the call and fall through to
+        // the CPU path there (unreachable in practice: dummy storage creation
+        // already errors).
+        #[cfg(feature = "wgpu")]
         {
-            Ok(out) => Ok(out),
-            Err(err) if should_quantized_backend_fallback(&err, "wgpu") => {
-                self.dequantize_via_cpu(elem_count)
+            match self
+                .storage
+                .quantized_dequantize_f32(self.dtype, elem_count)
+            {
+                Ok(out) => return Ok(out),
+                Err(err) if should_quantized_backend_fallback(&err, "wgpu") => {}
+                Err(err) => return Err(err),
             }
-            Err(err) => Err(err),
         }
+        self.dequantize_via_cpu(elem_count)
     }
 
     fn dequantize_via_cpu(&self, elem_count: usize) -> Result<crate::WgpuStorage> {
@@ -652,19 +667,24 @@ impl QVulkanStorage {
 
     fn quantize(&mut self, src: &crate::VulkanStorage) -> Result<()> {
         // GPU-path block quantize avoids a CPU round-trip of the source
-        // weights. Only contiguous F32 sources sized to whole blocks are
-        // handled on device; everything else keeps the CPU fallback.
+        // weights. Only contiguous F32 sources sized to whole blocks on the
+        // same device are handled on device; cross-device sources fall through
+        // to CPU staging so the result lands on `self.device()`, matching
+        // `transfer_to_device` and keeping Vulkan/WGPU behavior consistent.
+        // Same-device behavior is unchanged.
         #[cfg(feature = "vulkan")]
         {
-            match vulkan_quantize_gpu(self.device(), src, self.dtype, src.count()) {
-                Ok(Some((quant, len_bytes))) => {
-                    self.len_bytes = len_bytes;
-                    self.storage = quant;
-                    return Ok(());
+            if self.device().same_device(src.device()) {
+                match vulkan_quantize_gpu(self.device(), src, self.dtype, src.count()) {
+                    Ok(Some((quant, len_bytes))) => {
+                        self.len_bytes = len_bytes;
+                        self.storage = quant;
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(err) if should_quantized_backend_fallback(&err, "vulkan") => {}
+                    Err(err) => return Err(err),
                 }
-                Ok(None) => {}
-                Err(err) if should_quantized_backend_fallback(&err, "vulkan") => {}
-                Err(err) => return Err(err),
             }
         }
         let src = src.to_cpu_storage()?;
@@ -677,6 +697,8 @@ impl QVulkanStorage {
         imatrix_weights: &[f32],
         n_per_row: usize,
     ) -> Result<()> {
+        // Always CPU-stage: works across devices (result lands on
+        // `self.device()`) and matches the WGPU imatrix path.
         let src = src.to_cpu_storage()?;
         self.quantize_from_cpu(&src, Some((imatrix_weights, n_per_row)))
     }
@@ -2595,6 +2617,84 @@ mod tests {
             gpu_out.to_cpu_storage()?.as_slice::<f32>()?.to_vec(),
             vec![0.0f32; 32]
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn cross_device_vulkan_quantize_lands_on_target_device() -> Result<()> {
+        let (dev0, dev1) = match (Device::new_vulkan(0), Device::new_vulkan(1)) {
+            (Ok(dev0), Ok(dev1)) if !dev0.same_device(&dev1) => (dev0, dev1),
+            (Ok(_), Ok(_)) => {
+                eprintln!("skipping cross-device vulkan quantize test: one device");
+                return Ok(());
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                eprintln!("skipping cross-device vulkan quantize test: {err}");
+                return Ok(());
+            }
+        };
+        let data: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.125).collect();
+        let src = Tensor::new(data.as_slice(), &dev0)?;
+        // Source lives on dev0, quantized storage lives on dev1: must CPU-stage
+        // and land on dev1 rather than silently moving to dev0 or erroring.
+        let mut dst = dev1.qzeros(data.len(), GgmlDType::Q8_0)?;
+        dst.quantize(&src.storage())?;
+        assert!(dst.device().same_device(&dev1));
+        let qt = QTensor {
+            storage: dst,
+            shape: Shape::from(data.len()),
+            repacked_qs: repack::PackedCache::new(),
+        };
+        // Cross-device quantize must have CPU-staged: bytes match CPU exactly.
+        let cpu_qt = QTensor::quantize(
+            &Tensor::new(data.as_slice(), &Device::Cpu)?,
+            GgmlDType::Q8_0,
+        )?;
+        assert_eq!(qt.data()?.as_ref(), cpu_qt.data()?.as_ref());
+        let got = qt.dequantize(&dev1)?.to_vec1::<f32>()?;
+        let expected = cpu_qt.dequantize(&Device::Cpu)?.to_vec1::<f32>()?;
+        // Device dequant arithmetic may differ slightly from the CPU kernel.
+        for (g, e) in got.iter().zip(&expected) {
+            assert!((g - e).abs() < 1e-2, "got {got:?} expected {expected:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn cross_device_wgpu_quantize_lands_on_target_device() -> Result<()> {
+        let (dev0, dev1) = match (Device::new_wgpu(0), Device::new_wgpu(1)) {
+            (Ok(dev0), Ok(dev1)) if !dev0.same_device(&dev1) => (dev0, dev1),
+            (Ok(_), Ok(_)) => {
+                eprintln!("skipping cross-device wgpu quantize test: one device");
+                return Ok(());
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                eprintln!("skipping cross-device wgpu quantize test: {err}");
+                return Ok(());
+            }
+        };
+        let data: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.125).collect();
+        let src = Tensor::new(data.as_slice(), &dev0)?;
+        // Source lives on dev0, quantized storage lives on dev1: must CPU-stage
+        // and land on dev1 rather than silently moving to dev0.
+        let mut dst = dev1.qzeros(data.len(), GgmlDType::Q8_0)?;
+        dst.quantize(&src.storage())?;
+        assert!(dst.device().same_device(&dev1));
+        let qt = QTensor {
+            storage: dst,
+            shape: Shape::from(data.len()),
+            repacked_qs: repack::PackedCache::new(),
+        };
+        let cpu_qt = QTensor::quantize(
+            &Tensor::new(data.as_slice(), &Device::Cpu)?,
+            GgmlDType::Q8_0,
+        )?;
+        assert_eq!(qt.data()?.as_ref(), cpu_qt.data()?.as_ref());
+        let got = qt.dequantize(&dev1)?.to_vec1::<f32>()?;
+        let expected = cpu_qt.dequantize(&Device::Cpu)?.to_vec1::<f32>()?;
+        assert_eq!(got, expected);
         Ok(())
     }
 }
