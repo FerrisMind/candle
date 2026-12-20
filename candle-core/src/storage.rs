@@ -187,14 +187,8 @@ impl Storage {
             Storage::Cpu(storage) => storage.const_set(v, l),
             Storage::Cuda(storage) => storage.const_set(v, l),
             Storage::Metal(storage) => storage.const_set(v, l),
-            Storage::Wgpu(storage) => match storage.const_set(v, l) {
-                Ok(()) => Ok(()),
-                Err(err) => Err(err),
-            },
-            Storage::Vulkan(storage) => match storage.const_set(v, l) {
-                Ok(()) => Ok(()),
-                Err(err) => Err(err),
-            },
+            Storage::Wgpu(storage) => storage.const_set(v, l),
+            Storage::Vulkan(storage) => storage.const_set(v, l),
         }
     }
 
@@ -300,10 +294,7 @@ impl Storage {
                 Ok(Self::Wgpu(storage))
             }
             (Self::Vulkan(lhs), Self::Vulkan(rhs)) => {
-                match lhs.cmp(op, rhs, lhs_layout, rhs_layout) {
-                    Ok(storage) => Ok(Self::Vulkan(storage)),
-                    Err(err) => Err(err),
-                }
+                lhs.cmp(op, rhs, lhs_layout, rhs_layout).map(Self::Vulkan)
             }
             (lhs, rhs) => {
                 // Should not happen because of the same device check above but we're defensive
@@ -464,14 +455,12 @@ impl Storage {
                 let (s, shape) = c.metal_fwd(s1, l1, s2, l2)?;
                 Ok((Self::Metal(s), shape))
             }
-            (Self::Wgpu(s1), Self::Wgpu(s2)) => match c.wgpu_fwd(s1, l1, s2, l2) {
-                Ok((s, shape)) => Ok((Self::Wgpu(s), shape)),
-                Err(err) => Err(err),
-            },
-            (Self::Vulkan(s1), Self::Vulkan(s2)) => match c.vulkan_fwd(s1, l1, s2, l2) {
-                Ok((s, shape)) => Ok((Self::Vulkan(s), shape)),
-                Err(err) => Err(err),
-            },
+            (Self::Wgpu(s1), Self::Wgpu(s2)) => c
+                .wgpu_fwd(s1, l1, s2, l2)
+                .map(|(s, shape)| (Self::Wgpu(s), shape)),
+            (Self::Vulkan(s1), Self::Vulkan(s2)) => c
+                .vulkan_fwd(s1, l1, s2, l2)
+                .map(|(s, shape)| (Self::Vulkan(s), shape)),
             _ => unreachable!(),
         }
     }
@@ -500,18 +489,12 @@ impl Storage {
                 let (s, shape) = c.metal_fwd(s1, l1, s2, l2, s3, l3)?;
                 Ok((Self::Metal(s), shape))
             }
-            (Self::Wgpu(s1), Self::Wgpu(s2), Self::Wgpu(s3)) => {
-                match c.wgpu_fwd(s1, l1, s2, l2, s3, l3) {
-                    Ok((s, shape)) => Ok((Self::Wgpu(s), shape)),
-                    Err(err) => Err(err),
-                }
-            }
-            (Self::Vulkan(s1), Self::Vulkan(s2), Self::Vulkan(s3)) => {
-                match c.vulkan_fwd(s1, l1, s2, l2, s3, l3) {
-                    Ok((s, shape)) => Ok((Self::Vulkan(s), shape)),
-                    Err(err) => Err(err),
-                }
-            }
+            (Self::Wgpu(s1), Self::Wgpu(s2), Self::Wgpu(s3)) => c
+                .wgpu_fwd(s1, l1, s2, l2, s3, l3)
+                .map(|(s, shape)| (Self::Wgpu(s), shape)),
+            (Self::Vulkan(s1), Self::Vulkan(s2), Self::Vulkan(s3)) => c
+                .vulkan_fwd(s1, l1, s2, l2, s3, l3)
+                .map(|(s, shape)| (Self::Vulkan(s), shape)),
             _ => unreachable!(),
         }
     }
@@ -573,14 +556,8 @@ impl Storage {
                 let storage = storage.unary_impl::<B>(layout)?;
                 Ok(Self::Metal(storage))
             }
-            Self::Wgpu(storage) => match storage.unary_impl::<B>(layout) {
-                Ok(storage) => Ok(Self::Wgpu(storage)),
-                Err(err) => Err(err),
-            },
-            Self::Vulkan(storage) => match storage.unary_impl::<B>(layout) {
-                Ok(storage) => Ok(Self::Vulkan(storage)),
-                Err(err) => Err(err),
-            },
+            Self::Wgpu(storage) => storage.unary_impl::<B>(layout).map(Self::Wgpu),
+            Self::Vulkan(storage) => storage.unary_impl::<B>(layout).map(Self::Vulkan),
         }
     }
 
@@ -605,18 +582,12 @@ impl Storage {
                 let storage = lhs.binary_impl::<B>(rhs, lhs_layout, rhs_layout)?;
                 Ok(Self::Metal(storage))
             }
-            (Self::Wgpu(lhs), Self::Wgpu(rhs)) => {
-                match lhs.binary_impl::<B>(rhs, lhs_layout, rhs_layout) {
-                    Ok(storage) => Ok(Self::Wgpu(storage)),
-                    Err(err) => Err(err),
-                }
-            }
-            (Self::Vulkan(lhs), Self::Vulkan(rhs)) => {
-                match lhs.binary_impl::<B>(rhs, lhs_layout, rhs_layout) {
-                    Ok(storage) => Ok(Self::Vulkan(storage)),
-                    Err(err) => Err(err),
-                }
-            }
+            (Self::Wgpu(lhs), Self::Wgpu(rhs)) => lhs
+                .binary_impl::<B>(rhs, lhs_layout, rhs_layout)
+                .map(Self::Wgpu),
+            (Self::Vulkan(lhs), Self::Vulkan(rhs)) => lhs
+                .binary_impl::<B>(rhs, lhs_layout, rhs_layout)
+                .map(Self::Vulkan),
             (lhs, rhs) => {
                 // Should not happen because of the same device check above but we're defensive
                 // anyway.
@@ -653,16 +624,10 @@ impl Storage {
                 Ok(Self::Metal(s))
             }
             (Storage::Wgpu(inp), Storage::Wgpu(kernel)) => {
-                match inp.conv1d(l, kernel, kernel_l, params) {
-                    Ok(s) => Ok(Self::Wgpu(s)),
-                    Err(err) => Err(err),
-                }
+                inp.conv1d(l, kernel, kernel_l, params).map(Self::Wgpu)
             }
             (Storage::Vulkan(inp), Storage::Vulkan(kernel)) => {
-                match inp.conv1d(l, kernel, kernel_l, params) {
-                    Ok(s) => Ok(Self::Vulkan(s)),
-                    Err(err) => Err(err),
-                }
+                inp.conv1d(l, kernel, kernel_l, params).map(Self::Vulkan)
             }
             (lhs, rhs) => Err(Error::DeviceMismatchBinaryOp {
                 lhs: lhs.device().location(),
@@ -695,18 +660,12 @@ impl Storage {
                 let s = inp.conv_transpose1d(l, kernel, kernel_l, params)?;
                 Ok(Self::Metal(s))
             }
-            (Storage::Wgpu(inp), Storage::Wgpu(kernel)) => {
-                match inp.conv_transpose1d(l, kernel, kernel_l, params) {
-                    Ok(s) => Ok(Self::Wgpu(s)),
-                    Err(err) => Err(err),
-                }
-            }
-            (Storage::Vulkan(inp), Storage::Vulkan(kernel)) => {
-                match inp.conv_transpose1d(l, kernel, kernel_l, params) {
-                    Ok(s) => Ok(Self::Vulkan(s)),
-                    Err(err) => Err(err),
-                }
-            }
+            (Storage::Wgpu(inp), Storage::Wgpu(kernel)) => inp
+                .conv_transpose1d(l, kernel, kernel_l, params)
+                .map(Self::Wgpu),
+            (Storage::Vulkan(inp), Storage::Vulkan(kernel)) => inp
+                .conv_transpose1d(l, kernel, kernel_l, params)
+                .map(Self::Vulkan),
             (lhs, rhs) => Err(Error::DeviceMismatchBinaryOp {
                 lhs: lhs.device().location(),
                 rhs: rhs.device().location(),
@@ -739,16 +698,10 @@ impl Storage {
                 Ok(Self::Metal(s))
             }
             (Storage::Wgpu(inp), Storage::Wgpu(kernel)) => {
-                match inp.conv2d(l, kernel, kernel_l, params) {
-                    Ok(s) => Ok(Self::Wgpu(s)),
-                    Err(err) => Err(err),
-                }
+                inp.conv2d(l, kernel, kernel_l, params).map(Self::Wgpu)
             }
             (Storage::Vulkan(inp), Storage::Vulkan(kernel)) => {
-                match inp.conv2d(l, kernel, kernel_l, params) {
-                    Ok(s) => Ok(Self::Vulkan(s)),
-                    Err(err) => Err(err),
-                }
+                inp.conv2d(l, kernel, kernel_l, params).map(Self::Vulkan)
             }
             (lhs, rhs) => Err(Error::DeviceMismatchBinaryOp {
                 lhs: lhs.device().location(),
@@ -781,18 +734,12 @@ impl Storage {
                 let s = inp.conv_transpose2d(l, kernel, kernel_l, params)?;
                 Ok(Self::Metal(s))
             }
-            (Storage::Wgpu(inp), Storage::Wgpu(kernel)) => {
-                match inp.conv_transpose2d(l, kernel, kernel_l, params) {
-                    Ok(s) => Ok(Self::Wgpu(s)),
-                    Err(err) => Err(err),
-                }
-            }
-            (Storage::Vulkan(inp), Storage::Vulkan(kernel)) => {
-                match inp.conv_transpose2d(l, kernel, kernel_l, params) {
-                    Ok(s) => Ok(Self::Vulkan(s)),
-                    Err(err) => Err(err),
-                }
-            }
+            (Storage::Wgpu(inp), Storage::Wgpu(kernel)) => inp
+                .conv_transpose2d(l, kernel, kernel_l, params)
+                .map(Self::Wgpu),
+            (Storage::Vulkan(inp), Storage::Vulkan(kernel)) => inp
+                .conv_transpose2d(l, kernel, kernel_l, params)
+                .map(Self::Vulkan),
             (lhs, rhs) => Err(Error::DeviceMismatchBinaryOp {
                 lhs: lhs.device().location(),
                 rhs: rhs.device().location(),
@@ -937,18 +884,12 @@ impl Storage {
                     storage.upsample_bilinear2d(layout, h, w, align_corners, scale_h, scale_w)?;
                 Ok(Self::Metal(storage))
             }
-            Self::Wgpu(storage) => {
-                match storage.upsample_bilinear2d(layout, h, w, align_corners, scale_h, scale_w) {
-                    Ok(storage) => Ok(Self::Wgpu(storage)),
-                    Err(err) => Err(err),
-                }
-            }
-            Self::Vulkan(storage) => {
-                match storage.upsample_bilinear2d(layout, h, w, align_corners, scale_h, scale_w) {
-                    Ok(storage) => Ok(Self::Vulkan(storage)),
-                    Err(err) => Err(err),
-                }
-            }
+            Self::Wgpu(storage) => storage
+                .upsample_bilinear2d(layout, h, w, align_corners, scale_h, scale_w)
+                .map(Self::Wgpu),
+            Self::Vulkan(storage) => storage
+                .upsample_bilinear2d(layout, h, w, align_corners, scale_h, scale_w)
+                .map(Self::Vulkan),
         }
     }
 
@@ -976,18 +917,12 @@ impl Storage {
                 let storage = cond.where_cond(layout, t, layout_t, f, layout_f)?;
                 Ok(Self::Metal(storage))
             }
-            (Self::Wgpu(cond), Self::Wgpu(t), Self::Wgpu(f)) => {
-                match cond.where_cond(layout, t, layout_t, f, layout_f) {
-                    Ok(storage) => Ok(Self::Wgpu(storage)),
-                    Err(err) => Err(err),
-                }
-            }
-            (Self::Vulkan(cond), Self::Vulkan(t), Self::Vulkan(f)) => {
-                match cond.where_cond(layout, t, layout_t, f, layout_f) {
-                    Ok(storage) => Ok(Self::Vulkan(storage)),
-                    Err(err) => Err(err),
-                }
-            }
+            (Self::Wgpu(cond), Self::Wgpu(t), Self::Wgpu(f)) => cond
+                .where_cond(layout, t, layout_t, f, layout_f)
+                .map(Self::Wgpu),
+            (Self::Vulkan(cond), Self::Vulkan(t), Self::Vulkan(f)) => cond
+                .where_cond(layout, t, layout_t, f, layout_f)
+                .map(Self::Vulkan),
             (_, lhs, rhs) => Err(Error::DeviceMismatchBinaryOp {
                 lhs: lhs.device().location(),
                 rhs: rhs.device().location(),
@@ -1052,16 +987,10 @@ impl Storage {
                 s.scatter_set(l, indexes, indexes_l, source, source_l, d)?;
             }
             (Self::Wgpu(s), Self::Wgpu(indexes), Self::Wgpu(source)) => {
-                match s.scatter_set(l, indexes, indexes_l, source, source_l, d) {
-                    Ok(()) => {}
-                    Err(err) => return Err(err),
-                }
+                s.scatter_set(l, indexes, indexes_l, source, source_l, d)?;
             }
             (Self::Vulkan(s), Self::Vulkan(indexes), Self::Vulkan(source)) => {
-                match s.scatter_set(l, indexes, indexes_l, source, source_l, d) {
-                    Ok(()) => {}
-                    Err(err) => return Err(err),
-                }
+                s.scatter_set(l, indexes, indexes_l, source, source_l, d)?;
             }
             _ => unreachable!(),
         }
@@ -1090,16 +1019,10 @@ impl Storage {
                 s.scatter_add_set(l, indexes, indexes_l, source, source_l, d)?;
             }
             (Self::Wgpu(s), Self::Wgpu(indexes), Self::Wgpu(source)) => {
-                match s.scatter_add_set(l, indexes, indexes_l, source, source_l, d) {
-                    Ok(()) => {}
-                    Err(err) => return Err(err),
-                }
+                s.scatter_add_set(l, indexes, indexes_l, source, source_l, d)?;
             }
             (Self::Vulkan(s), Self::Vulkan(indexes), Self::Vulkan(source)) => {
-                match s.scatter_add_set(l, indexes, indexes_l, source, source_l, d) {
-                    Ok(()) => {}
-                    Err(err) => return Err(err),
-                }
+                s.scatter_add_set(l, indexes, indexes_l, source, source_l, d)?;
             }
             _ => unreachable!(),
         }
@@ -1130,18 +1053,12 @@ impl Storage {
                 let storage = s.index_add(l, indexes, indexes_l, source, source_l, d)?;
                 Ok(Self::Metal(storage))
             }
-            (Self::Wgpu(s), Self::Wgpu(indexes), Self::Wgpu(source)) => {
-                match s.index_add(l, indexes, indexes_l, source, source_l, d) {
-                    Ok(storage) => Ok(Self::Wgpu(storage)),
-                    Err(err) => Err(err),
-                }
-            }
-            (Self::Vulkan(s), Self::Vulkan(indexes), Self::Vulkan(source)) => {
-                match s.index_add(l, indexes, indexes_l, source, source_l, d) {
-                    Ok(storage) => Ok(Self::Vulkan(storage)),
-                    Err(err) => Err(err),
-                }
-            }
+            (Self::Wgpu(s), Self::Wgpu(indexes), Self::Wgpu(source)) => s
+                .index_add(l, indexes, indexes_l, source, source_l, d)
+                .map(Self::Wgpu),
+            (Self::Vulkan(s), Self::Vulkan(indexes), Self::Vulkan(source)) => s
+                .index_add(l, indexes, indexes_l, source, source_l, d)
+                .map(Self::Vulkan),
             _ => unreachable!(),
         }
     }
@@ -1172,10 +1089,7 @@ impl Storage {
                 Ok(Self::Wgpu(storage))
             }
             (Self::Vulkan(lhs), Self::Vulkan(rhs)) => {
-                match lhs.index_select(rhs, lhs_l, rhs_l, d) {
-                    Ok(storage) => Ok(Self::Vulkan(storage)),
-                    Err(err) => Err(err),
-                }
+                lhs.index_select(rhs, lhs_l, rhs_l, d).map(Self::Vulkan)
             }
             (lhs, rhs) => Err(Error::DeviceMismatchBinaryOp {
                 lhs: lhs.device().location(),
@@ -1208,18 +1122,12 @@ impl Storage {
                 let storage = lhs.matmul(rhs, bmnk, lhs_layout, rhs_layout)?;
                 Ok(Self::Metal(storage))
             }
-            (Self::Wgpu(lhs), Self::Wgpu(rhs)) => {
-                match lhs.matmul(rhs, bmnk, lhs_layout, rhs_layout) {
-                    Ok(storage) => Ok(Self::Wgpu(storage)),
-                    Err(err) => Err(err),
-                }
-            }
-            (Self::Vulkan(lhs), Self::Vulkan(rhs)) => {
-                match lhs.matmul(rhs, bmnk, lhs_layout, rhs_layout) {
-                    Ok(storage) => Ok(Self::Vulkan(storage)),
-                    Err(err) => Err(err),
-                }
-            }
+            (Self::Wgpu(lhs), Self::Wgpu(rhs)) => lhs
+                .matmul(rhs, bmnk, lhs_layout, rhs_layout)
+                .map(Self::Wgpu),
+            (Self::Vulkan(lhs), Self::Vulkan(rhs)) => lhs
+                .matmul(rhs, bmnk, lhs_layout, rhs_layout)
+                .map(Self::Vulkan),
             (lhs, rhs) => Err(Error::DeviceMismatchBinaryOp {
                 lhs: lhs.device().location(),
                 rhs: rhs.device().location(),
@@ -1242,18 +1150,8 @@ impl Storage {
             (Self::Metal(src), Self::Metal(dst)) => {
                 Ok(src.copy_strided_src(dst, dst_offset, src_l)?)
             }
-            (Self::Wgpu(src), Self::Wgpu(dst)) => {
-                match src.copy_strided_src(dst, dst_offset, src_l) {
-                    Ok(()) => Ok(()),
-                    Err(err) => Err(err),
-                }
-            }
-            (Self::Vulkan(src), Self::Vulkan(dst)) => {
-                match src.copy_strided_src(dst, dst_offset, src_l) {
-                    Ok(()) => Ok(()),
-                    Err(err) => Err(err),
-                }
-            }
+            (Self::Wgpu(src), Self::Wgpu(dst)) => src.copy_strided_src(dst, dst_offset, src_l),
+            (Self::Vulkan(src), Self::Vulkan(dst)) => src.copy_strided_src(dst, dst_offset, src_l),
             (lhs, rhs) => Err(Error::DeviceMismatchBinaryOp {
                 lhs: lhs.device().location(),
                 rhs: rhs.device().location(),
@@ -1283,16 +1181,10 @@ impl Storage {
                 Ok(src.copy2d(dst, d1, d2, src_s, dst_s, src_o, dst_o)?)
             }
             (Self::Wgpu(src), Self::Wgpu(dst)) => {
-                match src.copy2d(dst, d1, d2, src_s, dst_s, src_o, dst_o) {
-                    Ok(()) => Ok(()),
-                    Err(err) => Err(err),
-                }
+                src.copy2d(dst, d1, d2, src_s, dst_s, src_o, dst_o)
             }
             (Self::Vulkan(src), Self::Vulkan(dst)) => {
-                match src.copy2d(dst, d1, d2, src_s, dst_s, src_o, dst_o) {
-                    Ok(()) => Ok(()),
-                    Err(err) => Err(err),
-                }
+                src.copy2d(dst, d1, d2, src_s, dst_s, src_o, dst_o)
             }
             (lhs, rhs) => Err(Error::DeviceMismatchBinaryOp {
                 lhs: lhs.device().location(),

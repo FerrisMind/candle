@@ -1,6 +1,6 @@
 //! 1D and 2D Convolutions
 //!
-use crate::{op::BackpropOp, op::Op, DType, Error, Result, Tensor};
+use crate::{op::BackpropOp, op::Op, Error, Result, Tensor};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamsConv1D {
@@ -129,113 +129,6 @@ impl ParamsConvTranspose2D {
 }
 
 impl Tensor {
-    fn conv_transpose1d_wgpu_decomp(
-        &self,
-        kernel: &Self,
-        params: &ParamsConvTranspose1D,
-    ) -> Result<Option<Self>> {
-        if !self.device().is_wgpu() {
-            return Ok(None);
-        }
-        let src_dtype = match self.dtype() {
-            DType::F32 | DType::F16 => self.dtype(),
-            _ => return Ok(None),
-        };
-        if src_dtype != kernel.dtype() {
-            return Ok(None);
-        }
-
-        let src_len = match params.l_in.checked_mul(params.k_size) {
-            Some(v) => v,
-            None => return Ok(None),
-        };
-        let l_out = params.l_out();
-        if l_out > u32::MAX as usize {
-            return Ok(None);
-        }
-
-        let input = if src_dtype == DType::F32 {
-            self.clone()
-        } else {
-            self.to_dtype(DType::F32)?
-        };
-        let kernel = if src_dtype == DType::F32 {
-            kernel.clone()
-        } else {
-            kernel.to_dtype(DType::F32)?
-        };
-
-        let input_t = input
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((params.b_size * params.l_in, params.c_in))?;
-        let kernel_mm = kernel
-            .contiguous()?
-            .reshape((params.c_in, params.c_out * params.k_size))?;
-        let cols = input_t.matmul(&kernel_mm)?.reshape((
-            params.b_size,
-            params.l_in,
-            params.c_out,
-            params.k_size,
-        ))?;
-        let src = cols
-            .permute((0, 2, 1, 3))?
-            .contiguous()?
-            .reshape((params.b_size * params.c_out, src_len))?;
-
-        let mut ids = Vec::with_capacity(src_len);
-        let mut mask = Vec::with_capacity(src_len);
-        for t_in in 0..params.l_in {
-            let base = t_in * params.stride;
-            for k in 0..params.k_size {
-                let pos = base + k * params.dilation;
-                if pos >= params.padding {
-                    let out_idx = pos - params.padding;
-                    if out_idx < l_out {
-                        ids.push(out_idx as u32);
-                        mask.push(1f32);
-                        continue;
-                    }
-                }
-                ids.push(0);
-                mask.push(0f32);
-            }
-        }
-
-        let ids = Tensor::from_vec(ids, src_len, self.device())?;
-        let mask = Tensor::from_vec(mask, (1, src_len), self.device())?;
-        let src = src.broadcast_mul(&mask)?;
-        let out = Tensor::zeros(
-            (params.b_size * params.c_out, l_out),
-            DType::F32,
-            self.device(),
-        )?
-        .index_add(&ids, &src, 1)?
-        .reshape((params.b_size, params.c_out, l_out))?;
-        let out = if src_dtype == DType::F32 {
-            out
-        } else {
-            out.to_dtype(src_dtype)?
-        };
-        Ok(Some(out))
-    }
-
-    fn conv_transpose2d_wgpu_decomp(
-        &self,
-        _kernel: &Self,
-        _params: &ParamsConvTranspose2D,
-    ) -> Result<Option<Self>> {
-        // Superseded by the storage-level direct gather kernel
-        // (WgpuStorage::run_conv_transpose2d_gather): one dispatch per call
-        // for F32/F16/BF16, native dtype end to end, no host-built ids/mask
-        // and no matmul + mask-mul + index_add scatter chain. The old
-        // tensor-level decomposition only survived for F32/F16 and was the
-        // dominant conv_transpose2d cost; returning None falls through to
-        // the storage path, which handles all native dtypes via the gather
-        // and keeps F64/U8 on the f32-hub scatter fallback.
-        Ok(None)
-    }
-
     fn conv1d_single_group(&self, kernel: &Self, params: &ParamsConv1D) -> Result<Self> {
         let storage =
             self.storage()
@@ -316,20 +209,6 @@ impl Tensor {
         kernel: &Self,
         params: &ParamsConvTranspose1D,
     ) -> Result<Self> {
-        if let Some(out) = self.conv_transpose1d_wgpu_decomp(kernel, params)? {
-            let out = out.contiguous()?;
-            let storage = out.storage().try_clone(out.layout())?;
-            let op = BackpropOp::new2(self, kernel, |arg, kernel| Op::ConvTranspose1D {
-                arg,
-                kernel,
-                padding: params.padding,
-                output_padding: params.output_padding,
-                stride: params.stride,
-                dilation: params.dilation,
-            });
-            let out_dims = params.out_dims();
-            return Ok(crate::tensor::from_storage(storage, out_dims, op, false));
-        }
         let storage = self.storage().conv_transpose1d(
             self.layout(),
             &kernel.storage(),
@@ -488,20 +367,6 @@ impl Tensor {
             stride,
             dilation,
         };
-        if let Some(out) = self.conv_transpose2d_wgpu_decomp(kernel, &params)? {
-            let out = out.contiguous()?;
-            let storage = out.storage().try_clone(out.layout())?;
-            let op = BackpropOp::new2(self, kernel, |arg, kernel| Op::ConvTranspose2D {
-                arg,
-                kernel,
-                padding: params.padding,
-                output_padding: params.output_padding,
-                stride: params.stride,
-                dilation: params.dilation,
-            });
-            let out_dims = params.out_dims();
-            return Ok(crate::tensor::from_storage(storage, out_dims, op, false));
-        }
         let storage = self.storage().conv_transpose2d(
             self.layout(),
             &kernel.storage(),
