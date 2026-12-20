@@ -12924,10 +12924,9 @@ fn main(
         }
         // Keep dtype coverage aligned with the Vulkan scatter_set path so token
         // I64 tensors (OmniVoice stage0) and other integer buffers work on wgpu.
-        // The F32-hub round-trip below is numerically exact for the values these
-        // ops carry (token ids < 2^24: the emulated casts split/assemble the
-        // lo/hi u32 words exactly, verified on GPU — 0/752 mismatches over 64
-        // scatter rounds).
+        // BF16/U8/I64/F16 run native packed-word kernels; F64 uses a native
+        // array<f64> store when the adapter has SHADER_F64. Only F64 on an
+        // adapter without SHADER_F64 falls back to the exact F32 hub below.
         if !matches!(
             self.dtype,
             DType::F32
@@ -12942,11 +12941,15 @@ fn main(
         {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu scatter_set").bt());
         }
-        if matches!(
-            self.dtype,
-            DType::F16 | DType::BF16 | DType::U8 | DType::I64 | DType::F64
-        ) || wgpu_f16_emulates_f32(&self.device, self.dtype)
-        {
+        // Zero-size inputs: no invocation can write anything. Skip the dispatch
+        // (wgpu rejects zero-sized storage bindings) and match CPU's no-op.
+        if src_l.shape().elem_count() == 0 || ids_l.shape().elem_count() == 0 {
+            return Ok(());
+        }
+        if self.dtype == DType::F64 && !wgpu_shader_f64_enabled(&self.device) {
+            // GPUEmulated fallback (no SHADER_F64): decode the whole dst to
+            // F32, scatter, encode back. Residual precision loss; both tested
+            // adapters expose SHADER_F64 so this path is not hit on them.
             let dst_dtype = self.dtype;
             let mut dst_f32 = self.to_dtype(dst_l, DType::F32)?;
             let src_f32 = src.to_dtype(&src_l, DType::F32)?;
@@ -13012,8 +13015,15 @@ fn main(
         ];
         let shader = match self.dtype {
             DType::F32 => candle_wgpu_kernels::set_rows_f32_shader(WG_SIZE),
-            DType::F16 => candle_wgpu_kernels::set_rows_f16_shader(WG_SIZE),
-            DType::U32 => candle_wgpu_kernels::set_rows_u32_shader(WG_SIZE),
+            DType::F16 if wgpu_shader_f16_enabled(&self.device) => {
+                candle_wgpu_kernels::set_rows_f16_shader(WG_SIZE)
+            }
+            DType::F16 => candle_wgpu_kernels::set_rows_set_f16_emulated_shader(WG_SIZE),
+            DType::BF16 => candle_wgpu_kernels::set_rows_set_bf16_shader(WG_SIZE),
+            DType::U8 => candle_wgpu_kernels::set_rows_set_u8_shader(WG_SIZE),
+            DType::U32 | DType::I32 => candle_wgpu_kernels::set_rows_u32_shader(WG_SIZE),
+            DType::I64 => candle_wgpu_kernels::set_rows_set_i64_shader(WG_SIZE),
+            DType::F64 => candle_wgpu_kernels::set_rows_set_f64_shader(WG_SIZE),
             _ => None,
         }
         .ok_or_else(|| Error::Msg("wgpu shader set_rows.wgsl not embedded".into()).bt())?;
@@ -13062,34 +13072,47 @@ fn main(
             compact.copy_strided_src(self, dst_l.start_offset(), dst_l)?;
             return Ok(());
         }
-        // Native: F32 (f32 CAS), F16 (packed-half CAS), U32 (atomicAdd),
-        // U8 (byte-lane CAS), I64 (u64-word integer CAS pair),
-        // F64 (u64-word f64 CAS pair). BF16 routes via the F32 hub
-        // (GPUEmulated: decode self+src to f32, add, encode back into self).
+        // Native: F32 (f32 CAS), F16 (native packed-half CAS when SHADER_F16,
+        // else packed-u16 emulation), BF16 (packed-u16 CAS), U32 (atomicAdd),
+        // U8 (byte-lane CAS, wrapping), I64 (lo/hi atomicAdd pair), F64
+        // (software binary64 add on lo/hi CAS pair when SHADER_F64). Only F64
+        // on an adapter without SHADER_F64 falls back to the F32 hub below.
         if self.dtype != src.dtype
             || !matches!(
                 self.dtype,
-                DType::F32 | DType::F16 | DType::U32 | DType::U8 | DType::I64
+                DType::F32
+                    | DType::F16
+                    | DType::BF16
+                    | DType::U32
+                    | DType::U8
+                    | DType::I64
+                    | DType::F64
             )
         {
-            // BF16 and F64 route through the F32 hub (GPUEmulated): WGSL has no
-            // u32-pair->f64 bitcast for a native CAS path.
-            if matches!(self.dtype, DType::BF16 | DType::F64) && self.dtype == src.dtype {
-                let mut dst_f32 = WgpuStorage::to_dtype(self, dst_l, DType::F32)?;
-                let src_f32 = src.to_dtype(&src_l, DType::F32)?;
-                let contig_dst = Layout::contiguous(dst_l.shape());
-                let contig_src = Layout::contiguous(src_l.shape());
-                dst_f32.run_scatter_add_last_dim_f32(
-                    &contig_dst,
-                    &ids,
-                    &ids_l,
-                    &src_f32,
-                    &contig_src,
-                )?;
-                let encoded = dst_f32.to_dtype(&contig_dst, self.dtype)?;
-                return encoded.copy_strided_src(self, dst_l.start_offset(), &contig_dst);
-            }
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu scatter_add").bt());
+        }
+        // Zero-size inputs: no invocation can write anything. Skip the dispatch
+        // (wgpu rejects zero-sized storage bindings) and match CPU's no-op.
+        if src_l.shape().elem_count() == 0 || ids_l.shape().elem_count() == 0 {
+            return Ok(());
+        }
+        if self.dtype == DType::F64 && !wgpu_shader_f64_enabled(&self.device) {
+            // GPUEmulated fallback (no SHADER_F64): decode self+src to F32, add,
+            // encode back into self. Residual precision loss; both tested
+            // adapters expose SHADER_F64 so this path is not hit on them.
+            let mut dst_f32 = WgpuStorage::to_dtype(self, dst_l, DType::F32)?;
+            let src_f32 = src.to_dtype(&src_l, DType::F32)?;
+            let contig_dst = Layout::contiguous(dst_l.shape());
+            let contig_src = Layout::contiguous(src_l.shape());
+            dst_f32.run_scatter_add_last_dim_f32(
+                &contig_dst,
+                &ids,
+                &ids_l,
+                &src_f32,
+                &contig_src,
+            )?;
+            let encoded = dst_f32.to_dtype(&contig_dst, self.dtype)?;
+            return encoded.copy_strided_src(self, dst_l.start_offset(), &contig_dst);
         }
         let rank = dst_l.dims().len();
         if rank == 0 {
@@ -13154,10 +13177,15 @@ fn main(
             buffer_binding(3, &param_buffer),
         ];
         let shader = match self.dtype {
-            DType::F16 => candle_wgpu_kernels::set_rows_add_f16_shader(WG_SIZE),
+            DType::F16 if wgpu_shader_f16_enabled(&self.device) => {
+                candle_wgpu_kernels::set_rows_add_f16_shader(WG_SIZE)
+            }
+            DType::F16 => candle_wgpu_kernels::set_rows_add_f16_emulated_shader(WG_SIZE),
+            DType::BF16 => candle_wgpu_kernels::set_rows_add_bf16_shader(WG_SIZE),
             DType::U32 => candle_wgpu_kernels::set_rows_add_u32_shader(WG_SIZE),
             DType::U8 => candle_wgpu_kernels::set_rows_add_u8_shader(WG_SIZE),
             DType::I64 => candle_wgpu_kernels::set_rows_add_i64_shader(WG_SIZE),
+            DType::F64 => candle_wgpu_kernels::set_rows_add_f64_shader(WG_SIZE),
             _ => candle_wgpu_kernels::set_rows_add_f32_shader(WG_SIZE),
         }
         .ok_or_else(|| Error::Msg("wgpu shader set_rows.wgsl not embedded".into()).bt())?;
@@ -18347,13 +18375,7 @@ impl BackendStorage for WgpuStorage {
         self.copy_strided_src(&mut dst_p, 0, &dst_perm_l)?;
         // 1-D index tensors index the moved dim; do not apply rank-N permute to ids.
         let (ids_p, ids_pl) = if ids_l.dims().len() == 1 {
-            if ids_l.is_contiguous() && ids_l.start_offset() == 0 {
-                (ids.try_clone(ids_l)?, Layout::contiguous(ids_l.shape()))
-            } else {
-                let mut compact = unsafe { ids.device.alloc_uninit(ids_l.shape(), ids.dtype)? };
-                ids.copy_strided_src(&mut compact, 0, ids_l)?;
-                (compact, Layout::contiguous(ids_l.shape()))
-            }
+            ids.materialize_contiguous(ids_l)?
         } else {
             permute_contiguous(ids, ids_l)?
         };

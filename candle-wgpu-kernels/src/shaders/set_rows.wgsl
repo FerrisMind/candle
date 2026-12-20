@@ -96,48 +96,17 @@ fn atomic_add_u8(dst_u8_idx: u32, value: u32) {
     }
 }
 
-// i64: two u32 words per element — integer 64-bit add via CAS pair with
-// rollback on race. (f64 scatter-add is routed through the F32 hub on the
-// host side; WGSL cannot bitcast u32 pairs to f64 without f64 storage.)
+// i64: two u32 words per element. Two independent wrapping 32-bit atomic adds:
+// the carry is derived from the old low word returned by atomicAdd, so
+// concurrent duplicate-id adds never lose a carry and the final 64-bit sum
+// matches CPU wrapping addition exactly. The pair is only transiently torn
+// between the two atomicAdds (no invocation reads the pair mid-dispatch).
 fn atomic_add_i64(dst_elem_idx: u32, add_lo: u32, add_hi: u32) {
     let w0 = dst_elem_idx * 2u;
     let w1 = w0 + 1u;
-    loop {
-        let old_lo = atomicLoad(&dst[w0]);
-        let old_hi = atomicLoad(&dst[w1]);
-        let new_lo = add_u32_sum(old_lo, add_lo);
-        let c = add_u32_carry(old_lo, add_lo);
-        let new_hi = old_hi + add_hi + c;
-        let r_hi = atomicCompareExchangeWeak(&dst[w1], old_hi, new_hi);
-        if !r_hi.exchanged {
-            continue;
-        }
-        let r_lo = atomicCompareExchangeWeak(&dst[w0], old_lo, new_lo);
-        if !r_lo.exchanged {
-            // Roll hi back to old value; give up silently if raced again.
-            loop {
-                let cur_hi = atomicLoad(&dst[w1]);
-                if cur_hi != new_hi {
-                    break;
-                }
-                let r2 = atomicCompareExchangeWeak(&dst[w1], cur_hi, old_hi);
-                if r2.exchanged {
-                    break;
-                }
-            }
-            continue;
-        }
-        return;
-    }
-}
-
-fn add_u32_sum(a: u32, b: u32) -> u32 {
-    return a + b;
-}
-
-fn add_u32_carry(a: u32, b: u32) -> u32 {
-    // returns carry-out (0 or 1) of a + b
-    return select(0u, 1u, (a + b) < a);
+    let old_lo = atomicAdd(&dst[w0], add_lo);
+    let carry = select(0u, 1u, (old_lo + add_lo) < old_lo);
+    atomicAdd(&dst[w1], add_hi + carry);
 }
 #endif
 

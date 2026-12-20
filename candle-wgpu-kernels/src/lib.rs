@@ -1086,7 +1086,8 @@ pub fn set_rows_add_u8_shader(workgroup_size: u32) -> Option<ShaderSource> {
     })
 }
 
-/// i64 scatter-add: two u32 words per element, integer carry CAS pair.
+/// i64 scatter-add: two u32 words per element, wrapping atomicAdd pair (carry
+/// derived from the old low word).
 pub fn set_rows_add_i64_shader(workgroup_size: u32) -> Option<ShaderSource> {
     cached_shader((38u8, workgroup_size), || {
         let source = get("set_rows.wgsl")?.source();
@@ -1102,6 +1103,77 @@ pub fn set_rows_add_i64_shader(workgroup_size: u32) -> Option<ShaderSource> {
             ("DST_TYPE".to_string(), "u32".to_string()),
             ("VEC_SIZE".to_string(), "1".to_string()),
         ];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
+}
+
+/// Packed-word scatter kernels (set_rows_packed.wgsl): bf16 / emulated f16 /
+/// u8 / i64 destination words updated with word-level atomic RMW, no
+/// `enable f16` (works on adapters without SHADER_F16).
+fn set_rows_packed_shader(
+    tag: u8,
+    workgroup_size: u32,
+    mode: &'static str,
+    add: bool,
+) -> Option<ShaderSource> {
+    cached_shader((tag, workgroup_size), move || {
+        let source = get("set_rows_packed.wgsl")?.source();
+        let mut defines = vec![mode.to_string()];
+        if add {
+            defines.push("ADD".to_string());
+        }
+        let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        Some(preprocess(source, &defines, &replacements, DType::F32))
+    })
+}
+
+/// bf16 scatter_set: packed-u16 CAS half-word store (no F32 hub round-trip).
+pub fn set_rows_set_bf16_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    set_rows_packed_shader(80u8, workgroup_size, "MODE_BF16", false)
+}
+
+/// bf16 scatter_add: packed-u16 CAS add (f32 add + NaN-safe RNE bf16 encode).
+pub fn set_rows_add_bf16_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    set_rows_packed_shader(81u8, workgroup_size, "MODE_BF16", true)
+}
+
+/// f16 scatter_set for adapters without SHADER_F16: packed-u16 CAS store.
+pub fn set_rows_set_f16_emulated_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    set_rows_packed_shader(82u8, workgroup_size, "MODE_F16_EMU", false)
+}
+
+/// f16 scatter_add for adapters without SHADER_F16: packed-u16 CAS add with
+/// bit-exact RNE f32->f16 encode.
+pub fn set_rows_add_f16_emulated_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    set_rows_packed_shader(83u8, workgroup_size, "MODE_F16_EMU", true)
+}
+
+/// u8 scatter_set: byte-lane CAS store on the containing u32 word.
+pub fn set_rows_set_u8_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    set_rows_packed_shader(84u8, workgroup_size, "MODE_U8", false)
+}
+
+/// i64 scatter_set: lo/hi word pair store with CAS + validation.
+pub fn set_rows_set_i64_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    set_rows_packed_shader(85u8, workgroup_size, "MODE_I64", false)
+}
+
+/// Native f64 scatter_set (array<f64>; requires SHADER_F64).
+pub fn set_rows_set_f64_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((86u8, workgroup_size), || {
+        let source = get("set_rows_f64.wgsl")?.source();
+        let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
+        Some(preprocess(source, &[], &replacements, DType::F32))
+    })
+}
+
+/// f64 scatter_add: bit-exact software binary64 add on the lo/hi atomic word
+/// pair (no `enable f16`, no F32 hub round-trip).
+pub fn set_rows_add_f64_shader(workgroup_size: u32) -> Option<ShaderSource> {
+    cached_shader((87u8, workgroup_size), || {
+        let source = get("set_rows_f64.wgsl")?.source();
+        let defines = vec!["ADD".to_string()];
+        let replacements = vec![("WG_SIZE".to_string(), workgroup_size.to_string())];
         Some(preprocess(source, &defines, &replacements, DType::F32))
     })
 }
@@ -2390,6 +2462,83 @@ mod tests {
         assert!(source.contains("enable f16;"));
         assert!(source.contains("atomic_add_f16"));
         assert!(!source.contains("atomic_add_f32"));
+    }
+
+    #[test]
+    fn set_rows_packed_shaders_have_no_f16_tokens() {
+        let variants: [(&str, Option<ShaderSource>, &[&str]); 8] = [
+            (
+                "bf16 set",
+                super::set_rows_set_bf16_shader(256),
+                &["MODE_BF16", "atomic_set_half", "bf16_bits"],
+            ),
+            (
+                "bf16 add",
+                super::set_rows_add_bf16_shader(256),
+                &["atomic_add_half", "bf16_bits", "bf16_to_f32"],
+            ),
+            (
+                "f16 emu set",
+                super::set_rows_set_f16_emulated_shader(256),
+                &["atomic_set_half", "f32_to_f16_bits"],
+            ),
+            (
+                "f16 emu add",
+                super::set_rows_add_f16_emulated_shader(256),
+                &["atomic_add_half", "f32_to_f16_bits"],
+            ),
+            (
+                "u8 set",
+                super::set_rows_set_u8_shader(256),
+                &["atomic_set_u8"],
+            ),
+            (
+                "u8 add",
+                super::set_rows_add_u8_shader(256),
+                &["atomic_add_u8", "& 0xFFu"],
+            ),
+            (
+                "i64 set",
+                super::set_rows_set_i64_shader(256),
+                &["atomic_set_i64"],
+            ),
+            (
+                "i64 add",
+                super::set_rows_add_i64_shader(256),
+                &["atomic_add_i64", "atomicAdd(&dst[w0]", "atomicAdd(&dst[w1]"],
+            ),
+        ];
+        for (label, shader, needles) in variants {
+            let source = shader.unwrap_or_else(|| panic!("{label} shader missing"));
+            assert!(
+                !source.lines().any(|l| l.trim() == "enable f16;"),
+                "{label} must not enable f16"
+            );
+            assert_no_f16_type_tokens(&source, label);
+            for needle in needles {
+                assert!(
+                    source.contains(needle),
+                    "{label} missing expected helper `{needle}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn set_rows_f64_shaders_are_native_and_f16_free() {
+        let set = super::set_rows_set_f64_shader(256).expect("f64 set shader");
+        assert!(set.contains("array<f64>"));
+        assert!(set.contains("dst[dst_pos] = src[src_pos]"));
+        assert!(!set.contains("enable f64"), "naga rejects enable f64");
+        assert!(!set.contains("f64_add_bits"));
+        assert_no_f16_type_tokens(&set, "f64 set");
+
+        let add = super::set_rows_add_f64_shader(256).expect("f64 add shader");
+        assert!(add.contains("fn f64_add_bits"));
+        assert!(add.contains("fn atomic_add_f64"));
+        assert!(add.contains("atomic<u32>"));
+        assert!(!add.contains("enable f64"), "naga rejects enable f64");
+        assert_no_f16_type_tokens(&add, "f64 add");
     }
 
     #[test]
