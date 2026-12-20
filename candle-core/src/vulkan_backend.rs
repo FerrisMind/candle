@@ -588,6 +588,23 @@ struct VulkanBatchedGemvParams {
     batch_stride_d: u32,
 }
 
+/// Push-constant layout for the m == 1 N-major GEMV (`gemv_nmajor_*`): B is
+/// stored (k, n) with n contiguous, read in place without a transpose copy.
+/// Mirrors the GLSL `parameter` block in `gemv_nmajor.comp` (9 u32s).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VulkanGemvNmajorParams {
+    k_dim: u32,
+    n_dim: u32,
+    offset_a: u32,
+    offset_b: u32,
+    offset_d: u32,
+    stride_a: u32,
+    stride_b: u32,
+    bias_offset: u32,
+    has_bias: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct VulkanMatVecIdParams {
@@ -8207,6 +8224,76 @@ impl VulkanStorage {
         Ok(dst)
     }
 
+    /// m == 1 rank-2 GEMV for an N-major (k, n) RHS (B40).
+    ///
+    /// `rhs` is stored (k, n) with n contiguous (stride_b = row stride >= n),
+    /// the layout of a contiguous user `x @ w` or a pre-transposed cache. The
+    /// generic m == 1 path first materialises a (n, k) transposed copy (180 MB
+    /// for [1,4096]@[4096,11008]); `gemv_nmajor_*` reads the weight in place:
+    /// 32 lanes cover 32 consecutive output columns (coalesced along n) and 8
+    /// warps split K, reducing through shared memory. Accumulates in F32 and
+    /// casts back to the activation dtype for F16/BF16, matching the K-major
+    /// GEMV output semantics. Optional F32 bias (matmul_bias) is added at the
+    /// store.
+    #[allow(clippy::too_many_arguments)]
+    fn run_gemv_nmajor(
+        &self,
+        rhs: &Self,
+        lhs_layout: &Layout,
+        rhs_layout: &Layout,
+        b: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        bias: Option<&Self>,
+    ) -> Result<Self> {
+        debug_assert_eq!(m, 1);
+        debug_assert_eq!(b, 1);
+        let dst_shape = Shape::from(vec![b, m, n]);
+        let dst = unsafe { self.device.alloc_uninit(&dst_shape, DType::F32)? };
+        let params = VulkanGemvNmajorParams {
+            k_dim: k.try_into()?,
+            n_dim: n.try_into()?,
+            offset_a: lhs_layout.start_offset().try_into()?,
+            offset_b: rhs_layout.start_offset().try_into()?,
+            offset_d: 0,
+            stride_a: lhs_layout.stride()[1].try_into()?,
+            stride_b: rhs_layout.stride()[0].try_into()?,
+            bias_offset: 0,
+            has_bias: u32::from(bias.is_some()),
+        };
+        let spirv_name = match self.dtype {
+            DType::F32 => "gemv_nmajor_f32",
+            DType::F16 => "gemv_nmajor_f16",
+            DType::BF16 => "gemv_nmajor_bf16",
+            other => {
+                return Err(Error::UnsupportedDTypeForOp(other, "vulkan gemv_nmajor").bt());
+            }
+        };
+        let spirv = candle_vulkan_kernels::spirv(spirv_name)
+            .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
+        // Binding 3 is the bias buffer; when no bias was passed, alias the
+        // read-only activation buffer so the binding stays valid (the shader
+        // guards the read with `has_bias`).
+        let bias_buffer = bias.map_or(&self.buffer, |b| &b.buffer);
+        let bindings = [
+            VulkanBinding::Storage(&self.buffer),
+            VulkanBinding::Storage(&rhs.buffer),
+            VulkanBinding::Storage(&dst.buffer),
+            VulkanBinding::Storage(bias_buffer),
+        ];
+        let workgroups = (n.div_ceil(32).try_into()?, 1u32, 1u32);
+        self.device
+            .run_compute_3d(spirv, &bindings, Some(any_as_bytes(&params)), workgroups)?;
+        if self.dtype != DType::F32 {
+            let out_l = Layout::contiguous(dst_shape);
+            let out = dst.to_dtype(&out_l, self.dtype)?;
+            Ok(out)
+        } else {
+            Ok(dst)
+        }
+    }
+
     fn materialize_to_f32(&self, layout: &Layout) -> Result<Self> {
         if self.dtype == DType::F32 {
             if layout.is_contiguous() && layout.start_offset() == 0 {
@@ -12708,6 +12795,55 @@ impl VulkanStorage {
             && Self::batched_gemv_inner_contiguous(rhs_l)
         {
             let dst = lhs.run_ctx_gemv_f32(rhs, &lhs_layout, rhs_l, b, m, n, k)?;
+            drop(lhs_contiguous);
+            return Ok(dst);
+        }
+
+        // B40: m == 1 rank-2 GEMV with an N-major (k, n) RHS. Reading the
+        // weight in place avoids the (n, k) transpose copy below; the fast
+        // path requires n contiguous (stride[1] == 1), row stride >= n and
+        // 32-bit kernel indexing. K-major RHS layouts (including a transposed
+        // (n, k) weight view, stride[0] == 1) do not match and keep their
+        // existing GEMV path unchanged.
+        let rhs_nmajor_m1 = rank == 2
+            && b == 1
+            && m == 1
+            && matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16)
+            && lhs_layout.is_contiguous()
+            && lhs_layout.start_offset() == 0
+            && rhs_l.dims()[0] == k
+            && rhs_l.dims()[1] == n
+            && k > 0
+            && n > 0
+            && rhs_l.stride()[1] == 1
+            && rhs_l.stride()[0] >= n
+            && (bias.is_none() || self.dtype == DType::F32)
+            && {
+                let u32_max = u32::MAX as usize;
+                let stride_a = lhs_layout.stride()[1];
+                let stride_b = rhs_l.stride()[0];
+                let offset_a = lhs_layout.start_offset();
+                let offset_b = rhs_l.start_offset();
+                let max_a = (k - 1)
+                    .checked_mul(stride_a)
+                    .and_then(|v| offset_a.checked_add(v));
+                let max_b = (k - 1)
+                    .checked_mul(stride_b)
+                    .and_then(|v| offset_b.checked_add(v))
+                    .and_then(|v| v.checked_add(n - 1));
+                k <= u32_max
+                    && n <= u32_max
+                    && stride_a <= u32_max
+                    && stride_b <= u32_max
+                    && offset_a <= u32_max
+                    && offset_b <= u32_max
+                    && matches!(max_a, Some(v) if v <= u32_max)
+                    && matches!(max_b, Some(v) if v <= u32_max)
+                    && (n.div_ceil(32) as u64)
+                        <= self.device.inner.max_workgroup_count_x.max(1) as u64
+            };
+        if rhs_nmajor_m1 {
+            let dst = lhs.run_gemv_nmajor(rhs, &lhs_layout, rhs_l, b, m, n, k, bias)?;
             drop(lhs_contiguous);
             return Ok(dst);
         }

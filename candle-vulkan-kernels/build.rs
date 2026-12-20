@@ -1162,6 +1162,22 @@ fn generate_candle_spirv_modules(
             candle_shaders_dir.join("batched_gemv_f16.comp"),
             &[],
         ),
+        // B40: N-major (k, n) m == 1 GEMV reading the weight in place.
+        (
+            "gemv_nmajor_f32",
+            candle_shaders_dir.join("gemv_nmajor.comp"),
+            &["GEMV_F32"],
+        ),
+        (
+            "gemv_nmajor_f16",
+            candle_shaders_dir.join("gemv_nmajor.comp"),
+            &["GEMV_F16"],
+        ),
+        (
+            "gemv_nmajor_bf16",
+            candle_shaders_dir.join("gemv_nmajor.comp"),
+            &["GEMV_BF16"],
+        ),
         (
             "rope_layernorm_f32",
             candle_shaders_dir.join("rope_layernorm.comp"),

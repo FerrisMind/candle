@@ -1,0 +1,149 @@
+#version 450
+
+#if defined(GEMV_F16)
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#elif defined(GEMV_BF16)
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+
+// N-major m == 1 matrix-vector product (B40):
+//   out[i] = sum_k A[k] * B[k, i]
+// where B is stored row-major (k, n) with the output dimension n contiguous
+// (stride_b = row stride, column stride == 1). This is the layout produced by
+// a user `x @ w` with contiguous (k, n) w, or a pre-transposed weight cache.
+// The generic m == 1 path transposes B into a (n, k) copy first (180 MB for
+// [1,4096]@[4096,11008]); this kernel reads B in place.
+//
+// Thread mapping (same portable pattern as ctx_gemv_f32.comp):
+//   workgroup = K_SPLIT (8) warps x 32 lanes.
+//   lane  -> output column within a 32-wide tile (adjacent lanes read adjacent
+//            B elements at the same k -> fully coalesced along n);
+//   warp  -> one contiguous k-slice of the reduction.
+// Each warp accumulates its k-slice in F32 (4 independent accumulators for
+// memory-level parallelism), then the 8 partials are summed through shared
+// memory in fixed slice order (deterministic run-to-run).
+//
+// A : (1, k) activation, element stride stride_a (normally 1)
+// B : (k, n) N-major weight, offset_b + kk*stride_b + out_idx
+// D : (1, n) F32 accumulator output (caller casts to F16/BF16 afterwards)
+// Bias : optional F32 bias[n] added at the store (has_bias != 0).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform parameter {
+    uint k_dim;       // reduction length K
+    uint n_dim;       // output length N
+    uint offset_a;    // activation start offset (elements)
+    uint offset_b;    // weight start offset (elements)
+    uint offset_d;    // output start offset (elements)
+    uint stride_a;    // activation element stride along k
+    uint stride_b;    // weight row stride along k (>= n_dim)
+    uint bias_offset; // bias start offset (elements)
+    uint has_bias;    // 0 = no bias, 1 = add bias[out_idx]
+} p;
+
+const uint K_SPLIT = 8u;
+const uint N_TILE = 32u;
+
+shared float sh_part[K_SPLIT][N_TILE];
+
+#if defined(GEMV_F16)
+#define GEMV_ELEM float16_t
+float gemv_to_f32(float16_t v) { return float(v); }
+#elif defined(GEMV_BF16)
+#define GEMV_ELEM uint16_t
+float gemv_to_f32(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+#else
+#define GEMV_ELEM float
+float gemv_to_f32(float v) { return v; }
+#endif
+
+layout(binding = 0) readonly buffer SrcA {
+    GEMV_ELEM data_a[];
+};
+layout(binding = 1) readonly buffer SrcB {
+    GEMV_ELEM data_b[];
+};
+layout(binding = 2) writeonly buffer Dst {
+    float data_d[];
+};
+layout(binding = 3) readonly buffer Bias {
+    float data_bias[];
+};
+
+void main() {
+    const uint wslice = gl_LocalInvocationID.x / N_TILE; // k-slice (0..K_SPLIT-1)
+    const uint lane = gl_LocalInvocationID.x % N_TILE;   // output column in tile
+    const uint out_idx = gl_WorkGroupID.x * N_TILE + lane;
+    const bool valid = out_idx < p.n_dim;
+
+    // Contiguous k-slice for this warp, split without overflowing k_dim * K_SPLIT.
+    const uint q = p.k_dim / K_SPLIT;
+    const uint r = p.k_dim % K_SPLIT;
+    const uint k_start = wslice * q + min(wslice, r);
+    const uint k_end = k_start + q + ((wslice < r) ? 1u : 0u);
+
+    float acc = 0.0f;
+    if (valid) {
+        const uint a_base = p.offset_a;
+        const uint b_base = p.offset_b + out_idx;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+        uint kk = k_start;
+        while (k_end - kk >= 4u) {
+            const uint k0 = kk;
+            const uint k1 = kk + 1u;
+            const uint k2 = kk + 2u;
+            const uint k3 = kk + 3u;
+            acc0 = fma(
+                gemv_to_f32(data_a[a_base + k0 * p.stride_a]),
+                gemv_to_f32(data_b[b_base + k0 * p.stride_b]),
+                acc0
+            );
+            acc1 = fma(
+                gemv_to_f32(data_a[a_base + k1 * p.stride_a]),
+                gemv_to_f32(data_b[b_base + k1 * p.stride_b]),
+                acc1
+            );
+            acc2 = fma(
+                gemv_to_f32(data_a[a_base + k2 * p.stride_a]),
+                gemv_to_f32(data_b[b_base + k2 * p.stride_b]),
+                acc2
+            );
+            acc3 = fma(
+                gemv_to_f32(data_a[a_base + k3 * p.stride_a]),
+                gemv_to_f32(data_b[b_base + k3 * p.stride_b]),
+                acc3
+            );
+            kk += 4u;
+        }
+        acc = (acc0 + acc1) + (acc2 + acc3);
+        while (kk < k_end) {
+            acc = fma(
+                gemv_to_f32(data_a[a_base + kk * p.stride_a]),
+                gemv_to_f32(data_b[b_base + kk * p.stride_b]),
+                acc
+            );
+            kk += 1u;
+        }
+    }
+
+    sh_part[wslice][lane] = acc;
+    barrier();
+
+    if (wslice == 0u && valid) {
+        float sum = sh_part[0][lane];
+        for (uint t = 1u; t < K_SPLIT; ++t) {
+            sum += sh_part[t][lane];
+        }
+        if (p.has_bias != 0u) {
+            sum += data_bias[p.bias_offset + out_idx];
+        }
+        data_d[p.offset_d + out_idx] = sum;
+    }
+}
