@@ -11,8 +11,21 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-fn normalize_dtype_for_device(dtype: DType, _dev: &Device) -> DType {
-    dtype
+/// Loads a tensor from the mmap, converting to the target dtype on the host
+/// before uploading to non-CPU devices so the accelerator never holds both the
+/// file dtype and the converted copy.
+fn load_mmaped_safetensors(
+    tensors: &candle::safetensors::MmapedSafetensors,
+    name: &str,
+    dtype: DType,
+    dev: &Device,
+) -> Result<Tensor> {
+    let view = tensors.get(name)?;
+    if dev.is_cpu() || view.dtype() == dtype.into() {
+        Ok(view.load(dev)?.to_dtype(dtype)?)
+    } else {
+        Ok(view.load(&Device::Cpu)?.to_dtype(dtype)?.to_device(dev)?)
+    }
 }
 
 /// A structure used to retrieve variables, these variables can either come from storage or be
@@ -132,7 +145,6 @@ impl Backend for Box<dyn SimpleBackend + '_> {
 
 impl<B: Backend> VarBuilderArgs<'_, B> {
     pub fn new_with_args(backend: B, dtype: DType, dev: &Device) -> Self {
-        let dtype = normalize_dtype_for_device(dtype, dev);
         let data = TensorData {
             backend: Arc::new(backend),
             device: dev.clone(),
@@ -201,7 +213,6 @@ impl<B: Backend> VarBuilderArgs<'_, B> {
 
     /// Clone the VarBuilder tweaking its dtype
     pub fn to_dtype(&self, dtype: DType) -> Self {
-        let dtype = normalize_dtype_for_device(dtype, &self.data.device);
         Self {
             data: self.data.clone(),
             path: self.path.clone(),
@@ -249,7 +260,6 @@ impl<B: Backend> VarBuilderArgs<'_, B> {
     /// Retrieve the tensor associated with the given name & dtype at the current path.
     pub fn get_unchecked_dtype(&self, name: &str, dtype: DType) -> Result<Tensor> {
         let name = self.path(name);
-        let dtype = normalize_dtype_for_device(dtype, &self.data.device);
         self.data
             .backend
             .get_unchecked(&name, dtype, &self.data.device)
@@ -276,7 +286,6 @@ impl<B: Backend> VarBuilderArgs<'_, B> {
         dtype: DType,
     ) -> Result<Tensor> {
         let path = self.path(name);
-        let dtype = normalize_dtype_for_device(dtype, &self.data.device);
         self.data
             .backend
             .get(s.into(), &path, hints, dtype, &self.data.device)
@@ -284,7 +293,7 @@ impl<B: Backend> VarBuilderArgs<'_, B> {
 
     /// Set the device of the VarBuilder.
     pub fn set_device(self, device: Device) -> Self {
-        let dtype = normalize_dtype_for_device(self.data.dtype, &device);
+        let dtype = self.data.dtype;
         Self {
             data: Arc::new(TensorData {
                 backend: self.data.backend.clone(),
@@ -298,7 +307,6 @@ impl<B: Backend> VarBuilderArgs<'_, B> {
 
     /// Set the dtype of the VarBuilder.
     pub fn set_dtype(self, dtype: DType) -> Self {
-        let dtype = normalize_dtype_for_device(dtype, &self.data.device);
         Self {
             data: Arc::new(TensorData {
                 backend: self.data.backend.clone(),
@@ -616,7 +624,7 @@ impl SimpleBackend for candle::safetensors::MmapedSafetensors {
         dtype: DType,
         dev: &Device,
     ) -> Result<Tensor> {
-        let tensor = self.load(name, dev)?.to_dtype(dtype)?;
+        let tensor = load_mmaped_safetensors(self, name, dtype, dev)?;
         if tensor.shape() != &s {
             Err(candle::Error::UnexpectedShape {
                 msg: format!("shape mismatch for {name}"),
@@ -629,7 +637,7 @@ impl SimpleBackend for candle::safetensors::MmapedSafetensors {
     }
 
     fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> Result<Tensor> {
-        self.load(name, dev)?.to_dtype(dtype)
+        load_mmaped_safetensors(self, name, dtype, dev)
     }
 
     fn contains_tensor(&self, name: &str) -> bool {
@@ -708,7 +716,6 @@ impl<'a> VarBuilder<'a> {
         dtype: DType,
         device: Device,
     ) -> Self {
-        let dtype = normalize_dtype_for_device(dtype, &device);
         let data = TensorData {
             backend: Arc::new(backend),
             device,

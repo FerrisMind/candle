@@ -81,14 +81,30 @@ fn moe_gemm_fallback(
         experts_ids.to_dtype(DType::U32)?
     };
 
-    let pos_to_expert = Tensor::zeros((assignments,), DType::U32, input.device())?;
-    pos_to_expert.scatter_set(&sorted_token_ids, &experts_ids, 0)?;
-    let max_expert_id = pos_to_expert.max_all()?.to_scalar::<u32>()? as usize;
+    if assignments == 0 {
+        return Tensor::zeros((0, size_n), input.dtype(), input.device());
+    }
+
+    // Group assignments by expert and validate the expert ids on the host. This
+    // replaces the previous device-side scatter + `max_all().to_scalar()`
+    // reduction and the full `[assignments, n, k]` `index_select`
+    // materialization: only the small `[assignments, k]` input rows are
+    // gathered, and each expert's `[n, k]` weight slice is used as a view in a
+    // per-expert matmul.
+    //
+    // Residual tradeoff (A23): `to_vec1` below is still one small device->host
+    // readback (and queue sync) per call on GPU devices, required for host-side
+    // expert grouping on this fallback path. Candle has no shape-preserving
+    // device-side filter/group op usable here, so eliminating this readback
+    // would require a new backend grouping kernel (out of scope for this file).
+    // The `[assignments, n, k]` weight materialization and the `max_all` scalar
+    // sync are gone; this readback is the accepted residual cost.
+    let experts_host = experts_ids.to_vec1::<u32>()?;
+    let max_expert_id = experts_host.iter().copied().max().unwrap_or(0) as usize;
     if max_expert_id >= num_experts {
         candle::bail!("moe_gemm expert id {max_expert_id} out of range for {num_experts} experts");
     }
 
-    let selected_weights = weights.index_select(&pos_to_expert, 0)?;
     let rows = match topk_weights {
         None => input
             .unsqueeze(1)?
@@ -96,10 +112,35 @@ fn moe_gemm_fallback(
             .reshape((assignments, size_k_input))?,
         Some(_) => input.clone(),
     };
-    let mut out = rows
-        .unsqueeze(1)?
-        .matmul(&selected_weights.transpose(1, 2)?)?
-        .squeeze(1)?;
+    // Rows in sorted assignment order: sorted_token_ids[j] is the original
+    // assignment position of sorted entry j.
+    let rows_sorted = rows.index_select(&sorted_token_ids, 0)?;
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < assignments {
+        let expert = experts_host[start] as usize;
+        let mut end = start + 1;
+        while end < assignments && experts_host[end] as usize == expert {
+            end += 1;
+        }
+        let len = end - start;
+        let weight = weights.narrow(0, expert, 1)?.squeeze(0)?;
+        let x = rows_sorted.narrow(0, start, len)?;
+        let out_e = x.matmul(&weight.transpose(0, 1)?)?;
+        chunks.push(out_e);
+        start = end;
+    }
+    let out_sorted = Tensor::cat(&chunks, 0)?;
+    // Undo the sort: inv[sorted_token_ids[j]] = j, so out[i] =
+    // out_sorted[inv[i]] restores the original assignment order.
+    let inv = Tensor::zeros((assignments,), DType::U32, input.device())?;
+    let sorted_positions = Tensor::from_vec(
+        (0..assignments as u32).collect::<Vec<_>>(),
+        (assignments,),
+        input.device(),
+    )?;
+    inv.scatter_set(&sorted_token_ids, &sorted_positions, 0)?;
+    let mut out = out_sorted.index_select(&inv, 0)?;
     if let Some(topk_weights) = topk_weights {
         let gating = topk_weights
             .reshape((assignments, 1))?
@@ -139,7 +180,7 @@ fn moe_gemm_gguf_fused(
     if topk == 0 {
         candle::bail!("moe_gemm_gguf_fused topk must be > 0")
     }
-    let (num_experts, size_n, _size_k) = weights.shape().dims3()?;
+    let (_num_experts, size_n, _size_k) = weights.shape().dims3()?;
     let assignments = sorted_token_ids.dim(0)?;
     if assignments != experts_ids.dim(0)? {
         candle::bail!(
@@ -171,12 +212,12 @@ fn moe_gemm_gguf_fused(
     };
     let pos_to_expert = Tensor::zeros((assignments,), DType::U32, input.device())?;
     pos_to_expert.scatter_set(&sorted_token_ids, &experts_ids, 0)?;
-    let max_expert_id = pos_to_expert.max_all()?.to_scalar::<u32>()? as usize;
-    if max_expert_id >= num_experts {
-        candle::bail!(
-            "moe_gemm_gguf_fused expert id {max_expert_id} out of range for {num_experts} experts"
-        );
-    }
+    // Match the CUDA path: do not reduce/read back the ids on the host here.
+    // A device->host scalar read forces a queue sync per layer (which kills
+    // batching). Id bounds are NOT checked here: the Vulkan/WGPU fused kernels
+    // do not bounds-check expert ids, so bounds must be validated downstream by
+    // `quantized/mod.rs` (`indexed_moe_forward_quantized_gpu`) before the ids
+    // reach the fused kernel. Do not drop that downstream validation.
     let ids = pos_to_expert.reshape((batch, topk))?;
 
     // Fused quantized indexed-MoE: keeps weights quantized and dequantizes only
@@ -627,4 +668,86 @@ pub fn moe_gemm_gguf(
         is_prefill,
         dtype,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle::Device;
+
+    #[test]
+    fn moe_gemm_fallback_empty_assignments() -> Result<()> {
+        let dev = &Device::Cpu;
+        let input = Tensor::zeros((0, 4), DType::F32, dev)?;
+        let weights = Tensor::zeros((2, 3, 4), DType::F32, dev)?;
+        let sorted_token_ids = Tensor::from_vec(Vec::<u32>::new(), (0,), dev)?;
+        let experts_ids = Tensor::from_vec(Vec::<u32>::new(), (0,), dev)?;
+        let out = moe_gemm(
+            &input,
+            &weights,
+            &None,
+            &sorted_token_ids,
+            &experts_ids,
+            1,
+            false,
+        )?;
+        assert_eq!(out.dims2()?, (0, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn moe_gemm_fallback_topk1() -> Result<()> {
+        let dev = &Device::Cpu;
+        let input = Tensor::new(&[[1f32, 2., 3., 4.], [5., 6., 7., 8.]], dev)?;
+        let weights = Tensor::new(
+            &[
+                [[1f32, 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]],
+                [[0f32, 0., 0., 1.], [1., 1., 0., 0.], [0., 1., 1., 0.]],
+            ],
+            dev,
+        )?;
+        let topk_ids = Tensor::new(&[[1u32], [0u32]], dev)?;
+        let (expert_ids, sorted_token_ids) = topk_ids.flatten_all()?.sort_last_dim(true)?;
+        let out = moe_gemm(
+            &input,
+            &weights,
+            &None,
+            &sorted_token_ids,
+            &expert_ids,
+            1,
+            false,
+        )?;
+        assert_eq!(out.dims2()?, (2, 3));
+        assert_eq!(
+            out.to_vec2::<f32>()?,
+            vec![vec![4.0, 3.0, 5.0], vec![5.0, 6.0, 7.0]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn moe_gemm_fallback_out_of_range_expert_id() -> Result<()> {
+        let dev = &Device::Cpu;
+        let input = Tensor::new(&[[1f32, 2., 3., 4.], [5., 6., 7., 8.]], dev)?;
+        let weights = Tensor::zeros((2, 3, 4), DType::F32, dev)?;
+        let sorted_token_ids = Tensor::new(&[0u32, 1u32], dev)?;
+        let experts_ids = Tensor::new(&[0u32, 5u32], dev)?;
+        let res = moe_gemm(
+            &input,
+            &weights,
+            &None,
+            &sorted_token_ids,
+            &experts_ids,
+            1,
+            false,
+        );
+        match res {
+            Ok(_) => panic!("expected out-of-range expert id error"),
+            Err(err) => {
+                let msg = err.to_string();
+                assert!(msg.contains("out of range"), "unexpected error: {msg}");
+            }
+        }
+        Ok(())
+    }
 }

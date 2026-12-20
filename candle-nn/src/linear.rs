@@ -41,14 +41,14 @@ impl Linear {
     /// Vulkan fused `x @ w.t() + bias` (MUL_MAT_ADD). Falls back to unfused
     /// matmul+add when the shape/dtype gate in `ops::mul_mat_add` does not match.
     fn forward_mul_mat_add(weight: &Tensor, x: &Tensor, bias: &Tensor) -> candle::Result<Tensor> {
-        let w_t = weight.t()?.contiguous()?;
+        let w_t = weight.t()?;
         match *x.dims() {
             [b1, b2, m, k] if x.is_contiguous() => {
                 crate::ops::mul_mat_add(&x.reshape((b1 * b2, m, k))?, &w_t, bias)?
                     .reshape((b1, b2, m, ()))
             }
             [b1, b2, _, _] => {
-                let w = weight.broadcast_left((b1, b2))?.t()?.contiguous()?;
+                let w = weight.broadcast_left((b1, b2))?.t()?;
                 crate::ops::mul_mat_add(x, &w, bias)
             }
             [_, _, _] => crate::ops::mul_mat_add(x, &w_t, bias),
@@ -70,28 +70,28 @@ impl super::Module for Linear {
         let x = match *x.dims() {
             [b1, b2, m, k] => {
                 if x.is_contiguous() {
-                    let w = self.weight.t()?.contiguous()?;
+                    let w = self.weight.t()?;
                     x.reshape((b1 * b2 * m, k))?
                         .matmul(&w)?
                         .reshape((b1, b2, m, ()))?
                 } else {
-                    let w = self.weight.broadcast_left((b1, b2))?.t()?.contiguous()?;
+                    let w = self.weight.broadcast_left((b1, b2))?.t()?;
                     x.matmul(&w)?
                 }
             }
             [bsize, m, k] => {
                 if x.is_contiguous() {
-                    let w = self.weight.t()?.contiguous()?;
+                    let w = self.weight.t()?;
                     x.reshape((bsize * m, k))?
                         .matmul(&w)?
                         .reshape((bsize, m, ()))?
                 } else {
-                    let w = self.weight.broadcast_left(bsize)?.t()?.contiguous()?;
+                    let w = self.weight.broadcast_left(bsize)?.t()?;
                     x.matmul(&w)?
                 }
             }
             _ => {
-                let w = self.weight.t()?.contiguous()?;
+                let w = self.weight.t()?;
                 x.matmul(&w)?
             }
         };

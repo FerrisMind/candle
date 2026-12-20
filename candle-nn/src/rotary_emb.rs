@@ -293,17 +293,28 @@ pub fn rope_i(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
         let x0 = xs.index_select(&even_ids, D::Minus1)?;
         let x1 = xs.index_select(&odd_ids, D::Minus1)?;
         let cos = match cos.dims() {
-            [_t, _d] => cos.unsqueeze(0)?.unsqueeze(0)?,
-            [_b, _t, _d] => cos.unsqueeze(1)?,
+            [_t, _d] => cos.narrow(0, 0, seq_len)?.unsqueeze(0)?.unsqueeze(0)?,
+            [_b, _t, _d] => cos.narrow(1, 0, seq_len)?.unsqueeze(1)?,
             dims => candle::bail!("cos/sin has to be 2D or 3D in rope {b_sz} {dims:?}"),
         };
         let sin = match sin.dims() {
-            [_t, _d] => sin.unsqueeze(0)?.unsqueeze(0)?,
-            [_b, _t, _d] => sin.unsqueeze(1)?,
+            [_t, _d] => sin.narrow(0, 0, seq_len)?.unsqueeze(0)?.unsqueeze(0)?,
+            [_b, _t, _d] => sin.narrow(1, 0, seq_len)?.unsqueeze(1)?,
             dims => candle::bail!("cos/sin has to be 2D or 3D in rope {b_sz} {dims:?}"),
         };
         let y0 = (x0.broadcast_mul(&cos)? - x1.broadcast_mul(&sin)?)?;
         let y1 = (x0.broadcast_mul(&sin)? + x1.broadcast_mul(&cos)?)?;
+        // Interleave y0/y1 on the last dim with a single output allocation:
+        // stack produces [b, h, t, d/2, 2] and the final reshape is a view.
+        // On WGPU the strided copy2d gather covers U32/I32 and F32/F16 (F16 only
+        // when SHADER_F16 is enabled, otherwise it falls back to per-row copy
+        // commands, still correct); other dtypes keep the index/scatter path below.
+        if xs.device().is_vulkan() || matches!(xs.dtype(), candle::DType::F32 | candle::DType::F16)
+        {
+            let out =
+                Tensor::stack(&[&y0, &y1], D::Minus1)?.reshape((b_sz, _n_head, seq_len, n_embd))?;
+            return Ok(out);
+        }
         let ids_shape = y0.dims().to_vec();
         let even_ids = even_ids
             .reshape((1, 1, 1, n_embd / 2))?
@@ -980,11 +991,214 @@ pub fn rope_thd(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
         candle::bail!("sin has to be contiguous in rope")
     }
     // Keep WGPU/Vulkan on the tensor-composed path (no custom-op CPU fallthrough).
-    // Layout is (B, T, H, D) — transpose to (B, H, T, D), apply rope, transpose back.
+    // Layout is (B, T, H, D): operate directly on the last dim halves with
+    // broadcast cos/sin and re-concatenate, avoiding the two full transpose
+    // copies the (B, H, T, D) round-trip required.
     if xs.device().is_wgpu() || xs.device().is_vulkan() {
-        let x = xs.transpose(1, 2)?.contiguous()?;
-        let y = rope(&x, cos, sin)?;
-        return y.transpose(1, 2)?.contiguous();
+        let half = n_embd / 2;
+        let cos = match cos.dims() {
+            [_t, _d] => cos.narrow(0, 0, seq_len)?.unsqueeze(0)?.unsqueeze(2)?,
+            [_b, _t, _d] => cos.narrow(1, 0, seq_len)?.unsqueeze(2)?,
+            dims => candle::bail!("cos/sin has to be 2D or 3D in rope {b_sz} {dims:?}"),
+        };
+        let sin = match sin.dims() {
+            [_t, _d] => sin.narrow(0, 0, seq_len)?.unsqueeze(0)?.unsqueeze(2)?,
+            [_b, _t, _d] => sin.narrow(1, 0, seq_len)?.unsqueeze(2)?,
+            dims => candle::bail!("cos/sin has to be 2D or 3D in rope {b_sz} {dims:?}"),
+        };
+        let x0 = xs.narrow(D::Minus1, 0, half)?;
+        let x1 = xs.narrow(D::Minus1, half, n_embd - half)?;
+        let y0 = (x0.broadcast_mul(&cos)? - x1.broadcast_mul(&sin)?)?;
+        let y1 = (x0.broadcast_mul(&sin)? + x1.broadcast_mul(&cos)?)?;
+        return Tensor::cat(&[&y0, &y1], D::Minus1);
     }
     xs.apply_op3_no_bwd(cos, sin, &RotaryEmbThd)
+}
+
+#[cfg(all(test, any(feature = "vulkan", feature = "wgpu")))]
+mod tests {
+    use super::*;
+    use candle::{Device, Result};
+
+    fn assert_close(got: &Tensor, want: &Tensor, what: &str) -> Result<()> {
+        let cpu = Device::Cpu;
+        let diff = (got.to_device(&cpu)? - want)?
+            .abs()?
+            .sum_all()?
+            .to_vec0::<f32>()?;
+        assert!(diff < 1e-4, "{what} parity diff {diff}");
+        Ok(())
+    }
+
+    /// Keep the first `t` rows of each batch from a `(b, t_long, half)` table.
+    fn clip_batched(v: &[f32], b: usize, t_long: usize, t: usize, half: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(b * t * half);
+        for bi in 0..b {
+            let start = bi * t_long * half;
+            out.extend_from_slice(&v[start..start + t * half]);
+        }
+        out
+    }
+
+    fn check_rope_parity(device: &Device) -> Result<()> {
+        let (b, h, t, d) = (2usize, 3, 5, 8);
+        let half = d / 2;
+        let n = b * h * t * d;
+        let src: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let cs_n = t * half;
+        let cos: Vec<f32> = (0..cs_n).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let sin: Vec<f32> = (0..cs_n).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let cpu = Device::Cpu;
+
+        let x_bhtd_dev = Tensor::from_vec(src.clone(), (b, h, t, d), device)?;
+        let x_bhtd_cpu = Tensor::from_vec(src.clone(), (b, h, t, d), &cpu)?;
+        let x_bthd_dev = Tensor::from_vec(src.clone(), (b, t, h, d), device)?;
+        let x_bthd_cpu = Tensor::from_vec(src.clone(), (b, t, h, d), &cpu)?;
+
+        // rope_i: layout (B, H, T, D), 2D cos/sin.
+        let got = rope_i(
+            &x_bhtd_dev,
+            &Tensor::from_vec(cos.clone(), (t, half), device)?,
+            &Tensor::from_vec(sin.clone(), (t, half), device)?,
+        )?;
+        let want = rope_i(
+            &x_bhtd_cpu,
+            &Tensor::from_vec(cos.clone(), (t, half), &cpu)?,
+            &Tensor::from_vec(sin.clone(), (t, half), &cpu)?,
+        )?;
+        assert_close(&got, &want, "rope_i 2d")?;
+
+        // rope_i: 2D cos/sin table longer than seq_len (clipped via narrow).
+        let t_long = t + 3;
+        let cs_long_n = t_long * half;
+        let cos_long: Vec<f32> = (0..cs_long_n).map(|i| ((i as f32) * 0.03).cos()).collect();
+        let sin_long: Vec<f32> = (0..cs_long_n).map(|i| ((i as f32) * 0.03).sin()).collect();
+        let got = rope_i(
+            &x_bhtd_dev,
+            &Tensor::from_vec(cos_long.clone(), (t_long, half), device)?,
+            &Tensor::from_vec(sin_long.clone(), (t_long, half), device)?,
+        )?;
+        let want = rope_i(
+            &x_bhtd_cpu,
+            &Tensor::from_vec(cos_long.clone(), (t_long, half), &cpu)?,
+            &Tensor::from_vec(sin_long.clone(), (t_long, half), &cpu)?,
+        )?;
+        assert_close(&got, &want, "rope_i 2d clipped")?;
+
+        // rope_i: batched 3D (B, T, D/2) cos/sin.
+        let cos_b: Vec<f32> = (0..b * cs_n).map(|i| ((i as f32) * 0.05).cos()).collect();
+        let sin_b: Vec<f32> = (0..b * cs_n).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let got = rope_i(
+            &x_bhtd_dev,
+            &Tensor::from_vec(cos_b.clone(), (b, t, half), device)?,
+            &Tensor::from_vec(sin_b.clone(), (b, t, half), device)?,
+        )?;
+        let want = rope_i(
+            &x_bhtd_cpu,
+            &Tensor::from_vec(cos_b.clone(), (b, t, half), &cpu)?,
+            &Tensor::from_vec(sin_b.clone(), (b, t, half), &cpu)?,
+        )?;
+        assert_close(&got, &want, "rope_i 3d batched")?;
+
+        // rope_i: batched 3D table longer than seq_len. The device path narrows
+        // dim 1 to seq_len (non-contiguous [B, T, D/2] view), so compare against
+        // CPU with the equivalent clipped table.
+        let cs_b_long_n = b * t_long * half;
+        let cos_b_long: Vec<f32> = (0..cs_b_long_n)
+            .map(|i| ((i as f32) * 0.04).cos())
+            .collect();
+        let sin_b_long: Vec<f32> = (0..cs_b_long_n)
+            .map(|i| ((i as f32) * 0.04).sin())
+            .collect();
+        let cos_b_clip = clip_batched(&cos_b_long, b, t_long, t, half);
+        let sin_b_clip = clip_batched(&sin_b_long, b, t_long, t, half);
+        let got = rope_i(
+            &x_bhtd_dev,
+            &Tensor::from_vec(cos_b_long.clone(), (b, t_long, half), device)?,
+            &Tensor::from_vec(sin_b_long.clone(), (b, t_long, half), device)?,
+        )?;
+        let want = rope_i(
+            &x_bhtd_cpu,
+            &Tensor::from_vec(cos_b_clip.clone(), (b, t, half), &cpu)?,
+            &Tensor::from_vec(sin_b_clip.clone(), (b, t, half), &cpu)?,
+        )?;
+        assert_close(&got, &want, "rope_i 3d batched clipped")?;
+
+        // rope_thd: layout (B, T, H, D), 2D cos/sin.
+        let got = rope_thd(
+            &x_bthd_dev,
+            &Tensor::from_vec(cos.clone(), (t, half), device)?,
+            &Tensor::from_vec(sin.clone(), (t, half), device)?,
+        )?;
+        let want = rope_thd(
+            &x_bthd_cpu,
+            &Tensor::from_vec(cos.clone(), (t, half), &cpu)?,
+            &Tensor::from_vec(sin.clone(), (t, half), &cpu)?,
+        )?;
+        assert_close(&got, &want, "rope_thd 2d")?;
+
+        // rope_thd: 2D cos/sin table longer than seq_len (clipped via narrow).
+        let got = rope_thd(
+            &x_bthd_dev,
+            &Tensor::from_vec(cos_long.clone(), (t_long, half), device)?,
+            &Tensor::from_vec(sin_long.clone(), (t_long, half), device)?,
+        )?;
+        let want = rope_thd(
+            &x_bthd_cpu,
+            &Tensor::from_vec(cos_long.clone(), (t_long, half), &cpu)?,
+            &Tensor::from_vec(sin_long.clone(), (t_long, half), &cpu)?,
+        )?;
+        assert_close(&got, &want, "rope_thd 2d clipped")?;
+
+        // rope_thd: batched 3D (B, T, D/2) cos/sin.
+        let got = rope_thd(
+            &x_bthd_dev,
+            &Tensor::from_vec(cos_b.clone(), (b, t, half), device)?,
+            &Tensor::from_vec(sin_b.clone(), (b, t, half), device)?,
+        )?;
+        let want = rope_thd(
+            &x_bthd_cpu,
+            &Tensor::from_vec(cos_b.clone(), (b, t, half), &cpu)?,
+            &Tensor::from_vec(sin_b.clone(), (b, t, half), &cpu)?,
+        )?;
+        assert_close(&got, &want, "rope_thd 3d batched")?;
+
+        // rope_thd: batched 3D table longer than seq_len (clipped via narrow).
+        let got = rope_thd(
+            &x_bthd_dev,
+            &Tensor::from_vec(cos_b_long.clone(), (b, t_long, half), device)?,
+            &Tensor::from_vec(sin_b_long.clone(), (b, t_long, half), device)?,
+        )?;
+        let want = rope_thd(
+            &x_bthd_cpu,
+            &Tensor::from_vec(cos_b_clip, (b, t, half), &cpu)?,
+            &Tensor::from_vec(sin_b_clip, (b, t, half), &cpu)?,
+        )?;
+        assert_close(&got, &want, "rope_thd 3d batched clipped")?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "vulkan")]
+    fn rope_vulkan_parity() -> Result<()> {
+        match Device::new_vulkan(0) {
+            Ok(device) => check_rope_parity(&device),
+            Err(err) => {
+                eprintln!("skipping vulkan rope parity: {err}");
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "wgpu")]
+    fn rope_wgpu_parity() -> Result<()> {
+        match Device::new_wgpu(0) {
+            Ok(device) => check_rope_parity(&device),
+            Err(err) => {
+                eprintln!("skipping wgpu rope parity: {err}");
+                Ok(())
+            }
+        }
+    }
 }

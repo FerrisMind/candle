@@ -1732,21 +1732,44 @@ impl candle::CustomOp3 for Sdpa {
 }
 
 fn sdpa_causal_mask(q_seq: usize, k_seq: usize, device: &candle::Device) -> Result<Tensor> {
-    let offset = k_seq as isize - q_seq as isize;
-    let mask: Vec<f32> = (0..q_seq)
-        .flat_map(|i| {
-            let i = i as isize;
-            (0..k_seq).map(move |j| {
-                let j = j as isize;
-                if j > i + offset {
-                    f32::NEG_INFINITY
-                } else {
-                    0.0
-                }
-            })
-        })
-        .collect();
-    Tensor::from_vec(mask, (1, 1, q_seq, k_seq), device)
+    if q_seq == 0 || k_seq == 0 {
+        return Tensor::zeros((1, 1, q_seq, k_seq), DType::F32, device);
+    }
+    // Keep positions where `j <= i + (k_seq - q_seq)`. Build the mask with
+    // device ops (index arange + broadcast compare + select) instead of
+    // materializing a `q_seq * k_seq` host Vec and uploading it per call.
+    let q_len = match u32::try_from(q_seq) {
+        Ok(v) => v,
+        Err(_) => candle::bail!("sdpa causal q_seq {q_seq} exceeds u32::MAX"),
+    };
+    let k_len = match u32::try_from(k_seq) {
+        Ok(v) => v,
+        Err(_) => candle::bail!("sdpa causal k_seq {k_seq} exceeds u32::MAX"),
+    };
+    let (q_start, k_start) = if k_seq >= q_seq {
+        ((k_seq - q_seq) as u32, 0u32)
+    } else {
+        (0u32, (q_seq - k_seq) as u32)
+    };
+    let q_end = match q_start.checked_add(q_len) {
+        Some(v) => v,
+        None => candle::bail!(
+            "sdpa causal q index range overflows u32 (q_start={q_start}, q_seq={q_seq})"
+        ),
+    };
+    let k_end = match k_start.checked_add(k_len) {
+        Some(v) => v,
+        None => candle::bail!(
+            "sdpa causal k index range overflows u32 (k_start={k_start}, k_seq={k_seq})"
+        ),
+    };
+    let q_idx = Tensor::arange(q_start, q_end, device)?.reshape((q_seq, 1))?;
+    let k_idx = Tensor::arange(k_start, k_end, device)?.reshape((1, k_seq))?;
+    let allowed = k_idx.broadcast_le(&q_idx)?;
+    let zero = Tensor::full(0.0f32, (1, 1), device)?.broadcast_as((q_seq, k_seq))?;
+    let neg_inf = Tensor::full(f32::NEG_INFINITY, (1, 1), device)?.broadcast_as((q_seq, k_seq))?;
+    let mask = allowed.where_cond(&zero, &neg_inf)?;
+    mask.reshape((1, 1, q_seq, k_seq))
 }
 
 fn sdpa_expand_kv_for_gqa(q_heads: usize, k: &Tensor, v: &Tensor) -> Result<(Tensor, Tensor)> {
