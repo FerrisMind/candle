@@ -1280,6 +1280,62 @@ pub fn gemv_shader_out(src_dtype: DType, dst_dtype: DType) -> Option<ShaderSourc
     })
 }
 
+/// Dtype variant for the K-major m == 1 GEMV (`gemv_kmajor.wgsl`): F32,
+/// native F16 (requires `SHADER_F16`), packed-u16 F16 emulation (no
+/// `enable f16`), or packed-u16 BF16. Packed variants store the result in the
+/// same packed dtype as the inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GemvKMajorDType {
+    F32,
+    F16,
+    F16Emulated,
+    BF16,
+}
+
+/// Output rows processed per workgroup by `gemv_kmajor.wgsl` (4 groups of 64
+/// lanes, one 64-lane group per output row).
+pub const GEMV_KMAJOR_ROWS_PER_WG: u32 = 4;
+
+/// Fast K-major m == 1 GEMV: W is (k, n) with unit K stride (contiguous rows of
+/// length k, the layout of a transposed `Linear` weight). One warp per output
+/// row reduces over K with coalesced loads along K.
+pub fn gemv_kmajor_shader(dtype: GemvKMajorDType) -> Option<ShaderSource> {
+    cached_shader((43u8, dtype as u8), || {
+        let source = get("gemv_kmajor.wgsl")?.source().replace(
+            "#include \"common_decls.tmpl\"",
+            get("common_decls.tmpl")?.source(),
+        );
+        let mut defines = Vec::new();
+        let mut replacements = Vec::new();
+        let pre_dtype = match dtype {
+            GemvKMajorDType::F32 => {
+                replacements.push(("SRC_TYPE".to_string(), "f32".to_string()));
+                replacements.push(("DST_TYPE".to_string(), "f32".to_string()));
+                DType::F32
+            }
+            GemvKMajorDType::F16 => {
+                defines.push("DST_F16".to_string());
+                replacements.push(("SRC_TYPE".to_string(), "f16".to_string()));
+                replacements.push(("DST_TYPE".to_string(), "f16".to_string()));
+                DType::F16
+            }
+            GemvKMajorDType::F16Emulated => {
+                defines.push("GEMV_PACKED_F16".to_string());
+                replacements.push(("SRC_TYPE".to_string(), "u32".to_string()));
+                replacements.push(("DST_TYPE".to_string(), "u32".to_string()));
+                DType::F32
+            }
+            GemvKMajorDType::BF16 => {
+                defines.push("GEMV_PACKED_BF16".to_string());
+                replacements.push(("SRC_TYPE".to_string(), "u32".to_string()));
+                replacements.push(("DST_TYPE".to_string(), "u32".to_string()));
+                DType::F32
+            }
+        };
+        Some(preprocess(&source, &defines, &replacements, pre_dtype))
+    })
+}
+
 /// Compacted index-select (gather) for dense F32/F16 sources that exceed a single
 /// storage binding (index_select_map.wgsl). Dispatched once per source-row
 /// segment: bindings are the segment's source rows, the full original ids
@@ -2834,6 +2890,57 @@ mod tests {
                 !bf16s.contains("SRC_TYPE"),
                 "{mode} bf16 must replace SRC_TYPE"
             );
+        }
+    }
+
+    #[test]
+    fn gemv_kmajor_shader_variants_preprocess_cleanly() {
+        use super::{gemv_kmajor_shader, GemvKMajorDType};
+        let bare_enable_f16 = |s: &str| s.lines().any(|l| l.trim() == "enable f16;");
+        let any_directive = |s: &str| s.lines().any(|l| l.trim_start().starts_with('#'));
+        for (dtype, kind) in [
+            (GemvKMajorDType::F32, 0u8),
+            (GemvKMajorDType::F16, 1),
+            (GemvKMajorDType::F16Emulated, 2),
+            (GemvKMajorDType::BF16, 3),
+        ] {
+            let s = gemv_kmajor_shader(dtype).unwrap_or_else(|| panic!("gemv {dtype:?} shader"));
+            assert!(s.contains("fn main"), "gemv {dtype:?}: entry point");
+            assert!(!s.contains("#include"), "gemv {dtype:?}: include expanded");
+            assert!(!any_directive(&s), "gemv {dtype:?}: directives resolved");
+            assert!(!s.contains("SRC_TYPE"), "gemv {dtype:?}: SRC_TYPE replaced");
+            assert!(!s.contains("DST_TYPE"), "gemv {dtype:?}: DST_TYPE replaced");
+            match kind {
+                0 => {
+                    assert!(s.contains("array<f32>"), "gemv f32 array");
+                    assert!(!bare_enable_f16(&s), "gemv f32 must not keep enable f16");
+                }
+                1 => {
+                    assert!(bare_enable_f16(&s), "gemv native f16 keeps enable f16");
+                    assert!(s.contains("array<f16>"), "gemv native f16 array");
+                }
+                2 => {
+                    assert!(s.contains("array<u32>"), "gemv f16 emulated packed");
+                    assert!(
+                        s.contains("array<atomic<u32>>"),
+                        "gemv f16 emulated atomic dst"
+                    );
+                    assert!(
+                        s.contains("atomicCompareExchangeWeak"),
+                        "gemv f16 emulated CAS"
+                    );
+                    assert!(!bare_enable_f16(&s), "gemv f16 emulated no enable f16");
+                    assert_no_f16_type_tokens(&s, "gemv f16 emulated");
+                }
+                3 => {
+                    assert!(s.contains("array<u32>"), "gemv bf16 packed");
+                    assert!(s.contains("array<atomic<u32>>"), "gemv bf16 atomic dst");
+                    assert!(s.contains("atomicCompareExchangeWeak"), "gemv bf16 CAS");
+                    assert!(!bare_enable_f16(&s), "gemv bf16 no enable f16");
+                    assert_no_f16_type_tokens(&s, "gemv bf16");
+                }
+                _ => unreachable!(),
+            }
         }
     }
 

@@ -762,6 +762,21 @@ struct GemvParams {
     _pad5: u32,
 }
 
+/// Uniform params for the dense m == 1 K-major GEMV kernel (gemv_kmajor.wgsl).
+/// Field order must match the WGSL `GemvKmajParams` struct exactly.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemvKmajParams {
+    k: u32,
+    n: u32,
+    offset_x: u32,
+    offset_w: u32,
+    stride_n: u32,
+    offset_d: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Conv2dParams {
@@ -13843,6 +13858,81 @@ fn main(
         Ok(dst)
     }
 
+    /// Fast m == 1 GEMV for a K-major RHS (`stride()[0] == 1`): W is a
+    /// (k, n) view whose columns are contiguous along K, e.g. `weight.t()` of
+    /// the (n, k) weight every `candle-nn` `Linear` stores. One warp reduces
+    /// one output row over K with coalesced loads along K (see
+    /// `gemv_kmajor.wgsl`), instead of the strided per-column reads of
+    /// `gemv.wgsl`.
+    ///
+    /// Handles F32, native F16 (`SHADER_F16`, exact f16 dst), packed-u16 F16
+    /// emulation (no `SHADER_F16`, exact f16 dst) and packed-u16 BF16. All
+    /// variants write the final `self.dtype` directly.
+    #[allow(clippy::too_many_arguments)]
+    fn run_m1_gemv_kmajor(
+        &self,
+        rhs: &Self,
+        lhs_layout: &Layout,
+        rhs_layout: &Layout,
+        b: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Self> {
+        debug_assert_eq!(m, 1);
+        let dst_shape = Shape::from(vec![b, m, n]);
+        let kind = match self.dtype {
+            DType::F32 => candle_wgpu_kernels::GemvKMajorDType::F32,
+            DType::F16 if wgpu_shader_f16_enabled(&self.device) => {
+                candle_wgpu_kernels::GemvKMajorDType::F16
+            }
+            DType::F16 => candle_wgpu_kernels::GemvKMajorDType::F16Emulated,
+            DType::BF16 => candle_wgpu_kernels::GemvKMajorDType::BF16,
+            other => return Err(Error::UnsupportedDTypeForOp(other, "wgpu kmajor gemv").bt()),
+        };
+        let dst = unsafe { self.device.alloc_uninit(&dst_shape, self.dtype)? };
+        let params = GemvKmajParams {
+            k: k.try_into()?,
+            n: n.try_into()?,
+            offset_x: lhs_layout.start_offset().try_into()?,
+            offset_w: rhs_layout.start_offset().try_into()?,
+            stride_n: rhs_layout.stride()[1].try_into()?,
+            offset_d: 0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let param_buffer = self.device.write_uniform_params(any_as_bytes(&params))?;
+        let entries = [
+            storage_entry(0, true),
+            storage_entry(1, true),
+            storage_entry(2, false),
+            uniform_entry(3),
+        ];
+        let bindings = [
+            buffer_binding(0, &self.buffer),
+            buffer_binding(1, &rhs.buffer),
+            buffer_binding(2, &dst.buffer),
+            buffer_binding(3, &param_buffer),
+        ];
+        let shader_storage = candle_wgpu_kernels::gemv_kmajor_shader(kind)
+            .ok_or_else(|| Error::Msg("wgpu shader gemv_kmajor.wgsl not embedded".into()).bt())?;
+        let shader = shader_storage.as_str();
+        // One warp per output row; 8 rows per workgroup.
+        let total_wg = n.div_ceil(candle_wgpu_kernels::GEMV_KMAJOR_ROWS_PER_WG as usize);
+        let (wg_x, wg_y) =
+            compute_2d_workgroups(total_wg.try_into()?, wgpu_dispatch_wg_cap(&self.device));
+        self.device.run_compute_xyz(
+            &shader,
+            &entries,
+            &bindings,
+            (wg_x, wg_y, 1),
+            &[],
+            None,
+            "candle-wgpu-gemv-kmajor",
+        )?;
+        Ok(dst)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_batched_gemv_f32(
         &self,
@@ -14087,6 +14177,22 @@ fn main(
         if b != lhs_l.dims()[..rank - 2].iter().product::<usize>() {
             return Err(unsupported("matmul batch"));
         }
+        // m == 1 rank-2 K-major GEMV for F16 on adapters without SHADER_F16:
+        // the packed-u16 kernel writes the F16 result directly, avoiding the
+        // F32 materialization hub (which would transpose+cast the whole
+        // weight). N-major layouts keep the existing hub/legacy path.
+        if b == 1
+            && m == 1
+            && rank == 2
+            && rank == rhs_l.dims().len()
+            && self.dtype == DType::F16
+            && !wgpu_shader_f16_enabled(&self.device)
+            && lhs_l.is_contiguous()
+            && rhs_l.stride()[0] == 1
+            && !(rhs_l.is_contiguous() && rhs_l.stride()[1] == 1)
+        {
+            return self.run_m1_gemv_kmajor(rhs, lhs_l, rhs_l, b, m, n, k);
+        }
         if wgpu_f16_emulates_f32(&self.device, self.dtype) {
             let lhs_f32 = self.materialize_to_f32(lhs_l)?;
             let rhs_f32 = rhs.materialize_to_f32(rhs_l)?;
@@ -14137,17 +14243,21 @@ fn main(
         // m == 1 rank-2 dense matmul (decode-time weight projections: qkv/o_proj/
         // gate_up/down/lm_head): route to a purpose-built GEMV instead of the generic
         // tiled GEMM, which is catastrophic for m == 1 (one thread per output element
-        // with strided transposed-RHS reads; measured ~5-12 GFLOP/s). Guard requires a
-        // contiguous (k, n) RHS with unit column stride (coalesced warp reads), or a
-        // K-major RHS (stride[0] == 1, e.g. dense QMatMul weights stored as (n, k)
-        // and viewed transposed) where each thread streams its output row from
-        // contiguous memory. Anything else keeps the generic dispatch.
+        // with strided transposed-RHS reads; measured ~5-12 GFLOP/s).
+        //   * N-major RHS (contiguous (k, n), unit column stride): `gemv.wgsl`
+        //     one thread per output column with coalesced reads across columns.
+        //   * K-major RHS (stride[0] == 1, e.g. a (n, k) weight viewed transposed
+        //     as (k, n), the layout every `Linear` stores): `gemv_kmajor.wgsl`
+        //     one warp per output row reducing over K with coalesced K loads.
+        //     BF16 uses the same K-major kernel (packed-u16 output).
+        // Anything else keeps the generic dispatch.
         if b == 1
             && m == 1
             && rank == 2
             && (self.dtype == DType::F16 || self.dtype == DType::F32)
             && lhs_l.is_contiguous()
-            && ((rhs_l.is_contiguous() && rhs_l.stride()[1] == 1) || rhs_l.stride()[0] == 1)
+            && rhs_l.is_contiguous()
+            && rhs_l.stride()[1] == 1
         {
             let dst = self.run_m1_gemv(rhs, lhs_l, rhs_l, b, m, n, k)?;
             // F32 and native-F16 (SHADER_F16) GEMV already write the final dst
@@ -14158,6 +14268,15 @@ fn main(
                 return dst.to_dtype(&out_l, self.dtype);
             }
             return Ok(dst);
+        }
+        if b == 1
+            && m == 1
+            && rank == 2
+            && (self.dtype == DType::F16 || self.dtype == DType::F32 || self.dtype == DType::BF16)
+            && lhs_l.is_contiguous()
+            && rhs_l.stride()[0] == 1
+        {
+            return self.run_m1_gemv_kmajor(rhs, lhs_l, rhs_l, b, m, n, k);
         }
 
         let mut lhs_contiguous = None;
