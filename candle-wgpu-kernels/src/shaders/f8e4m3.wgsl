@@ -127,9 +127,9 @@ fn f32_to_fp8e4m3(v: f32) -> u32 {
 
 struct Params {
     ne: u32,       // number of logical elements (f8 bytes for decode, f32 for encode)
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    wg_base: u32,
+    chunk_wi: u32,
+    offset_src: u32, // byte/element offset of the source view
 }
 
 @group(0) @binding(0) var<storage, read> src: array<u32>;
@@ -146,18 +146,28 @@ fn main(
     let wi = gid.x + gid.y * num_wg.x * WG_SIZE;
     let base = wi * 4u;
     if base >= params.ne { return; }
-    let word = src[wi];
+    // Source may start at a non-word-aligned element offset (F8E4M3 offset
+    // view); read each byte at its own address instead of assuming wi*4.
+    let byte_base = params.offset_src + base;
+    let word_lo = src[byte_base / 4u];
+    let shift_lo = (byte_base % 4u) * 8u;
     if base < params.ne {
-        dst[base] = f16_bits_to_f32_bits(fp8e4m3_to_f16(word & 0xFFu));
+        dst[base] = f16_bits_to_f32_bits(fp8e4m3_to_f16((word_lo >> shift_lo) & 0xFFu));
     }
     if base + 1u < params.ne {
-        dst[base + 1u] = f16_bits_to_f32_bits(fp8e4m3_to_f16((word >> 8u) & 0xFFu));
+        let b1 = byte_base + 1u;
+        let byte1 = (src[b1 / 4u] >> ((b1 % 4u) * 8u)) & 0xFFu;
+        dst[base + 1u] = f16_bits_to_f32_bits(fp8e4m3_to_f16(byte1));
     }
     if base + 2u < params.ne {
-        dst[base + 2u] = f16_bits_to_f32_bits(fp8e4m3_to_f16((word >> 16u) & 0xFFu));
+        let b2 = byte_base + 2u;
+        let byte2 = (src[b2 / 4u] >> ((b2 % 4u) * 8u)) & 0xFFu;
+        dst[base + 2u] = f16_bits_to_f32_bits(fp8e4m3_to_f16(byte2));
     }
     if base + 3u < params.ne {
-        dst[base + 3u] = f16_bits_to_f32_bits(fp8e4m3_to_f16((word >> 24u) & 0xFFu));
+        let b3 = byte_base + 3u;
+        let byte3 = (src[b3 / 4u] >> ((b3 % 4u) * 8u)) & 0xFFu;
+        dst[base + 3u] = f16_bits_to_f32_bits(fp8e4m3_to_f16(byte3));
     }
 }
 #endif

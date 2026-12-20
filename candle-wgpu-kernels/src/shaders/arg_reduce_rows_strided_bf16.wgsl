@@ -55,10 +55,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
     let i1 = i % params.ne1;
     let row = params.offset_src + i3 * params.stride_src3 + i2 * params.stride_src2 + i1 * params.stride_src1;
 
-    var local_pair = Pair(FLOAT_MAX, -1);
-    if (params.mode == 0u) {
-        local_pair = Pair(FLOAT_MIN, -1);
-    }
+    // Seed with column 0 (index 0), matching CPU ReduceIndex: ties keep the
+    // earliest index, an all -Inf/+Inf row returns 0, and a NaN in column 0
+    // makes every strict comparison false so the result is 0 (W11b).
+    var local_pair = Pair(bf16_to_f32(src[row / 2u], row % 2u), 0);
     for (var col = lid.x; col < params.ne0; col += WG_SIZE) {
         let e = row + col * params.stride_src0;
         let val = bf16_to_f32(src[e / 2u], e % 2u);

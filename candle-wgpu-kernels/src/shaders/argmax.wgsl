@@ -32,7 +32,9 @@ var<workgroup> shared_max: array<Pair, WG_SIZE>;
 fn main(@builtin(workgroup_id) wid: vec3<u32>,
         @builtin(local_invocation_id) lid: vec3<u32>) {
     let row_idx = params.offset_src + wid.x * params.ne0;
-    var local_pair = Pair(FLOAT_MIN, -1);
+    // Seed with column 0 (index 0), matching CPU ReduceIndex (all -Inf/+Inf
+    // rows and a leading NaN resolve to index 0; ties keep earliest index).
+    var local_pair = Pair(src[row_idx], 0);
 #ifdef VEC4
     for (var col = lid.x; col < params.ne0/VEC_SIZE; col += WG_SIZE) {
         let vec_val = src[row_idx / VEC_SIZE + col];

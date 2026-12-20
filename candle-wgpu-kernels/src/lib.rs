@@ -892,6 +892,9 @@ fn flash_attn_shader(
 /// Tiled Flash Attention 2 (`flash_attn_tiled.wgsl`) for head_dim and
 /// head_dim_v <= `dim_max` (64 or 128). Output binding is 3.
 pub fn flash_attn_tiled_shader(dtype: FlashAttnDType, dim_max: u32) -> Option<ShaderSource> {
+    if dim_max != 64 && dim_max != 128 {
+        return None;
+    }
     flash_attn_shader(90, "flash_attn_tiled.wgsl", dtype, 3, Some(dim_max))
 }
 
@@ -1276,8 +1279,11 @@ pub fn gemv_shader_out(src_dtype: DType, dst_dtype: DType) -> Option<ShaderSourc
 }
 
 /// Compacted index-select (gather) for dense F32/F16 sources that exceed a single
-/// storage binding (index_select_map.wgsl). Reads explicit (relative-src-row,
-/// dst-offset) per output row; `dtype` controls SRC_TYPE and f16 gating.
+/// storage binding (index_select_map.wgsl). Dispatched once per source-row
+/// segment: bindings are the segment's source rows, the full original ids
+/// buffer, the full destination, and params with `row_start`/`row_end` so
+/// threads skip ids outside the segment and write `dst[id * right_size + c]`.
+/// `dtype` controls SRC_TYPE and f16 gating.
 pub fn index_select_map_shader(dtype: DType) -> Option<ShaderSource> {
     cached_shader((42u8, dtype as u8), || {
         let src_type = match dtype {
