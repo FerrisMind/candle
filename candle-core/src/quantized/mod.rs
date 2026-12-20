@@ -66,45 +66,211 @@ fn decode_t_vec<T>(data: &[u8]) -> Vec<T> {
     out
 }
 
+fn as_t_slice<T>(data: &[u8]) -> Option<&[T]> {
+    let size = std::mem::size_of::<T>();
+    if size == 0
+        || data.len() % size != 0
+        || (data.as_ptr() as usize) % std::mem::align_of::<T>() != 0
+    {
+        return None;
+    }
+    // SAFETY: `data.len()` is a multiple of `size_of::<T>()` and the pointer is aligned;
+    // callers only pass serialized GGML blocks whose byte layout matches `T`.
+    Some(unsafe { std::slice::from_raw_parts(data.as_ptr() as *const T, data.len() / size) })
+}
+
+/// Build the 4-byte padded host buffer uploaded by the GPU quantized storages in a single
+/// allocation, reusing an owned `Cow` buffer when possible.
+fn padded_quantized_bytes(data: Cow<'_, [u8]>) -> (Vec<u8>, usize) {
+    let len_bytes = data.len();
+    let mut padded = match data {
+        Cow::Owned(mut buf) => {
+            buf.reserve(4);
+            buf
+        }
+        Cow::Borrowed(bytes) => {
+            let mut buf = Vec::with_capacity(bytes.len() + 4);
+            buf.extend_from_slice(bytes);
+            buf
+        }
+    };
+    padded.extend_from_slice(&[0u8; 4]);
+    (padded, len_bytes)
+}
+
+/// Read back a quantized storage as `U8` bytes, taking the CPU buffer by value when possible.
+fn cpu_storage_into_u8(storage: CpuStorage, len_bytes: usize) -> Result<Vec<u8>> {
+    match storage {
+        CpuStorage::U8(mut bytes) => {
+            bytes.truncate(len_bytes);
+            Ok(bytes)
+        }
+        other => {
+            let mut bytes = other.as_slice::<u8>()?.to_vec();
+            bytes.truncate(len_bytes);
+            Ok(bytes)
+        }
+    }
+}
+
+// Error-message fragments emitted by the Vulkan/WGPU backends when a quantized
+// op is not implemented for the requested dtype/shape. Centralized so the
+// fallback predicate and the backend messages stay in sync.
+const RANK4_LIMIT_MSG: &str = "supports up to rank-4 tensors";
+const OVERFLOW_MSGS: [&str; 3] = ["dimension overflow", "tmp overflow", "workgroup overflow"];
+const BACKEND_OP_MSG: &str = "backend op";
+const NOT_IMPLEMENTED_MSG: &str = "not implemented";
+const SHADER_MSG: &str = "shader";
+const NOT_GENERATED_MSG: &str = "not generated";
+const SHADER_NOT_FOUND_MSG: &str = "shader not found";
+
 fn is_backend_not_implemented_msg(msg: &str, backend: &str) -> bool {
-    let backend_rank_limit = msg.contains(backend) && msg.contains("supports up to rank-4 tensors");
-    let backend_overflow = msg.contains(backend)
-        && (msg.contains("dimension overflow")
-            || msg.contains("tmp overflow")
-            || msg.contains("workgroup overflow"));
-    (msg.contains(backend) && msg.contains("backend op") && msg.contains("not implemented"))
+    let mentions_backend = msg.contains(backend);
+    let backend_op_not_implemented =
+        msg.contains(BACKEND_OP_MSG) && msg.contains(NOT_IMPLEMENTED_MSG);
+    let backend_rank_limit = mentions_backend && msg.contains(RANK4_LIMIT_MSG);
+    let backend_overflow =
+        mentions_backend && OVERFLOW_MSGS.iter().any(|pattern| msg.contains(pattern));
+    // "backend op ... not implemented" matches even without the backend name.
+    backend_op_not_implemented
         || msg.contains(&format!("no {backend} implementation for"))
-        || (msg.contains(backend) && msg.contains("shader") && msg.contains("not generated"))
-        || (msg.contains("backend op") && msg.contains("not implemented"))
+        || (mentions_backend && msg.contains(SHADER_MSG) && msg.contains(NOT_GENERATED_MSG))
+        || (mentions_backend && msg.contains(SHADER_NOT_FOUND_MSG))
         || backend_rank_limit
         || backend_overflow
 }
 
-fn should_quantized_backend_fallback(err: &crate::Error, backend: &str) -> bool {
+/// True when `err` indicates that the given backend cannot run a quantized op
+/// and the caller should use the CPU fallback.
+pub(crate) fn backend_unsupported_error(err: &crate::Error, backend: &str) -> bool {
     match err {
         crate::Error::UnsupportedDTypeForOp(..) => true,
         crate::Error::Msg(msg) => is_backend_not_implemented_msg(msg, backend),
         crate::Error::WithBacktrace { inner, .. }
         | crate::Error::WithPath { inner, .. }
-        | crate::Error::Context { inner, .. } => should_quantized_backend_fallback(inner, backend),
+        | crate::Error::Context { inner, .. } => backend_unsupported_error(inner, backend),
         _ => false,
     }
+}
+
+fn should_quantized_backend_fallback(err: &crate::Error, backend: &str) -> bool {
+    backend_unsupported_error(err, backend)
+}
+
+/// Device-side block quantization for the WGPU backend. Returns `None` when no
+/// safe GPU kernel exists for `(src dtype, dst dtype, element count)` so the
+/// caller keeps the CPU fallback.
+#[cfg(feature = "wgpu")]
+fn wgpu_quantize_gpu(
+    src: &crate::WgpuStorage,
+    dtype: GgmlDType,
+    elem_count: usize,
+) -> Result<Option<(crate::WgpuStorage, usize)>> {
+    if src.dtype() != DType::F32 {
+        return Ok(None);
+    }
+    // Every quantize_f32_to_* shader declares `enable f16`, and shader
+    // validation failures surface asynchronously (after this returns `Ok`), so
+    // they cannot be caught by the error fallback in the caller. Keep the CPU
+    // path on adapters without SHADER_F16 (e.g. RX 570).
+    if !src.shader_f16_enabled() {
+        return Ok(None);
+    }
+    let whole_blocks = |block_size: usize| elem_count.is_multiple_of(block_size);
+    let quantized = match dtype {
+        GgmlDType::Q8_0 if whole_blocks(32) => (
+            src.quantize_f32_to_q8_0(elem_count)?,
+            elem_count / 32 * std::mem::size_of::<k_quants::BlockQ8_0>(),
+        ),
+        GgmlDType::Q4_0 if whole_blocks(32) => (
+            src.quantize_f32_to_q4_0(elem_count)?,
+            elem_count / 32 * std::mem::size_of::<k_quants::BlockQ4_0>(),
+        ),
+        GgmlDType::Q4_1 if whole_blocks(32) => (
+            src.quantize_f32_to_q4_1(elem_count)?,
+            elem_count / 32 * std::mem::size_of::<k_quants::BlockQ4_1>(),
+        ),
+        GgmlDType::Q5_0 if whole_blocks(32) => (
+            src.quantize_f32_to_q5_0(elem_count)?,
+            elem_count / 32 * std::mem::size_of::<k_quants::BlockQ5_0>(),
+        ),
+        GgmlDType::Q5_1 if whole_blocks(32) => (
+            src.quantize_f32_to_q5_1(elem_count)?,
+            elem_count / 32 * std::mem::size_of::<k_quants::BlockQ5_1>(),
+        ),
+        GgmlDType::Q8_1 if whole_blocks(32) => (
+            src.quantize_f32_to_q8_1(elem_count)?,
+            elem_count / 32 * std::mem::size_of::<k_quants::BlockQ8_1>(),
+        ),
+        _ => return Ok(None),
+    };
+    Ok(Some(quantized))
+}
+
+/// Device-side block quantization for the Vulkan backend. Returns `None` when
+/// no safe GPU helper exists for `(src dtype, dst dtype, element count)` so the
+/// caller keeps the CPU fallback.
+#[cfg(feature = "vulkan")]
+fn vulkan_quantize_gpu(
+    device: &crate::VulkanDevice,
+    src: &crate::VulkanStorage,
+    dtype: GgmlDType,
+    elem_count: usize,
+) -> Result<Option<(crate::VulkanStorage, usize)>> {
+    if src.dtype() != DType::F32 {
+        return Ok(None);
+    }
+    let whole_blocks = |block_size: usize| elem_count.is_multiple_of(block_size);
+    let quantized = match dtype {
+        GgmlDType::Q8_0 if whole_blocks(32) => (
+            crate::vulkan_backend::quantize_f32_storage_to_q8_0(device, src, elem_count)?,
+            elem_count / 32 * std::mem::size_of::<k_quants::BlockQ8_0>(),
+        ),
+        GgmlDType::Q4_0 if whole_blocks(32) => (
+            crate::vulkan_backend::quantize_f32_storage_to_q4_0(device, src, elem_count)?,
+            elem_count / 32 * std::mem::size_of::<k_quants::BlockQ4_0>(),
+        ),
+        GgmlDType::Q4_1 if whole_blocks(32) => (
+            crate::vulkan_backend::quantize_f32_storage_to_q4_1(device, src, elem_count)?,
+            elem_count / 32 * std::mem::size_of::<k_quants::BlockQ4_1>(),
+        ),
+        GgmlDType::Q5_0 if whole_blocks(32) => (
+            crate::vulkan_backend::quantize_f32_storage_to_q5_0(device, src, elem_count)?,
+            elem_count / 32 * std::mem::size_of::<k_quants::BlockQ5_0>(),
+        ),
+        GgmlDType::Q5_1 if whole_blocks(32) => (
+            crate::vulkan_backend::quantize_f32_storage_to_q5_1(device, src, elem_count)?,
+            elem_count / 32 * std::mem::size_of::<k_quants::BlockQ5_1>(),
+        ),
+        _ => return Ok(None),
+    };
+    Ok(Some(quantized))
 }
 
 fn load_quantized_metal_from_bytes<T: k_quants::GgmlType + Send + Sync + 'static>(
     device: &crate::MetalDevice,
     data: &[u8],
 ) -> Result<QStorage> {
-    let values = decode_t_vec::<T>(data);
-    metal::load_quantized(device, &values)
+    match as_t_slice::<T>(data) {
+        Some(values) => metal::load_quantized(device, values),
+        None => {
+            let values = decode_t_vec::<T>(data);
+            metal::load_quantized(device, &values)
+        }
+    }
 }
 
 fn load_quantized_cuda_from_bytes<T: k_quants::GgmlType + Send + Sync + 'static>(
     device: &crate::CudaDevice,
     data: &[u8],
 ) -> Result<QStorage> {
-    let values = decode_t_vec::<T>(data);
-    cuda::load_quantized(device, &values)
+    match as_t_slice::<T>(data) {
+        Some(values) => cuda::load_quantized(device, values),
+        None => {
+            let values = decode_t_vec::<T>(data);
+            cuda::load_quantized(device, &values)
+        }
+    }
 }
 
 fn dense_qmatmul_shape_spec(
@@ -197,10 +363,7 @@ impl QWgpuStorage {
         dtype: GgmlDType,
         data: Cow<'_, [u8]>,
     ) -> Result<Self> {
-        let raw = data.into_owned();
-        let len_bytes = raw.len();
-        let mut padded = raw;
-        padded.resize(len_bytes + 4, 0);
+        let (padded, len_bytes) = padded_quantized_bytes(data);
         let storage = device.storage_from_cpu_storage(&crate::CpuStorage::U8(padded))?;
         Ok(Self {
             dtype,
@@ -225,10 +388,7 @@ impl QWgpuStorage {
     }
 
     fn data(&self) -> Result<Vec<u8>> {
-        let bytes = self.storage.to_cpu_storage()?;
-        let mut bytes = bytes.as_slice::<u8>()?.to_vec();
-        bytes.truncate(self.len_bytes);
-        Ok(bytes)
+        cpu_storage_into_u8(self.storage.to_cpu_storage()?, self.len_bytes)
     }
 
     fn to_cpu_quantized(&self) -> Result<Box<dyn QuantizedType>> {
@@ -249,10 +409,8 @@ impl QWgpuStorage {
             }
             _ => unreachable!(),
         }
-        let data = qcpu.data()?.into_owned();
-        self.len_bytes = data.len();
-        let mut padded = data;
-        padded.resize(self.len_bytes + 4, 0);
+        let (padded, len_bytes) = padded_quantized_bytes(qcpu.data()?);
+        self.len_bytes = len_bytes;
         self.storage = self
             .device()
             .storage_from_cpu_storage(&crate::CpuStorage::U8(padded))?;
@@ -260,45 +418,20 @@ impl QWgpuStorage {
     }
 
     fn quantize(&mut self, src: &crate::WgpuStorage) -> Result<()> {
-        // GPU-path Q8_0/Q4_0 quantize: avoids a CPU round-trip of the source
-        // weights. Only for contiguous F32 sources sized to whole blocks;
-        // everything else keeps the documented CPU fallback.
+        // GPU-path block quantize avoids a CPU round-trip of the source
+        // weights. Only contiguous F32 sources sized to whole blocks are
+        // handled on device; everything else keeps the CPU fallback.
         #[cfg(feature = "wgpu")]
         {
-            if src.dtype() == DType::F32 {
-                let elem_count = src.count();
-                let need =
-                    |bs: usize| self.dtype.block_size() == bs && elem_count.is_multiple_of(bs);
-                if self.dtype == GgmlDType::Q8_0 && need(32) {
-                    let quant = src.quantize_f32_to_q8_0(elem_count)?;
-                    self.len_bytes = elem_count / 32 * std::mem::size_of::<k_quants::BlockQ8_0>();
+            match wgpu_quantize_gpu(src, self.dtype, src.count()) {
+                Ok(Some((quant, len_bytes))) => {
+                    self.len_bytes = len_bytes;
                     self.storage = quant;
                     return Ok(());
                 }
-                if self.dtype == GgmlDType::Q4_0 && need(32) {
-                    let quant = src.quantize_f32_to_q4_0(elem_count)?;
-                    self.len_bytes = elem_count / 32 * std::mem::size_of::<k_quants::BlockQ4_0>();
-                    self.storage = quant;
-                    return Ok(());
-                }
-                if self.dtype == GgmlDType::Q4_1 && need(32) {
-                    let quant = src.quantize_f32_to_q4_1(elem_count)?;
-                    self.len_bytes = elem_count / 32 * std::mem::size_of::<k_quants::BlockQ4_1>();
-                    self.storage = quant;
-                    return Ok(());
-                }
-                if self.dtype == GgmlDType::Q5_0 && need(32) {
-                    let quant = src.quantize_f32_to_q5_0(elem_count)?;
-                    self.len_bytes = elem_count / 32 * std::mem::size_of::<k_quants::BlockQ5_0>();
-                    self.storage = quant;
-                    return Ok(());
-                }
-                if self.dtype == GgmlDType::Q5_1 && need(32) {
-                    let quant = src.quantize_f32_to_q5_1(elem_count)?;
-                    self.len_bytes = elem_count / 32 * std::mem::size_of::<k_quants::BlockQ5_1>();
-                    self.storage = quant;
-                    return Ok(());
-                }
+                Ok(None) => {}
+                Err(err) if should_quantized_backend_fallback(&err, "wgpu") => {}
+                Err(err) => return Err(err),
             }
         }
         let src = src.to_cpu_storage()?;
@@ -329,45 +462,33 @@ impl QWgpuStorage {
     }
 
     fn dequantize(&self, elem_count: usize) -> Result<crate::WgpuStorage> {
-        // GGUF norm/bias tensors are stored as raw F32/F16/BF16 blobs under
-        // the GGML dtype enum; decode them with a dedicated device-side path
-        // instead of the block-quantized get-rows family.
-        // No CPU fallback: dequantize must complete on the GPU.
-        if matches!(
-            self.dtype,
-            GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16
-        ) {
-            return self
-                .storage
-                .quantized_raw_float_dequantize_f32(self.dtype, elem_count);
+        // Direct no-ids block dequantize on device (raw F32/F16/BF16 blobs are
+        // handled inside the same backend entry point). No SHADER_F16 needed;
+        // the CPU fallback is kept only for genuinely unsupported dtype/shape
+        // errors and must not be hit by the supported quantized dtypes.
+        match self
+            .storage
+            .quantized_dequantize_f32(self.dtype, elem_count)
+        {
+            Ok(out) => Ok(out),
+            Err(err) if should_quantized_backend_fallback(&err, "wgpu") => {
+                self.dequantize_via_cpu(elem_count)
+            }
+            Err(err) => Err(err),
         }
-        let block_size = self.dtype.block_size();
-        if !elem_count.is_multiple_of(block_size) {
-            crate::bail!(
-                "wgpu quantized dequantize expects element count divisible by block size {}, got {elem_count}",
-                block_size
-            )
-        }
-        let num_blocks = elem_count / block_size;
-        let ids = (0..num_blocks)
-            .map(|idx| u32::try_from(idx).map_err(crate::Error::wrap))
-            .collect::<Result<Vec<_>>>()?;
-        let ids_storage = self
-            .device()
-            .storage_from_cpu_storage(&crate::CpuStorage::U32(ids))?;
-        let ids_layout = crate::Layout::contiguous(Shape::from(num_blocks));
-        let flat_shape = Shape::from((num_blocks, block_size));
-        self.storage.quantized_index_select_f32(
-            self.dtype,
-            &flat_shape,
-            &ids_storage,
-            &ids_layout,
-            0,
-        )
+    }
+
+    fn dequantize_via_cpu(&self, elem_count: usize) -> Result<crate::WgpuStorage> {
+        crate::storage::record_wgpu_cpu_fallback(&crate::Error::msg(
+            "qtensor dequantize_via_cpu on wgpu storage downloads weights to CPU",
+        ));
+        let cpu = self.to_cpu_quantized()?.dequantize(elem_count)?;
+        self.device().storage_from_cpu_storage(&cpu)
     }
 
     /// GPU-resident recovery path: dequantize weights on device, then dense matmul.
-    /// Used when a specialized quantized matmul kernel is unavailable — never CPU.
+    /// Used when a specialized quantized matmul kernel is unavailable; dequantization
+    /// itself may fall back to a CPU round-trip on adapters missing required shaders.
     fn dense_qmatmul_via_gpu(
         &self,
         self_shape: &Shape,
@@ -475,10 +596,7 @@ impl QVulkanStorage {
         dtype: GgmlDType,
         data: Cow<'_, [u8]>,
     ) -> Result<Self> {
-        let raw = data.into_owned();
-        let len_bytes = raw.len();
-        let mut padded = raw;
-        padded.resize(len_bytes + 4, 0);
+        let (padded, len_bytes) = padded_quantized_bytes(data);
         let storage = device.storage_from_cpu_storage(&crate::CpuStorage::U8(padded))?;
         Ok(Self {
             dtype,
@@ -503,10 +621,7 @@ impl QVulkanStorage {
     }
 
     fn data(&self) -> Result<Vec<u8>> {
-        let bytes = self.storage.to_cpu_storage()?;
-        let mut bytes = bytes.as_slice::<u8>()?.to_vec();
-        bytes.truncate(self.len_bytes);
-        Ok(bytes)
+        cpu_storage_into_u8(self.storage.to_cpu_storage()?, self.len_bytes)
     }
 
     fn to_cpu_quantized(&self) -> Result<Box<dyn QuantizedType>> {
@@ -527,10 +642,8 @@ impl QVulkanStorage {
             }
             _ => unreachable!(),
         }
-        let data = qcpu.data()?.into_owned();
-        self.len_bytes = data.len();
-        let mut padded = data;
-        padded.resize(self.len_bytes + 4, 0);
+        let (padded, len_bytes) = padded_quantized_bytes(qcpu.data()?);
+        self.len_bytes = len_bytes;
         self.storage = self
             .device()
             .storage_from_cpu_storage(&crate::CpuStorage::U8(padded))?;
@@ -538,60 +651,20 @@ impl QVulkanStorage {
     }
 
     fn quantize(&mut self, src: &crate::VulkanStorage) -> Result<()> {
-        // GPU-path Q8_0/Q4_0 quantize: avoids a CPU round-trip of the source
-        // weights. Only for contiguous F32 sources sized to whole blocks;
-        // everything else keeps the documented CPU fallback.
+        // GPU-path block quantize avoids a CPU round-trip of the source
+        // weights. Only contiguous F32 sources sized to whole blocks are
+        // handled on device; everything else keeps the CPU fallback.
         #[cfg(feature = "vulkan")]
         {
-            if src.dtype() == DType::F32 {
-                let elem_count = src.count();
-                let need =
-                    |bs: usize| self.dtype.block_size() == bs && elem_count.is_multiple_of(bs);
-                if self.dtype == GgmlDType::Q8_0 && need(32) {
-                    let device = self.device();
-                    let quant = crate::vulkan_backend::quantize_f32_storage_to_q8_0(
-                        device, src, elem_count,
-                    )?;
-                    self.len_bytes = elem_count / 32 * std::mem::size_of::<k_quants::BlockQ8_0>();
+            match vulkan_quantize_gpu(self.device(), src, self.dtype, src.count()) {
+                Ok(Some((quant, len_bytes))) => {
+                    self.len_bytes = len_bytes;
                     self.storage = quant;
                     return Ok(());
                 }
-                if self.dtype == GgmlDType::Q4_0 && need(32) {
-                    let device = self.device();
-                    let quant = crate::vulkan_backend::quantize_f32_storage_to_q4_0(
-                        device, src, elem_count,
-                    )?;
-                    self.len_bytes = elem_count / 32 * std::mem::size_of::<k_quants::BlockQ4_0>();
-                    self.storage = quant;
-                    return Ok(());
-                }
-                if self.dtype == GgmlDType::Q4_1 && need(32) {
-                    let device = self.device();
-                    let quant = crate::vulkan_backend::quantize_f32_storage_to_q4_1(
-                        device, src, elem_count,
-                    )?;
-                    self.len_bytes = elem_count / 32 * std::mem::size_of::<k_quants::BlockQ4_1>();
-                    self.storage = quant;
-                    return Ok(());
-                }
-                if self.dtype == GgmlDType::Q5_0 && need(32) {
-                    let device = self.device();
-                    let quant = crate::vulkan_backend::quantize_f32_storage_to_q5_0(
-                        device, src, elem_count,
-                    )?;
-                    self.len_bytes = elem_count / 32 * std::mem::size_of::<k_quants::BlockQ5_0>();
-                    self.storage = quant;
-                    return Ok(());
-                }
-                if self.dtype == GgmlDType::Q5_1 && need(32) {
-                    let device = self.device();
-                    let quant = crate::vulkan_backend::quantize_f32_storage_to_q5_1(
-                        device, src, elem_count,
-                    )?;
-                    self.len_bytes = elem_count / 32 * std::mem::size_of::<k_quants::BlockQ5_1>();
-                    self.storage = quant;
-                    return Ok(());
-                }
+                Ok(None) => {}
+                Err(err) if should_quantized_backend_fallback(&err, "vulkan") => {}
+                Err(err) => return Err(err),
             }
         }
         let src = src.to_cpu_storage()?;
@@ -1605,7 +1678,14 @@ impl QTensor {
             );
         }
         let flat_ids = ids.flatten_all()?;
-        let max_id = flat_ids.to_vec1::<u32>()?.into_iter().max().unwrap_or(0) as usize;
+        // Keep the out-of-range check (Vulkan/WGPU MoE kernels do not
+        // bounds-check expert ids) but reduce it to one device max + one
+        // scalar readback instead of downloading every id to the host.
+        let max_id = if flat_ids.elem_count() == 0 {
+            0
+        } else {
+            flat_ids.max_all()?.to_scalar::<u32>()? as usize
+        };
         if max_id >= num_experts {
             crate::bail!("indexed_moe_forward id {max_id} out of range for {num_experts} experts");
         }
@@ -2196,10 +2276,20 @@ impl crate::CustomOp1 for QTensor {
         match &self.storage {
             QStorage::Cpu(storage) => run(storage.as_ref()),
             QStorage::Wgpu(storage) => {
+                // CPU execution of a GPU-resident QTensor downloads all weights
+                // on every call; record it in the GPU CPU-fallback telemetry.
+                crate::storage::record_wgpu_cpu_fallback(&crate::Error::msg(
+                    "qtensor cpu_fwd on wgpu storage downloads weights to CPU",
+                ));
                 let cpu_storage = storage.to_cpu_quantized()?;
                 run(cpu_storage.as_ref())
             }
             QStorage::Vulkan(storage) => {
+                // CPU execution of a GPU-resident QTensor downloads all weights
+                // on every call; record it in the GPU CPU-fallback telemetry.
+                crate::storage::record_vulkan_cpu_fallback(&crate::Error::msg(
+                    "qtensor cpu_fwd on vulkan storage downloads weights to CPU",
+                ));
                 let cpu_storage = storage.to_cpu_quantized()?;
                 run(cpu_storage.as_ref())
             }
@@ -2329,6 +2419,182 @@ mod tests {
             .as_slice::<f32>()?
             .to_vec();
         assert_eq!(dequantized, vec![0.0; k_quants::QK4_0]);
+        Ok(())
+    }
+
+    #[test]
+    fn backend_fallback_matches_message_table() {
+        let msg = |text: &str| crate::Error::Msg(text.to_string());
+
+        // Rank-4 limit requires the matching backend name.
+        let rank4 = msg("vulkan backend supports up to rank-4 tensors");
+        assert!(should_quantized_backend_fallback(&rank4, "vulkan"));
+        assert!(!should_quantized_backend_fallback(&rank4, "wgpu"));
+
+        // Overflow messages require the matching backend name.
+        for pattern in OVERFLOW_MSGS {
+            let overflow = msg(&format!("wgpu backend {pattern}"));
+            assert!(should_quantized_backend_fallback(&overflow, "wgpu"));
+            assert!(!should_quantized_backend_fallback(&overflow, "vulkan"));
+        }
+
+        // "backend op ... not implemented" matches with or without the backend name.
+        let op_vk = msg("vulkan backend op quantized matmul not implemented");
+        assert!(should_quantized_backend_fallback(&op_vk, "vulkan"));
+        let op_plain = msg("backend op quantized matmul not implemented");
+        assert!(should_quantized_backend_fallback(&op_plain, "vulkan"));
+        assert!(should_quantized_backend_fallback(&op_plain, "wgpu"));
+        let op_failed = msg("backend op quantized matmul failed");
+        assert!(!should_quantized_backend_fallback(&op_failed, "vulkan"));
+
+        // "no <backend> implementation for" is backend-specific.
+        let no_impl = msg("no wgpu implementation for op");
+        assert!(should_quantized_backend_fallback(&no_impl, "wgpu"));
+        assert!(!should_quantized_backend_fallback(&no_impl, "vulkan"));
+
+        // "shader ... not generated" requires the matching backend name.
+        let shader = msg("vulkan shader quantize_q8_1 not generated");
+        assert!(should_quantized_backend_fallback(&shader, "vulkan"));
+        assert!(!should_quantized_backend_fallback(&shader, "wgpu"));
+
+        // "shader not found" (wgpu embedded-shader lookup) requires the backend name.
+        let shader_missing = msg("wgpu quantize_q8_1 shader not found");
+        assert!(should_quantized_backend_fallback(&shader_missing, "wgpu"));
+        assert!(!should_quantized_backend_fallback(
+            &shader_missing,
+            "vulkan"
+        ));
+
+        // Typed dtype error and wrapper recursion.
+        let dtype_err = crate::Error::UnsupportedDTypeForOp(DType::F32, "test op");
+        assert!(backend_unsupported_error(&dtype_err, "wgpu"));
+        let wrapped = msg("vulkan backend op foo not implemented")
+            .with_path("model.gguf")
+            .context("loading weights");
+        assert!(backend_unsupported_error(&wrapped, "vulkan"));
+        assert!(!backend_unsupported_error(
+            &crate::Error::UnwrapNone,
+            "vulkan"
+        ));
+        assert!(!backend_unsupported_error(
+            &msg("unrelated shape mismatch"),
+            "vulkan"
+        ));
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn wgpu_quantize_q8_1_falls_back_without_shader_f16() -> Result<()> {
+        let dev = match crate::Device::new_wgpu(0) {
+            Ok(dev) => dev,
+            Err(err) => {
+                eprintln!("skipping wgpu quantize test: {err}");
+                return Ok(());
+            }
+        };
+        let data: Vec<f32> = (0..128).map(|i| (i as f32 * 0.37).sin()).collect();
+        let cpu = crate::Tensor::from_vec(data, (4, 32), &crate::Device::Cpu)?;
+        let gpu = cpu.to_device(&dev)?;
+        let qt_cpu = QTensor::quantize(&cpu, GgmlDType::Q8_1)?;
+        let qt_gpu = QTensor::quantize(&gpu, GgmlDType::Q8_1)?;
+        let f16_enabled = match &qt_gpu.storage {
+            QStorage::Wgpu(storage) => storage.storage.shader_f16_enabled(),
+            _ => unreachable!("expected wgpu quantized storage"),
+        };
+        let cpu_bytes = qt_cpu.data()?;
+        let gpu_bytes = qt_gpu.data()?;
+        assert_eq!(gpu_bytes.len(), cpu_bytes.len());
+        if !f16_enabled {
+            // Without SHADER_F16 the GPU quantize shader cannot run; the CPU
+            // fallback must produce byte-identical Q8_1 blocks.
+            assert_eq!(gpu_bytes.as_ref(), cpu_bytes.as_ref());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn wgpu_empty_quantized_dequantize_is_empty_and_batch_clean() -> Result<()> {
+        let dev = match crate::Device::new_wgpu(0) {
+            Ok(dev) => dev,
+            Err(err) => {
+                eprintln!("skipping wgpu empty dequantize test: {err}");
+                return Ok(());
+            }
+        };
+        let dtypes = [
+            GgmlDType::F32,
+            GgmlDType::F16,
+            GgmlDType::BF16,
+            GgmlDType::Q4_0,
+            GgmlDType::Q4_1,
+            GgmlDType::Q5_0,
+            GgmlDType::Q5_1,
+            GgmlDType::Q8_0,
+            GgmlDType::Q8_1,
+            GgmlDType::Q2K,
+            GgmlDType::Q3K,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+            GgmlDType::Q8K,
+        ];
+        for dtype in dtypes {
+            let shape = Shape::from((0, dtype.block_size()));
+            let storage = QStorage::from_data(Cow::Owned(Vec::new()), &dev, dtype)?;
+            let qt = QTensor::new(storage, shape.clone())?;
+            let out = qt.dequantize(&dev)?;
+            assert_eq!(out.dtype(), DType::F32, "{dtype:?}");
+            assert_eq!(out.shape(), &shape, "{dtype:?}");
+            assert_eq!(out.elem_count(), 0, "{dtype:?}");
+            // A subsequent normal op must not hit a poisoned batch/device.
+            let probe =
+                Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (2, 2), &dev)?.affine(2.0, 1.0)?;
+            assert_eq!(
+                probe.to_vec2::<f32>()?,
+                vec![vec![3.0f32, 5.0], vec![7.0, 9.0]],
+                "batch poisoned after empty dequantize of {dtype:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn wgpu_dequantize_via_cpu_records_fallback() -> Result<()> {
+        use crate::backend::BackendStorage as _;
+        if std::env::var_os("CANDLE_STRICT_NO_CPU_FALLBACK").is_some() {
+            eprintln!("skipping fallback telemetry test: strict mode enabled");
+            return Ok(());
+        }
+        let dev = match crate::Device::new_wgpu(0) {
+            Ok(dev) => dev,
+            Err(err) => {
+                eprintln!("skipping wgpu fallback telemetry test: {err}");
+                return Ok(());
+            }
+        };
+        let zeros = vec![0u8; GgmlDType::Q4_0.type_size()];
+        let storage = match QStorage::from_data(Cow::Owned(zeros), &dev, GgmlDType::Q4_0)? {
+            QStorage::Wgpu(storage) => storage,
+            _ => unreachable!("expected wgpu quantized storage"),
+        };
+        let before = crate::wgpu_cpu_fallback_count();
+        let out = storage.dequantize_via_cpu(32)?;
+        assert_eq!(crate::wgpu_cpu_fallback_count(), before + 1);
+        assert_eq!(out.count(), 32);
+        assert_eq!(
+            out.to_cpu_storage()?.as_slice::<f32>()?.to_vec(),
+            vec![0.0f32; 32]
+        );
+        // The GPU dequantize path must not record a CPU fallback.
+        let before = crate::wgpu_cpu_fallback_count();
+        let gpu_out = storage.dequantize(32)?;
+        assert_eq!(crate::wgpu_cpu_fallback_count(), before);
+        assert_eq!(
+            gpu_out.to_cpu_storage()?.as_slice::<f32>()?.to_vec(),
+            vec![0.0f32; 32]
+        );
         Ok(())
     }
 }
