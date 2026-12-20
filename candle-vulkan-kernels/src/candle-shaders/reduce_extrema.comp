@@ -1,0 +1,103 @@
+#version 450
+
+#if defined(REDUCE_F16) || defined(REDUCE_BF16)
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+#extension GL_EXT_control_flow_attributes : enable
+
+#include "reduce_common.glsl"
+
+// Candle-owned extrema reduction over one dimension of a rank<=4 tensor.
+// One workgroup handles one output element; the source layout is described by
+// the reduced-dim stride plus up to three non-reduced (length, stride) pairs in
+// original dimension order, so contiguous, transposed and sliced views reduce
+// in a single pass without a materializing copy or permute.
+//
+// Comparison semantics match the CPU ReduceIndex fold:
+//   * start from the first element of the row (not +/-FLT_MAX),
+//   * replace only on a strict compare (mode 0: v > best, mode 1: v < best),
+//   * ties keep the lower element index (so signed-zero/duplicate extrema pick
+//     the same element as the CPU scan),
+//   * a NaN is only kept when it is the first element of the row.
+layout (push_constant) uniform parameter {
+    uint n_reduce;
+    uint reduce_stride;
+    uint src_offset;
+    uint dst_offset;
+    uint n_rows;
+    uint mode;
+    uint n0;
+    uint s0;
+    uint n1;
+    uint s1;
+    uint n2;
+    uint s2;
+} p;
+
+layout (binding = 0) readonly buffer A { REDUCE_STORAGE data_a[]; };
+layout (binding = 1) writeonly buffer D { REDUCE_STORAGE data_d[]; };
+
+layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+
+shared float tmpval[BLOCK_SIZE];
+shared uint tmpidx[BLOCK_SIZE];
+shared uint tmpraw[BLOCK_SIZE];
+
+void main() {
+    const uint row = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
+    if (row >= p.n_rows) {
+        return;
+    }
+    const uint col = gl_LocalInvocationID.x;
+
+    uint t = row;
+    const uint i2 = t % p.n2;
+    t /= p.n2;
+    const uint i1 = t % p.n1;
+    t /= p.n1;
+    const uint i0 = t;
+    const uint base = p.src_offset + i0 * p.s0 + i1 * p.s1 + i2 * p.s2;
+    const uint dst = p.dst_offset + row;
+
+    const bool valid = col < p.n_reduce;
+    uint raw = REDUCE_LOAD_U32(base + (valid ? col : 0u) * p.reduce_stride);
+    float best = reduce_decode(raw);
+    uint bestidx = col;
+
+    for (uint i = col + BLOCK_SIZE; i < p.n_reduce; i += BLOCK_SIZE) {
+        const uint r = REDUCE_LOAD_U32(base + i * p.reduce_stride);
+        const float v = reduce_decode(r);
+        if (reduce_better(v, i, best, bestidx, p.mode)) {
+            best = v;
+            raw = r;
+            bestidx = i;
+        }
+    }
+
+    tmpval[col] = best;
+    tmpidx[col] = bestidx;
+    tmpraw[col] = raw;
+
+    barrier();
+    [[unroll]] for (int s = int(BLOCK_SIZE) / 2; s > 0; s >>= 1) {
+        const uint su = uint(s);
+        if (col < su && col + su < p.n_reduce) {
+            const float ov = tmpval[col + su];
+            const uint oi = tmpidx[col + su];
+            const float cv = tmpval[col];
+            const uint ci = tmpidx[col];
+            if (reduce_better(ov, oi, cv, ci, p.mode)) {
+                tmpval[col] = ov;
+                tmpidx[col] = oi;
+                tmpraw[col] = tmpraw[col + su];
+            }
+        }
+        barrier();
+    }
+
+    if (col == 0u) {
+        REDUCE_STORE_U32(dst, tmpraw[0]);
+    }
+}

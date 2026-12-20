@@ -253,6 +253,49 @@ fn generate_candle_spirv_modules(
             &["A_TYPE=int64_t"],
         ),
         (
+            "reduce_extrema_int_i32",
+            candle_shaders_dir.join("reduce_extrema_int.comp"),
+            &["A_TYPE=int", "D_TYPE=int"],
+        ),
+        (
+            "argextrema_int_i32",
+            candle_shaders_dir.join("argextrema_int.comp"),
+            &["A_TYPE=int"],
+        ),
+        // Native float extrema / arg-extrema reductions (single-pass, strided
+        // layouts supported). REDUCE_F32/F16/BF16 select the storage codec in
+        // candle-shaders/reduce_common.glsl.
+        (
+            "reduce_extrema_f32",
+            candle_shaders_dir.join("reduce_extrema.comp"),
+            &["REDUCE_F32"],
+        ),
+        (
+            "reduce_extrema_f16",
+            candle_shaders_dir.join("reduce_extrema.comp"),
+            &["REDUCE_F16"],
+        ),
+        (
+            "reduce_extrema_bf16",
+            candle_shaders_dir.join("reduce_extrema.comp"),
+            &["REDUCE_BF16"],
+        ),
+        (
+            "reduce_argextrema_f32",
+            candle_shaders_dir.join("argextrema.comp"),
+            &["REDUCE_F32"],
+        ),
+        (
+            "reduce_argextrema_f16",
+            candle_shaders_dir.join("argextrema.comp"),
+            &["REDUCE_F16"],
+        ),
+        (
+            "reduce_argextrema_bf16",
+            candle_shaders_dir.join("argextrema.comp"),
+            &["REDUCE_BF16"],
+        ),
+        (
             "binary_int_u8",
             candle_shaders_dir.join("binary_int.comp"),
             &[

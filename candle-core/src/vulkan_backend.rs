@@ -437,6 +437,26 @@ struct IntExtremaParams {
     pad: u32,
 }
 
+/// Push constants for the native `reduce_extrema.comp` / `argextrema.comp`
+/// kernels. The non-reduced dimensions are stored in original dimension order
+/// as up to three `(length, stride)` pairs (padded with `(1, 0)`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ReduceExtremaParams {
+    n_reduce: u32,
+    reduce_stride: u32,
+    src_offset: u32,
+    dst_offset: u32,
+    n_rows: u32,
+    mode: u32,
+    n0: u32,
+    s0: u32,
+    n1: u32,
+    s1: u32,
+    n2: u32,
+    s2: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct GgmlSoftmaxParams {
@@ -9832,6 +9852,7 @@ impl VulkanStorage {
         let name = match self.dtype {
             DType::U8 => "reduce_extrema_int_u8",
             DType::U32 => "reduce_extrema_int_u32",
+            DType::I32 => "reduce_extrema_int_i32",
             DType::I64 => "reduce_extrema_int_i64",
             _ => return Err(Error::UnsupportedDTypeForOp(self.dtype, "int extrema").bt()),
         };
@@ -9882,6 +9903,7 @@ impl VulkanStorage {
         let name = match self.dtype {
             DType::U8 => "argextrema_int_u8",
             DType::U32 => "argextrema_int_u32",
+            DType::I32 => "argextrema_int_i32",
             DType::I64 => "argextrema_int_i64",
             _ => return Err(Error::UnsupportedDTypeForOp(self.dtype, "int argextrema").bt()),
         };
@@ -10225,93 +10247,124 @@ impl VulkanStorage {
         Ok(dst)
     }
 
-    fn run_argmax_last_dim(&self, layout: &Layout) -> Result<Self> {
-        let rank = layout.dims().len();
-        if rank == 0 {
-            return Ok(unsafe {
-                self.device
-                    .alloc_uninit(&Shape::from(&[] as &[usize]), DType::U32)?
-            });
+    /// Native extrema / arg-extrema reduction over an arbitrary dimension of a
+    /// rank<=4 F32/F16/BF16 tensor. One dispatch handles the whole reduction:
+    /// the kernel reads the reduced-dim and outer-dim strides directly, so
+    /// strided/offset views and non-last dimensions need no materializing
+    /// copy, and values are produced directly (no `neg`, no argmax + gather).
+    /// Semantics match the CPU `ReduceIndex` fold: strict comparison from the
+    /// first row element, lower index wins ties, and a NaN only propagates
+    /// when it is the first element of the row.
+    fn run_float_extrema_dim(&self, op: ReduceOp, layout: &Layout, dim: usize) -> Result<Self> {
+        if layout.shape().elem_count() == 0 {
+            return Err(Error::EmptyTensor { op: "reduce" }.bt());
         }
-        let kx = *layout.dims().last().unwrap_or(&1);
-        let mut dst_dims_candle = layout.dims().to_vec();
-        dst_dims_candle[rank - 1] = 1;
-        let dst_shape = Shape::from(dst_dims_candle);
-        let rows = dst_shape.elem_count();
-        let dst = unsafe { self.device.alloc_uninit(&dst_shape, DType::U32)? };
-        let params = GgmlHeadParams {
-            kx: kx.try_into()?,
-            ky: rows.try_into()?,
-            param1: 0.0,
-            param2: 0.0,
-            param3: 0.0,
-            param4: 0.0,
-            misalign_offsets: 0,
-            aoffset_ext: 0,
+        let is_arg = matches!(op, ReduceOp::ArgMax | ReduceOp::ArgMin);
+        let mode = match op {
+            ReduceOp::Max | ReduceOp::ArgMax => 0u32,
+            ReduceOp::Min | ReduceOp::ArgMin => 1u32,
+            _ => return Err(Error::Msg("vulkan reduce: not an extrema op".into()).bt()),
         };
+        let spirv_name = match (is_arg, self.dtype) {
+            (false, DType::F32) => "reduce_extrema_f32",
+            (false, DType::F16) => "reduce_extrema_f16",
+            (false, DType::BF16) => "reduce_extrema_bf16",
+            (true, DType::F32) => "reduce_argextrema_f32",
+            (true, DType::F16) => "reduce_argextrema_f16",
+            (true, DType::BF16) => "reduce_argextrema_bf16",
+            _ => return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan reduce").bt()),
+        };
+        let rank = layout.dims().len();
+        let dims = layout.dims();
+        let strides = layout.stride();
+        let encoded = (|| -> Option<(ReduceExtremaParams, u32)> {
+            let n_reduce: u32 = dims[dim].try_into().ok()?;
+            if n_reduce == 0 {
+                return None;
+            }
+            let reduce_stride: u32 = strides[dim].try_into().ok()?;
+            let src_offset: u32 = layout.start_offset().try_into().ok()?;
+            let mut others: Vec<(u32, u32)> = Vec::with_capacity(3);
+            let mut rows: u128 = 1;
+            let mut max_idx: u128 =
+                src_offset as u128 + (n_reduce as u128 - 1) * reduce_stride as u128;
+            for i in 0..rank {
+                if i == dim {
+                    continue;
+                }
+                let d: u32 = dims[i].try_into().ok()?;
+                let s: u32 = strides[i].try_into().ok()?;
+                if d == 0 {
+                    return None;
+                }
+                rows = rows.checked_mul(d as u128)?;
+                max_idx += (d as u128 - 1) * s as u128;
+                others.push((d, s));
+            }
+            if rows == 0 || rows > u32::MAX as u128 || max_idx > u32::MAX as u128 {
+                return None;
+            }
+            while others.len() < 3 {
+                others.push((1, 0));
+            }
+            let params = ReduceExtremaParams {
+                n_reduce,
+                reduce_stride,
+                src_offset,
+                dst_offset: 0,
+                n_rows: rows as u32,
+                mode,
+                n0: others[0].0,
+                s0: others[0].1,
+                n1: others[1].0,
+                s1: others[1].1,
+                n2: others[2].0,
+                s2: others[2].1,
+            };
+            Some((params, rows as u32))
+        })();
+        let (params, rows) = match encoded {
+            Some(v) => v,
+            None => {
+                if !layout.is_contiguous() || layout.start_offset() != 0 {
+                    let mut materialized =
+                        unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+                    <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
+                    return materialized.run_float_extrema_dim(
+                        op,
+                        &Layout::contiguous(layout.shape()),
+                        dim,
+                    );
+                }
+                return Err(Error::Msg(
+                    "vulkan reduce shape exceeds 32-bit kernel indexing".into(),
+                )
+                .bt());
+            }
+        };
+        let mut dst_dims = dims.to_vec();
+        dst_dims[dim] = 1;
+        let dst_shape = Shape::from(dst_dims);
+        let out_dtype = if is_arg { DType::U32 } else { self.dtype };
+        let dst = unsafe { self.device.alloc_uninit(&dst_shape, out_dtype)? };
         let bindings = [
             VulkanBinding::Storage(&self.buffer),
             VulkanBinding::Storage(&dst.buffer),
         ];
-        let spirv = candle_vulkan_kernels::spirv("argmax_f32")
-            .ok_or_else(|| Error::Msg("vulkan shader argmax_f32 not generated".into()).bt())?;
+        let spirv = candle_vulkan_kernels::spirv(spirv_name)
+            .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
         self.device.run_compute_specialized(
             spirv,
             &bindings,
             Some(any_as_bytes(&params)),
-            (rows.try_into()?, 1, 1),
+            (rows, 1, 1),
             Some(&[(0, self.device.inner.subgroup_size)]),
         )?;
         Ok(dst)
     }
 
     fn run_reduce_extrema_last_dim(&self, layout: &Layout, op: ReduceOp) -> Result<Self> {
-        let mut materialized_storage;
-        let materialized_layout;
-        let src;
-        let src_layout;
-        if layout.is_contiguous() && layout.start_offset() == 0 {
-            src = self;
-            src_layout = layout;
-        } else {
-            materialized_storage = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
-            <Self as BackendStorage>::copy_strided_src(self, &mut materialized_storage, 0, layout)?;
-            materialized_layout = Layout::contiguous(layout.shape());
-            src = &materialized_storage;
-            src_layout = &materialized_layout;
-        }
-
-        let rank = src_layout.dims().len();
-        let mut ids_dims = src_layout.dims().to_vec();
-        ids_dims[rank - 1] = 1;
-        let ids_layout = Layout::contiguous(Shape::from(ids_dims));
-
-        match op {
-            ReduceOp::ArgMax => src.run_argmax_last_dim(src_layout),
-            ReduceOp::Max => {
-                let ids = src.run_argmax_last_dim(src_layout)?;
-                <Self as BackendStorage>::gather(src, src_layout, &ids, &ids_layout, rank - 1)
-            }
-            ReduceOp::ArgMin | ReduceOp::Min => {
-                let (spirv, kind) = unary_spirv("neg", DType::F32)?;
-                let neg = match kind {
-                    VulkanUnaryKind::Head => src.run_unary_head(src_layout, spirv)?,
-                    VulkanUnaryKind::Generic => src.run_unary_generic(src_layout, spirv)?,
-                };
-                let neg_layout = Layout::contiguous(src_layout.shape());
-                let ids = neg.run_argmax_last_dim(&neg_layout)?;
-                if op == ReduceOp::ArgMin {
-                    Ok(ids)
-                } else {
-                    <Self as BackendStorage>::gather(src, src_layout, &ids, &ids_layout, rank - 1)
-                }
-            }
-            ReduceOp::Sum => {
-                // Sum for last-dim goes through run_sum_rows in reduce_op dispatch;
-                // this arm is unreachable but kept for exhaustiveness.
-                self.run_sum_rows(layout)
-            }
-        }
+        self.run_float_extrema_dim(op, layout, layout.dims().len() - 1)
     }
 
     fn run_reduce_non_last_dim(&self, op: ReduceOp, layout: &Layout, dim: usize) -> Result<Self> {
@@ -15329,7 +15382,12 @@ impl BackendStorage for VulkanStorage {
         if int_dtype {
             return self.run_int_reduce(op, layout, reduce_dims);
         }
-        if matches!(self.dtype, DType::F16 | DType::BF16) {
+        let is_extrema = matches!(
+            op,
+            ReduceOp::ArgMax | ReduceOp::ArgMin | ReduceOp::Max | ReduceOp::Min
+        );
+        if matches!(self.dtype, DType::F16 | DType::BF16) && !is_extrema {
+            // Sum keeps the existing F32 accumulation hub.
             let materialized_f32 = self.materialize_to_f32(layout)?;
             let contiguous_layout = Layout::contiguous(layout.shape());
             let reduced = materialized_f32.reduce_op(op, &contiguous_layout, reduce_dims)?;
@@ -15348,7 +15406,16 @@ impl BackendStorage for VulkanStorage {
             return self.run_reduce_multi_dim(op, layout, reduce_dims);
         }
         let dim = reduce_dims[0];
-        // The last-dim kernels (sum_rows / extrema) index src assuming UNIT stride
+        if is_extrema {
+            // Native single-pass extrema/arg-extrema: strided/offset views and
+            // non-last dimensions reduce directly, with no neg/argmax/gather
+            // temporaries or materializing copies.
+            if dim == rank - 1 {
+                return self.run_reduce_extrema_last_dim(layout, op);
+            }
+            return self.run_float_extrema_dim(op, layout, dim);
+        }
+        // Sum for F32: the last-dim kernel indexes src assuming UNIT stride
         // along the reduced dim. A non-contiguous view (reduced-dim stride != 1,
         // e.g. reshape((b,c,l))->transpose(1,2) feeds layer_norm) would read
         // consecutive memory instead of strided elements -> silently wrong on GPU.
@@ -15358,12 +15425,6 @@ impl BackendStorage for VulkanStorage {
         }
         if dim != rank - 1 {
             return self.run_reduce_non_last_dim(op, layout, dim);
-        }
-        match op {
-            ReduceOp::ArgMax | ReduceOp::ArgMin | ReduceOp::Max | ReduceOp::Min => {
-                return self.run_reduce_extrema_last_dim(layout, op);
-            }
-            ReduceOp::Sum => {}
         }
         self.run_sum_rows(layout)
     }
