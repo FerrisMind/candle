@@ -1,0 +1,82 @@
+#version 450
+
+// Native-dtype gather upsample (nearest1d / nearest2d / bilinear2d).
+//
+// The source is read in its stored dtype (F32/F16/BF16, no F32 hub round
+// trip); bilinear accumulates in f32 and rounds to the storage dtype exactly
+// once on store. Axis coordinate tables are precomputed on the host in f64 so
+// index/weight selection is bit-exact with the CPU reference.
+//
+//   mode 0: nearest1d  — source [bc, len=src_w], output [bc, out_w]; tab_a[col]
+//   mode 1: nearest2d  — source [bc, src_h, src_w]; tab_a[oh], tab_b[ow]
+//   mode 2: bilinear2d — source [bc, src_h, src_w]; tab_a/tab_b are
+//                        (idx0, idx1, weight) triples per output coordinate
+
+#include "types.glsl"
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer SRC { A_TYPE data_src[]; };
+layout(binding = 1) writeonly buffer DST { D_TYPE data_dst[]; };
+layout(binding = 2) readonly buffer TABA { float tab_a[]; };
+layout(binding = 3) readonly buffer TABB { float tab_b[]; };
+
+layout(push_constant) uniform parameter {
+    uint ne;
+    uint bc;
+    uint src_h;
+    uint src_w;
+    uint out_h;
+    uint out_w;
+    uint offset_src;
+    uint offset_dst;
+    uint mode;
+} p;
+
+void main() {
+    const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+    for (uint idx = gl_GlobalInvocationID.x; idx < p.ne; idx += stride) {
+        if (p.mode == 0u) {
+            const uint row = idx / p.out_w;
+            const uint col = idx % p.out_w;
+            const uint src_col = uint(tab_a[col]);
+            const uint si = p.offset_src + row * p.src_w + src_col;
+            data_dst[p.offset_dst + idx] =
+                STORAGE_FROM_FLOAT(STORAGE_TO_FLOAT(data_src[si]));
+        } else if (p.mode == 1u) {
+            const uint plane = p.out_h * p.out_w;
+            const uint byc = idx / plane;
+            const uint rem = idx % plane;
+            const uint oh = rem / p.out_w;
+            const uint ow = rem % p.out_w;
+            const uint sh = uint(tab_a[oh]);
+            const uint sw = uint(tab_b[ow]);
+            const uint si =
+                p.offset_src + (byc * p.src_h + sh) * p.src_w + sw;
+            data_dst[p.offset_dst + idx] =
+                STORAGE_FROM_FLOAT(STORAGE_TO_FLOAT(data_src[si]));
+        } else {
+            const uint plane = p.out_h * p.out_w;
+            const uint byc = idx / plane;
+            const uint rem = idx % plane;
+            const uint oh = rem / p.out_w;
+            const uint ow = rem % p.out_w;
+            const uint h0 = uint(tab_a[3u * oh]);
+            const uint h1 = uint(tab_a[3u * oh + 1u]);
+            const float wh = tab_a[3u * oh + 2u];
+            const uint w0 = uint(tab_b[3u * ow]);
+            const uint w1 = uint(tab_b[3u * ow + 1u]);
+            const float ww = tab_b[3u * ow + 2u];
+            const uint base = p.offset_src + byc * p.src_h * p.src_w;
+            const float v00 = STORAGE_TO_FLOAT(data_src[base + h0 * p.src_w + w0]);
+            const float v10 = STORAGE_TO_FLOAT(data_src[base + h0 * p.src_w + w1]);
+            const float v01 = STORAGE_TO_FLOAT(data_src[base + h1 * p.src_w + w0]);
+            const float v11 = STORAGE_TO_FLOAT(data_src[base + h1 * p.src_w + w1]);
+            const float v_top = v00 * (1.0 - ww) + v10 * ww;
+            const float v_bottom = v01 * (1.0 - ww) + v11 * ww;
+            const float value = v_top * (1.0 - wh) + v_bottom * wh;
+            data_dst[p.offset_dst + idx] = STORAGE_FROM_FLOAT(value);
+        }
+    }
+}

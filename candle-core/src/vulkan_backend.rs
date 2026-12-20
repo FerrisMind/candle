@@ -605,6 +605,21 @@ struct VulkanGemvNmajorParams {
     has_bias: u32,
 }
 
+/// Push-constant layout for `upsample_gather.comp` (9 u32s).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VulkanUpsampleParams {
+    ne: u32,
+    bc: u32,
+    src_h: u32,
+    src_w: u32,
+    out_h: u32,
+    out_w: u32,
+    offset_src: u32,
+    offset_dst: u32,
+    mode: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct VulkanMatVecIdParams {
@@ -3361,7 +3376,11 @@ fn bytes_to_cpu_storage(dtype: DType, count: usize, bytes: &[u8]) -> Result<CpuS
     }
 }
 
-fn scalar_bytes(scalar: crate::scalar::Scalar, dtype: DType, op: &'static str) -> Result<Vec<u8>> {
+fn scalar_raw_words(
+    scalar: crate::scalar::Scalar,
+    dtype: DType,
+    op: &'static str,
+) -> Result<[u32; 2]> {
     if scalar.dtype() != dtype {
         crate::bail!(
             "scalar dtype {:?} does not match storage dtype {:?}",
@@ -3369,37 +3388,31 @@ fn scalar_bytes(scalar: crate::scalar::Scalar, dtype: DType, op: &'static str) -
             dtype
         )
     }
-    let bytes = match scalar {
-        crate::scalar::Scalar::U8(v) => any_as_bytes(&v).to_vec(),
-        crate::scalar::Scalar::U32(v) => any_as_bytes(&v).to_vec(),
-        crate::scalar::Scalar::I16(v) => any_as_bytes(&v).to_vec(),
-        crate::scalar::Scalar::I32(v) => any_as_bytes(&v).to_vec(),
-        crate::scalar::Scalar::I64(v) => any_as_bytes(&v).to_vec(),
-        crate::scalar::Scalar::BF16(v) => any_as_bytes(&v).to_vec(),
-        crate::scalar::Scalar::F16(v) => any_as_bytes(&v).to_vec(),
-        crate::scalar::Scalar::F32(v) => any_as_bytes(&v).to_vec(),
-        crate::scalar::Scalar::F64(v) => any_as_bytes(&v).to_vec(),
-        crate::scalar::Scalar::F8E4M3(v) => any_as_bytes(&v).to_vec(),
-    };
-    if bytes.is_empty() {
-        Err(Error::UnsupportedDTypeForOp(dtype, op).bt())
-    } else {
-        Ok(bytes)
-    }
-}
-
-fn scalar_raw_words(
-    scalar: crate::scalar::Scalar,
-    dtype: DType,
-    op: &'static str,
-) -> Result<[u32; 2]> {
-    let bytes = scalar_bytes(scalar, dtype, op)?;
-    if bytes.len() > 8 {
-        return Err(Error::UnsupportedDTypeForOp(dtype, op).bt());
-    }
+    // Pack the scalar's raw bytes directly into two u32 words without a heap
+    // Vec allocation per scalar (const_set / upload hot path).
     let mut words = [0u32; 2];
-    for (idx, byte) in bytes.into_iter().enumerate() {
-        words[idx / 4] |= (byte as u32) << (8 * (idx % 4));
+    macro_rules! pack {
+        ($v:expr) => {{
+            let bytes = any_as_bytes(&$v);
+            if bytes.is_empty() || bytes.len() > 8 {
+                return Err(Error::UnsupportedDTypeForOp(dtype, op).bt());
+            }
+            for (idx, byte) in bytes.iter().enumerate() {
+                words[idx / 4] |= (*byte as u32) << (8 * (idx % 4));
+            }
+        }};
+    }
+    match scalar {
+        crate::scalar::Scalar::U8(v) => pack!(v),
+        crate::scalar::Scalar::U32(v) => pack!(v),
+        crate::scalar::Scalar::I16(v) => pack!(v),
+        crate::scalar::Scalar::I32(v) => pack!(v),
+        crate::scalar::Scalar::I64(v) => pack!(v),
+        crate::scalar::Scalar::BF16(v) => pack!(v),
+        crate::scalar::Scalar::F16(v) => pack!(v),
+        crate::scalar::Scalar::F32(v) => pack!(v),
+        crate::scalar::Scalar::F64(v) => pack!(v),
+        crate::scalar::Scalar::F8E4M3(v) => pack!(v),
     }
     Ok(words)
 }
@@ -7386,17 +7399,19 @@ fn floor_log2_u32(value: u32) -> u32 {
     u32::BITS - 1 - value.leading_zeros()
 }
 
-fn nearest_interp_weights(in_size: usize, out_size: usize) -> Vec<f32> {
-    let mut weights = vec![0f32; in_size * out_size];
+/// CPU-parity nearest source indices for one upsampled axis (f64 math, like
+/// `cpu_backend::UpsampleNearest*`).
+fn nearest_src_indices(in_size: usize, out_size: usize) -> Vec<f32> {
     let scale = in_size as f64 / out_size as f64;
-    for out_idx in 0..out_size {
-        let src_idx = usize::min(in_size - 1, (out_idx as f64 * scale) as usize);
-        weights[src_idx * out_size + out_idx] = 1.0;
-    }
-    weights
+    (0..out_size)
+        .map(|i| usize::min(in_size - 1, (i as f64 * scale) as usize) as f32)
+        .collect()
 }
 
-fn bilinear_interp_weights(
+/// CPU-parity bilinear (idx0, idx1, weight) axis table. f64 math mirrors
+/// `cpu_backend::UpsampleBilinear2D`; the weight is clamped in f64 then
+/// rounded to f32 once.
+fn bilinear_axis_table(
     in_size: usize,
     out_size: usize,
     align_corners: bool,
@@ -7413,21 +7428,22 @@ fn bilinear_interp_weights(
     } else {
         in_size as f64 / out_size as f64
     };
-    let mut weights = vec![0f32; in_size * out_size];
-    for out_idx in 0..out_size {
+    let mut out = Vec::with_capacity(out_size * 3);
+    for o in 0..out_size {
         let src = if align_corners {
-            scale * out_idx as f64
+            scale * o as f64
         } else {
-            scale * (out_idx as f64 + 0.5) - 0.5
+            scale * (o as f64 + 0.5) - 0.5
         };
         let src = src.max(0.0);
         let idx0 = src.floor() as usize;
         let idx1 = (idx0 + 1).min(in_size - 1);
         let weight = (src - idx0 as f64).clamp(0.0, 1.0) as f32;
-        weights[idx0 * out_size + out_idx] += 1.0 - weight;
-        weights[idx1 * out_size + out_idx] += weight;
+        out.push(idx0 as f32);
+        out.push(idx1 as f32);
+        out.push(weight);
     }
-    weights
+    out
 }
 
 fn fastdiv_values(d: u32) -> (u32, u32) {
@@ -7975,12 +7991,29 @@ impl VulkanStorage {
 
     fn run_batched_matmul_f32_via_rank2_batches(
         &self,
+        lhs_layout: &Layout,
         rhs_t: &Self,
+        rhs_t_layout: &Layout,
         b: usize,
         m: usize,
         n: usize,
         k: usize,
     ) -> Result<Self> {
+        // Fast path: both operands are contiguous (possibly with a view offset)
+        // per batch, so a SINGLE batched GEMV dispatch covers every batch with no
+        // operand copies and no output copy. This is the common rank-4 contiguous
+        // `(b1, b2, m, k)` case; the generic per-batch loop below is only a safety
+        // net for genuinely intra-block-strided views.
+        if m == 1
+            && lhs_layout.is_contiguous()
+            && rhs_t_layout.is_contiguous()
+            && lhs_layout.start_offset() <= u32::MAX as usize
+            && rhs_t_layout.start_offset() <= u32::MAX as usize
+        {
+            let lhs_flat = Layout::contiguous_with_offset((b, m, k), lhs_layout.start_offset());
+            let rhs_flat = Layout::contiguous_with_offset((b, n, k), rhs_t_layout.start_offset());
+            return self.run_batched_gemv_f32(rhs_t, &lhs_flat, &rhs_flat, b, m, n, k);
+        }
         let dst_shape = Shape::from(vec![b, m, n]);
         let mut dst = unsafe { self.device.alloc_uninit(&dst_shape, DType::F32)? };
         let lhs_batch_shape = Shape::from((m, k));
@@ -8005,12 +8038,14 @@ impl VulkanStorage {
     /// kernels (`batched_gemv_f32` / `ctx_gemv_f32`).
     ///
     /// Two requirements:
-    ///   * every batch dim before the innermost one (`dims[..rank-3]`) is size 1, so
-    ///     flattening `batch = product(dims[..rank-2])` has a UNIFORM stride
-    ///     (`stride[rank-3]`) — one batch index maps linearly to one row of matrices;
     ///   * the trailing two dims `(rows, cols)` (the per-batch block the kernel
     ///     reduces/maps over) are contiguous (`stride[rank-2] == cols` and
-    ///     `stride[rank-1] == 1`), so the kernel's `row*cols + col` addressing holds.
+    ///     `stride[rank-1] == 1`), so the kernel's `row*cols + col` addressing holds;
+    ///   * every batch dim before the innermost one (`dims[..rank-3]`) is either
+    ///     size 1 or compact (`stride[d] == dims[d+1] * stride[d+1]`), so
+    ///     flattening `batch = product(dims[..rank-2])` maps linearly to one row of
+    ///     matrices with a UNIFORM stride (`stride[rank-3]`) — e.g. a rank-4
+    ///     contiguous `(b1, b2, n, k)` tensor flattens with stride `n * k`.
     ///
     /// This is exactly the shape produced by a `narrow`ed prefix of a grown KV-cache
     /// backing buffer (capacity > live length): the batch stride is the capacity
@@ -8019,10 +8054,31 @@ impl VulkanStorage {
     /// generic per-batch path (correct, slower).
     fn batched_gemv_inner_contiguous(l: &Layout) -> bool {
         let rank = l.dims().len();
-        if rank < 3 || l.dims()[..rank - 3].iter().any(|&d| d != 1) {
+        if rank < 3 {
             return false;
         }
-        l.stride()[rank - 2] == l.dims()[rank - 1] && l.stride()[rank - 1] == 1
+        if l.stride()[rank - 2] != l.dims()[rank - 1] || l.stride()[rank - 1] != 1 {
+            return false;
+        }
+        for dim in 0..rank - 3 {
+            if l.dims()[dim] > 1 && l.stride()[dim] != l.dims()[dim + 1] * l.stride()[dim + 1] {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True when the LHS of a batched GEMM is a single contiguous (rows, cols)
+    /// matrix broadcast over the batch dimension (leading batch dims have stride
+    /// 0, e.g. conv `im2col @ kernel` expressed as `kernel^T` over every batch).
+    fn matmul_lhs_broadcast_batch(l: &Layout) -> bool {
+        let rank = l.dims().len();
+        if rank < 3 || l.start_offset() != 0 {
+            return false;
+        }
+        l.stride()[rank - 2] == l.dims()[rank - 1]
+            && l.stride()[rank - 1] == 1
+            && l.stride()[..rank - 2].iter().all(|&s| s == 0)
     }
 
     /// m == 1 batched GEMV in a SINGLE dispatch over all `batch` matrices.
@@ -12764,7 +12820,10 @@ impl VulkanStorage {
         }
 
         let mut lhs_contiguous = None;
-        let (lhs, lhs_layout) = if lhs_l.is_contiguous() && lhs_l.start_offset() == 0 {
+        let lhs_broadcast_batch = Self::matmul_lhs_broadcast_batch(lhs_l);
+        let (lhs, lhs_layout) = if lhs_broadcast_batch {
+            (self, lhs_l.clone())
+        } else if lhs_l.is_contiguous() && lhs_l.start_offset() == 0 {
             (self, lhs_l.clone())
         } else {
             let mut tmp = unsafe { self.device.alloc_uninit(lhs_l.shape(), self.dtype)? };
@@ -13076,6 +13135,7 @@ impl VulkanStorage {
         if rank > 2
             && self.dtype == DType::F32
             && m == 1
+            && !lhs_broadcast_batch
             && lhs_l.dims()[..rank - 2] == rhs_l.dims()[..rank - 2]
             && !vulkan_dense_gemm_prefers_tiled(m, n, k)
         {
@@ -13092,7 +13152,15 @@ impl VulkanStorage {
                 drop(lhs_contiguous);
                 return Ok(dst);
             }
-            let dst = lhs.run_batched_matmul_f32_via_rank2_batches(rhs_t, b, m, n, k)?;
+            let dst = lhs.run_batched_matmul_f32_via_rank2_batches(
+                &lhs_layout,
+                rhs_t,
+                &rhs_t_layout,
+                b,
+                m,
+                n,
+                k,
+            )?;
             drop(lhs_contiguous);
             return Ok(dst);
         }
@@ -13533,35 +13601,27 @@ impl VulkanStorage {
         let l_out = params.l_out();
         let k = params.k_size * params.c_in;
         let m = l_out;
-        let col_l = Layout::contiguous((b * m, k));
+
+        // GEMM transposed: kernel [n, k] (broadcast over batches) x col^T [k, m]
+        // = [b, n, m] which is already the conv1d output layout (b, c_out, l_out)
+        // row-major. The old orientation computed [b*m, n] and needed a full
+        // output permute copy.
+        let kernel_bcast_l = Layout::new(Shape::from(vec![b, n, k]), vec![0, k, 1], 0);
+        let col_rhs_l = Layout::contiguous((b, m, k)).transpose(1, 2)?;
 
         let mut kernel_contiguous = None;
-        let (kernel_matmul, kernel_l_mm) = if kernel_l.is_contiguous()
-            && kernel_l.start_offset() == 0
-        {
-            (
-                kernel,
-                Layout::contiguous_with_offset((n, k), 0).transpose(0, 1)?,
-            )
+        let kernel_matmul = if kernel_l.is_contiguous() && kernel_l.start_offset() == 0 {
+            kernel
         } else {
             let mut tmp = unsafe { kernel.device.alloc_uninit(kernel_l.shape(), kernel.dtype)? };
             kernel.copy_strided_src(&mut tmp, 0, kernel_l)?;
             kernel_contiguous = Some(tmp);
-            (
-                kernel_contiguous.as_ref().unwrap(),
-                Layout::contiguous_with_offset((n, k), 0).transpose(0, 1)?,
-            )
+            kernel_contiguous.as_ref().unwrap()
         };
 
-        let res = col.matmul(kernel_matmul, (1, b * m, n, k), &col_l, &kernel_l_mm)?;
-        let res_l = Layout::contiguous((b, l_out, n)).transpose(1, 2)?;
-        let mut out = unsafe {
-            self.device
-                .alloc_uninit(&Shape::from(params.out_dims()), res.dtype)?
-        };
-        res.copy_strided_src(&mut out, 0, &res_l)?;
+        let res = kernel_matmul.matmul(&col, (b, n, m, k), &kernel_bcast_l, &col_rhs_l)?;
         drop(kernel_contiguous);
-        Ok(out)
+        Ok(res)
     }
 
     fn run_im2col_f32(&self, layout: &Layout, params: &crate::conv::ParamsConv2D) -> Result<Self> {
@@ -13644,34 +13704,26 @@ impl VulkanStorage {
         let n = params.c_out;
         let k = params.k_h * params.k_w * params.c_in;
         let m = h_out * w_out;
-        let col_l = Layout::contiguous((b * m, k));
+
+        // GEMM transposed: kernel [n, k] (broadcast over batches) x col^T [k, m]
+        // = [b, n, m] which is already the conv2d output layout (b, c_out, h_out,
+        // w_out) row-major. Avoids the old output permute copy.
+        let kernel_bcast_l = Layout::new(Shape::from(vec![b, n, k]), vec![0, k, 1], 0);
+        let col_rhs_l = Layout::contiguous((b, m, k)).transpose(1, 2)?;
 
         let mut kernel_contiguous = None;
-        let (kernel_matmul, kernel_l_mm) = if kernel_l.is_contiguous()
-            && kernel_l.start_offset() == 0
-        {
-            (
-                kernel,
-                Layout::contiguous_with_offset((n, k), 0).transpose(0, 1)?,
-            )
+        let kernel_matmul = if kernel_l.is_contiguous() && kernel_l.start_offset() == 0 {
+            kernel
         } else {
             let mut tmp = unsafe { kernel.device.alloc_uninit(kernel_l.shape(), kernel.dtype)? };
             kernel.copy_strided_src(&mut tmp, 0, kernel_l)?;
             kernel_contiguous = Some(tmp);
-            (
-                kernel_contiguous.as_ref().unwrap(),
-                Layout::contiguous_with_offset((n, k), 0).transpose(0, 1)?,
-            )
+            kernel_contiguous.as_ref().unwrap()
         };
 
-        let res = col.matmul(kernel_matmul, (1, b * m, n, k), &col_l, &kernel_l_mm)?;
-        let res_l = Layout::contiguous((b, h_out, w_out, n))
-            .transpose(1, 2)?
-            .transpose(1, 3)?;
-        let mut out = unsafe { self.device.alloc_uninit(res_l.shape(), res.dtype)? };
-        res.copy_strided_src(&mut out, 0, &res_l)?;
+        let res = kernel_matmul.matmul(&col, (b, n, m, k), &kernel_bcast_l, &col_rhs_l)?;
         drop(kernel_contiguous);
-        Ok(out)
+        Ok(res)
     }
 
     fn run_conv_transpose1d_f32(
@@ -13899,77 +13951,93 @@ impl VulkanStorage {
         Ok(dst)
     }
 
-    fn run_upsample_nearest1d_f32(&self, layout: &Layout, out_l: usize) -> Result<Self> {
-        if self.dtype != DType::F32 {
-            return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan upsample_nearest1d").bt());
-        }
-        let (b, c, l) = layout.shape().dims3()?;
-        let rows = b * c;
-        let mut src_contiguous = None;
-        let (src, src_l) = if layout.is_contiguous() && layout.start_offset() == 0 {
-            (self, Layout::contiguous((rows, l)))
-        } else {
-            let mut tmp = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
-            self.copy_strided_src(&mut tmp, 0, layout)?;
-            src_contiguous = Some(tmp);
-            (
-                src_contiguous.as_ref().unwrap(),
-                Layout::contiguous((rows, l)),
-            )
-        };
-        let weights = nearest_interp_weights(l, out_l);
-        let weight_storage = self.device.storage_from_slice(&weights)?;
-        let weight_l = Layout::contiguous((l, out_l));
-        let out = src.matmul(&weight_storage, (1, rows, out_l, l), &src_l, &weight_l)?;
-        drop(src_contiguous);
-        Ok(out)
-    }
-
-    fn run_upsample2d_f32(
+    /// Native-dtype gather upsample (nearest1d / nearest2d / bilinear2d).
+    ///
+    /// The source is read in its stored dtype (F32/F16/BF16, no F32-hub round
+    /// trip); bilinear accumulates in f32 and rounds to the storage dtype once.
+    /// Host-built axis tables are O(out) (not the old O(out * in) dense
+    /// interpolation matrices + 2 GEMMs), computed in f64 for CPU parity.
+    /// `mode`: 0 = nearest1d, 1 = nearest2d, 2 = bilinear2d.
+    #[allow(clippy::too_many_arguments)]
+    fn run_upsample_gather_native(
         &self,
         layout: &Layout,
+        mode: u32,
+        bc_rows: usize,
+        src_h: usize,
+        src_w: usize,
         out_h: usize,
         out_w: usize,
-        h_weights: Vec<f32>,
-        w_weights: Vec<f32>,
+        out_shape: &Shape,
+        tab_a: &[f32],
+        tab_b: &[f32],
     ) -> Result<Self> {
-        if self.dtype != DType::F32 {
-            return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan upsample2d").bt());
+        let dtype = self.dtype;
+        let shader_name = match dtype {
+            DType::F32 => "upsample_gather_f32",
+            DType::F16 => "upsample_gather_f16",
+            DType::BF16 => "upsample_gather_bf16",
+            other => {
+                return Err(Error::UnsupportedDTypeForOp(other, "vulkan upsample").bt());
+            }
+        };
+        let spirv = candle_vulkan_kernels::spirv(shader_name)
+            .ok_or_else(|| Error::Msg(format!("vulkan shader {shader_name} not generated")).bt())?;
+        let ne = out_shape.elem_count();
+        let dst = unsafe { self.device.alloc_uninit(out_shape, dtype)? };
+        if ne == 0 {
+            return Ok(dst);
         }
-        let (b, c, h, w) = layout.shape().dims4()?;
-        let bc = b * c;
         let mut src_contiguous = None;
-        let (src, src_l) = if layout.is_contiguous() && layout.start_offset() == 0 {
-            (self, Layout::contiguous((bc * h, w)))
+        let offset_src = if layout.is_contiguous() {
+            layout.start_offset()
         } else {
-            let mut tmp = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+            let mut tmp = unsafe { self.device.alloc_uninit(layout.shape(), dtype)? };
             self.copy_strided_src(&mut tmp, 0, layout)?;
             src_contiguous = Some(tmp);
-            (
-                src_contiguous.as_ref().unwrap(),
-                Layout::contiguous((bc * h, w)),
-            )
+            0
         };
-
-        let w_storage = self.device.storage_from_slice(&w_weights)?;
-        let w_l = Layout::contiguous((w, out_w));
-        let width = src.matmul(&w_storage, (1, bc * h, out_w, w), &src_l, &w_l)?;
-
-        let width_l = Layout::new(
-            Shape::from(vec![bc, out_w, h]),
-            vec![h * out_w, 1, out_w],
-            0,
-        );
-        let h_storage = self.device.storage_from_slice(&h_weights)?;
-        let h_l = Layout::new(Shape::from(vec![bc, h, out_h]), vec![0, out_h, 1], 0);
-        let height = width.matmul(&h_storage, (bc, out_w, out_h, h), &width_l, &h_l)?;
-
-        let height_l = Layout::contiguous((bc, out_w, out_h)).transpose(1, 2)?;
-        let out_shape = Shape::from(vec![b, c, out_h, out_w]);
-        let mut out = unsafe { self.device.alloc_uninit(&out_shape, self.dtype)? };
-        height.copy_strided_src(&mut out, 0, &height_l)?;
-        drop(src_contiguous);
-        Ok(out)
+        let src_count = layout.shape().elem_count();
+        if offset_src
+            .checked_add(src_count)
+            .map_or(true, |v| v > u32::MAX as usize)
+        {
+            crate::bail!("vulkan upsample source index range exceeds u32");
+        }
+        let tab_a_storage = self.device.storage_from_slice(tab_a)?;
+        let tab_b_storage = if tab_b.is_empty() {
+            None
+        } else {
+            Some(self.device.storage_from_slice(tab_b)?)
+        };
+        let src = src_contiguous.as_ref().unwrap_or(self);
+        let tab_b_ref = tab_b_storage.as_ref().unwrap_or(&tab_a_storage);
+        let params = VulkanUpsampleParams {
+            ne: ne.try_into()?,
+            bc: bc_rows.try_into()?,
+            src_h: src_h.try_into()?,
+            src_w: src_w.try_into()?,
+            out_h: out_h.try_into()?,
+            out_w: out_w.try_into()?,
+            offset_src: offset_src.try_into()?,
+            offset_dst: 0,
+            mode,
+        };
+        let bindings = [
+            VulkanBinding::Storage(&src.buffer),
+            VulkanBinding::Storage(&dst.buffer),
+            VulkanBinding::Storage(&tab_a_storage.buffer),
+            VulkanBinding::Storage(&tab_b_ref.buffer),
+        ];
+        let workgroups =
+            u32::try_from(ne.div_ceil(512))?.min(self.device.inner.max_workgroup_count_x.max(1));
+        self.device.run_compute_3d(
+            spirv,
+            &bindings,
+            Some(any_as_bytes(&params)),
+            (workgroups, 1, 1),
+        )?;
+        Ok(dst)
     }
 
     fn run_pool2d_f32(
@@ -15356,107 +15424,76 @@ impl BackendStorage for VulkanStorage {
 
     fn affine(&self, layout: &Layout, mul: f64, add: f64) -> Result<Self> {
         let _ops = self.device.lock_ops();
-        let gpu = || -> Result<Self> {
-            if self.dtype == DType::F8E4M3 {
-                return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.affine(src_l, mul, add));
-            }
-            if self.dtype == DType::BF16 {
-                // Native bf16 affine: one pass, no f32 round-trip copies.
-                let spirv = candle_vulkan_kernels::spirv("scale_bf16").ok_or_else(|| {
-                    Error::Msg("vulkan shader scale_bf16 not generated".into()).bt()
-                })?;
-                return self.run_unary_generic_with_params(layout, spirv, mul as f32, add as f32);
-            }
-            if self.dtype == DType::F16 {
-                // Native f16 affine: one pass, no f32 round-trip copies.
-                let spirv = candle_vulkan_kernels::spirv("scale_f16").ok_or_else(|| {
-                    Error::Msg("vulkan shader scale_f16 not generated".into()).bt()
-                })?;
-                return self.run_unary_generic_with_params(layout, spirv, mul as f32, add as f32);
-            }
-            if self.dtype != DType::F32 {
-                return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan affine").bt());
-            }
-            let spirv = candle_vulkan_kernels::spirv("scale_f32")
-                .ok_or_else(|| Error::Msg("vulkan shader scale_f32 not generated".into()).bt())?;
-            // Strided/offset views are materialized on the GPU inside the
-            // generic unary dispatch helper.
-            self.run_unary_generic_with_params(layout, spirv, mul as f32, add as f32)
-        };
-        gpu()
+        if self.dtype == DType::F8E4M3 {
+            return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.affine(src_l, mul, add));
+        }
+        if self.dtype == DType::BF16 {
+            // Native bf16 affine: one pass, no f32 round-trip copies.
+            let spirv = candle_vulkan_kernels::spirv("scale_bf16")
+                .ok_or_else(|| Error::Msg("vulkan shader scale_bf16 not generated".into()).bt())?;
+            return self.run_unary_generic_with_params(layout, spirv, mul as f32, add as f32);
+        }
+        if self.dtype == DType::F16 {
+            // Native f16 affine: one pass, no f32 round-trip copies.
+            let spirv = candle_vulkan_kernels::spirv("scale_f16")
+                .ok_or_else(|| Error::Msg("vulkan shader scale_f16 not generated".into()).bt())?;
+            return self.run_unary_generic_with_params(layout, spirv, mul as f32, add as f32);
+        }
+        if self.dtype != DType::F32 {
+            return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan affine").bt());
+        }
+        let spirv = candle_vulkan_kernels::spirv("scale_f32")
+            .ok_or_else(|| Error::Msg("vulkan shader scale_f32 not generated".into()).bt())?;
+        // Strided/offset views are materialized on the GPU inside the
+        // generic unary dispatch helper.
+        self.run_unary_generic_with_params(layout, spirv, mul as f32, add as f32)
     }
     fn powf(&self, layout: &Layout, e: f64) -> Result<Self> {
         let _ops = self.device.lock_ops();
-        let gpu = || -> Result<Self> {
-            if self.dtype == DType::F8E4M3 {
-                return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.powf(src_l, e));
-            }
-            if self.dtype == DType::BF16 {
-                return self.bf16_unary_via_f32(layout, |src, src_l| src.powf(src_l, e));
-            }
-            if self.dtype == DType::F16 {
-                let src_f32 = self.materialize_to_f32(layout)?;
-                let contiguous = if layout.dims().len() > 4 {
-                    Layout::contiguous(Self::compact_rank_gt4_shape(layout))
-                } else {
-                    Layout::contiguous(layout.shape())
-                };
-                let out_f32 = src_f32.powf(&contiguous, e)?;
-                return out_f32.to_dtype(&contiguous, DType::F16);
-            }
-            if self.dtype != DType::F32 {
-                return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan powf").bt());
-            }
-            let spirv = candle_vulkan_kernels::spirv("powf_f32")
-                .ok_or_else(|| Error::Msg("vulkan shader powf_f32 not generated".into()).bt())?;
-            self.run_unary_generic_with_params(layout, spirv, e as f32, 0.0)
-        };
-        gpu()
-    }
-    fn elu(&self, layout: &Layout, alpha: f64) -> Result<Self> {
-        let _ops = self.device.lock_ops();
-        if alpha == 1.0 {
-            if self.dtype == DType::F8E4M3 {
-                return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.elu(src_l, alpha));
-            }
-            if self.dtype == DType::BF16 {
-                return self.bf16_unary_via_f32(layout, |src, src_l| src.elu(src_l, alpha));
-            }
-            if self.dtype != DType::F32 && self.dtype != DType::F16 {
-                return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan elu").bt());
-            }
-            let suffix = match self.dtype {
-                DType::F32 => "f32",
-                DType::F16 => "f16",
-                _ => unreachable!(),
-            };
-            let name = format!("elu_{suffix}");
-            let spirv = candle_vulkan_kernels::spirv(&name)
-                .ok_or_else(|| Error::Msg(format!("vulkan shader {name} not generated")).bt())?;
-            return self.run_unary_head(layout, spirv);
+        if self.dtype == DType::F8E4M3 {
+            return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.powf(src_l, e));
         }
         if self.dtype == DType::BF16 {
-            return self.bf16_unary_via_f32(layout, |src, src_l| src.elu(src_l, alpha));
+            return self.bf16_unary_via_f32(layout, |src, src_l| src.powf(src_l, e));
         }
         if self.dtype == DType::F16 {
             let src_f32 = self.materialize_to_f32(layout)?;
-            let contiguous = Layout::contiguous(layout.shape());
-            let out_f32 = src_f32.elu(&contiguous, alpha)?;
+            let contiguous = if layout.dims().len() > 4 {
+                Layout::contiguous(Self::compact_rank_gt4_shape(layout))
+            } else {
+                Layout::contiguous(layout.shape())
+            };
+            let out_f32 = src_f32.powf(&contiguous, e)?;
             return out_f32.to_dtype(&contiguous, DType::F16);
         }
         if self.dtype != DType::F32 {
-            return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan elu").bt());
+            return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan powf").bt());
         }
-        use crate::op::Exp;
-        let a = alpha as f32;
-        let exp_x = self.unary_impl::<Exp>(layout)?;
-        let elu_neg = exp_x
-            .affine(layout, 1.0, -1.0)?
-            .affine(layout, f64::from(a), 0.0)?;
-        let zero = self.device.zeros_impl(layout.shape(), DType::F32)?;
-        let zero_l = Layout::contiguous(layout.shape());
-        let cond = self.cmp(CmpOp::Gt, &zero, layout, &zero_l)?;
-        cond.where_cond(&zero_l, self, layout, &elu_neg, layout)
+        let spirv = candle_vulkan_kernels::spirv("powf_f32")
+            .ok_or_else(|| Error::Msg("vulkan shader powf_f32 not generated".into()).bt())?;
+        self.run_unary_generic_with_params(layout, spirv, e as f32, 0.0)
+    }
+    fn elu(&self, layout: &Layout, alpha: f64) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        if self.dtype == DType::F8E4M3 {
+            return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.elu(src_l, alpha));
+        }
+        // Single fused pass with arbitrary alpha in the native storage dtype
+        // (F32/F16/BF16): replaces the 6-dispatch exp + affine + zeros + cmp +
+        // where_cond chain for alpha != 1 and the F32 hub round-trip for
+        // F16/BF16.
+        let suffix = match self.dtype {
+            DType::F32 => "f32",
+            DType::F16 => "f16",
+            DType::BF16 => "bf16",
+            other => {
+                return Err(Error::UnsupportedDTypeForOp(other, "vulkan elu").bt());
+            }
+        };
+        let name = format!("elu_alpha_{suffix}");
+        let spirv = candle_vulkan_kernels::spirv(&name)
+            .ok_or_else(|| Error::Msg(format!("vulkan shader {name} not generated")).bt())?;
+        self.run_unary_generic_with_params(layout, spirv, alpha as f32, 0.0)
     }
     fn reduce_op(&self, op: ReduceOp, layout: &Layout, reduce_dims: &[usize]) -> Result<Self> {
         let _ops = self.device.lock_ops();
@@ -15589,28 +15626,25 @@ impl BackendStorage for VulkanStorage {
     }
     fn clamp(&self, layout: &Layout, min: f32, max: f32) -> Result<Self> {
         let _ops = self.device.lock_ops();
-        let gpu = || -> Result<Self> {
-            if self.dtype == DType::BF16 {
-                return self.bf16_unary_via_f32(layout, |src, src_l| src.clamp(src_l, min, max));
-            }
-            if self.dtype == DType::F16 {
-                let src_f32 = self.materialize_to_f32(layout)?;
-                let contiguous = if layout.dims().len() > 4 {
-                    Layout::contiguous(Self::compact_rank_gt4_shape(layout))
-                } else {
-                    Layout::contiguous(layout.shape())
-                };
-                let out_f32 = src_f32.clamp(&contiguous, min, max)?;
-                return out_f32.to_dtype(&contiguous, DType::F16);
-            }
-            if self.dtype != DType::F32 {
-                return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan clamp").bt());
-            }
-            let spirv = candle_vulkan_kernels::spirv("clamp_f32")
-                .ok_or_else(|| Error::Msg("vulkan shader clamp_f32 not generated".into()).bt())?;
-            self.run_unary_generic_with_params(layout, spirv, min, max)
-        };
-        gpu()
+        if self.dtype == DType::BF16 {
+            return self.bf16_unary_via_f32(layout, |src, src_l| src.clamp(src_l, min, max));
+        }
+        if self.dtype == DType::F16 {
+            let src_f32 = self.materialize_to_f32(layout)?;
+            let contiguous = if layout.dims().len() > 4 {
+                Layout::contiguous(Self::compact_rank_gt4_shape(layout))
+            } else {
+                Layout::contiguous(layout.shape())
+            };
+            let out_f32 = src_f32.clamp(&contiguous, min, max)?;
+            return out_f32.to_dtype(&contiguous, DType::F16);
+        }
+        if self.dtype != DType::F32 {
+            return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan clamp").bt());
+        }
+        let spirv = candle_vulkan_kernels::spirv("clamp_f32")
+            .ok_or_else(|| Error::Msg("vulkan shader clamp_f32 not generated".into()).bt())?;
+        self.run_unary_generic_with_params(layout, spirv, min, max)
     }
     fn cmp(&self, op: CmpOp, rhs: &Self, lhs_l: &Layout, rhs_l: &Layout) -> Result<Self> {
         let _ops = self.device.lock_ops();
@@ -15714,10 +15748,8 @@ impl BackendStorage for VulkanStorage {
         if self.dtype == DType::F16 && matches!(B::NAME, "sin" | "cos" | "sqr" | "erf" | "recip") {
             // sqrt is excluded: native sqrt_f16 exists, the rest still go
             // through an f32 materialize round-trip.
-            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), DType::F16)? };
-            <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
             let contiguous_layout = Layout::contiguous(layout.shape());
-            let materialized_f32 = materialized.to_dtype(&contiguous_layout, DType::F32)?;
+            let materialized_f32 = self.to_dtype(layout, DType::F32)?;
             let (spirv, kind) = unary_spirv(B::NAME, DType::F32)?;
             let out_f32 = match kind {
                 VulkanUnaryKind::Head => materialized_f32.run_unary_head(&contiguous_layout, spirv),
@@ -15952,25 +15984,21 @@ impl BackendStorage for VulkanStorage {
     }
     fn upsample_nearest1d(&self, layout: &Layout, out_l: usize) -> Result<Self> {
         let _ops = self.device.lock_ops();
-        self.run_upsample_nearest1d_f32(layout, out_l)
+        let (b, c, l) = layout.shape().dims3()?;
+        let rows = b * c;
+        let out_shape = Shape::from(vec![b, c, out_l]);
+        let tab_a = nearest_src_indices(l, out_l);
+        self.run_upsample_gather_native(layout, 0, rows, 1, l, 1, out_l, &out_shape, &tab_a, &[])
     }
     fn upsample_nearest2d(&self, layout: &Layout, out_h: usize, out_w: usize) -> Result<Self> {
         let _ops = self.device.lock_ops();
         let (b, c, h, w) = layout.shape().dims4()?;
+        let bc = b * c;
         let out_shape = Shape::from(vec![b, c, out_h, out_w]);
-        self.gpu_resident_via_f32(
-            layout,
-            &out_shape,
-            "vulkan upsample_nearest2d",
-            |src, src_l| {
-                src.run_upsample2d_f32(
-                    src_l,
-                    out_h,
-                    out_w,
-                    nearest_interp_weights(h, out_h),
-                    nearest_interp_weights(w, out_w),
-                )
-            },
+        let tab_a = nearest_src_indices(h, out_h);
+        let tab_b = nearest_src_indices(w, out_w);
+        self.run_upsample_gather_native(
+            layout, 1, bc, h, w, out_h, out_w, &out_shape, &tab_a, &tab_b,
         )
     }
     fn upsample_bilinear2d(
@@ -15984,20 +16012,12 @@ impl BackendStorage for VulkanStorage {
     ) -> Result<Self> {
         let _ops = self.device.lock_ops();
         let (b, c, h, w) = layout.shape().dims4()?;
+        let bc = b * c;
         let out_shape = Shape::from(vec![b, c, out_h, out_w]);
-        self.gpu_resident_via_f32(
-            layout,
-            &out_shape,
-            "vulkan upsample_bilinear2d",
-            |src, src_l| {
-                src.run_upsample2d_f32(
-                    src_l,
-                    out_h,
-                    out_w,
-                    bilinear_interp_weights(h, out_h, align_corners, scale_h),
-                    bilinear_interp_weights(w, out_w, align_corners, scale_w),
-                )
-            },
+        let tab_a = bilinear_axis_table(h, out_h, align_corners, scale_h);
+        let tab_b = bilinear_axis_table(w, out_w, align_corners, scale_w);
+        self.run_upsample_gather_native(
+            layout, 2, bc, h, w, out_h, out_w, &out_shape, &tab_a, &tab_b,
         )
     }
     fn gather(&self, src_l: &Layout, ids: &Self, ids_l: &Layout, dim: usize) -> Result<Self> {

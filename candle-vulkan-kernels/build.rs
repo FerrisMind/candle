@@ -1178,6 +1178,48 @@ fn generate_candle_spirv_modules(
             candle_shaders_dir.join("gemv_nmajor.comp"),
             &["GEMV_BF16"],
         ),
+        // Fused ELU with arbitrary alpha (one pass, native storage dtype).
+        (
+            "elu_alpha_f32",
+            candle_shaders_dir.join("elu_alpha.comp"),
+            &["A_TYPE=float", "D_TYPE=float", "FLOAT_TYPE=float"],
+        ),
+        (
+            "elu_alpha_f16",
+            candle_shaders_dir.join("elu_alpha.comp"),
+            &["A_TYPE=float16_t", "D_TYPE=float16_t", "FLOAT_TYPE=float"],
+        ),
+        (
+            "elu_alpha_bf16",
+            candle_shaders_dir.join("elu_alpha.comp"),
+            &[
+                "DATA_A_BF16=1",
+                "DATA_D_BF16=1",
+                "A_TYPE=uint16_t",
+                "D_TYPE=uint16_t",
+            ],
+        ),
+        // Native-dtype gather upsample (nearest1d/nearest2d/bilinear2d).
+        (
+            "upsample_gather_f32",
+            candle_shaders_dir.join("upsample_gather.comp"),
+            &["A_TYPE=float", "D_TYPE=float", "FLOAT_TYPE=float"],
+        ),
+        (
+            "upsample_gather_f16",
+            candle_shaders_dir.join("upsample_gather.comp"),
+            &["A_TYPE=float16_t", "D_TYPE=float16_t", "FLOAT_TYPE=float"],
+        ),
+        (
+            "upsample_gather_bf16",
+            candle_shaders_dir.join("upsample_gather.comp"),
+            &[
+                "DATA_A_BF16=1",
+                "DATA_D_BF16=1",
+                "A_TYPE=uint16_t",
+                "D_TYPE=uint16_t",
+            ],
+        ),
         (
             "rope_layernorm_f32",
             candle_shaders_dir.join("rope_layernorm.comp"),
