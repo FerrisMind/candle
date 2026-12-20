@@ -971,7 +971,10 @@ impl VulkanDevice {
         let spirv = candle_vulkan_kernels::spirv(spirv_name)
             .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
         let bindings = [VulkanBinding::Storage(&storage.buffer)];
-        let workgroups = (count as u32).div_ceil(256);
+        // Clamp the x dimension to the device limit; the shader grid-strides
+        // over the remainder (rand_* loops `idx += gl_NumWorkGroups.x * ...`).
+        let workgroups =
+            u32::try_from(count.div_ceil(256))?.min(self.inner.max_workgroup_count_x.max(1));
         self.run_compute(spirv, &bindings, Some(params_bytes), workgroups)?;
         Ok(storage)
     }
@@ -2793,9 +2796,8 @@ fn repack_q8_1_storage_to_q8_0(
     let params = VulkanRepackQ8_1ToQ8_0Params {
         num_blocks: num_blocks.try_into()?,
     };
-    let workgroups_x = (num_blocks as u32)
-        .div_ceil(128)
-        .min(device.inner.max_workgroup_count_x.max(1));
+    let workgroups_x =
+        u32::try_from(num_blocks.div_ceil(128))?.min(device.inner.max_workgroup_count_x.max(1));
     device.run_compute(
         spirv,
         &[
@@ -7516,6 +7518,18 @@ fn f64_unary_opcode(op: &str) -> Result<f32> {
     }
 }
 
+/// Selection rank for automatic Vulkan device choice (A28): discrete GPUs
+/// first, then integrated, virtual, CPU, and unknown types last.
+fn vulkan_device_type_rank(device_type: vk::PhysicalDeviceType) -> u8 {
+    match device_type {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+        vk::PhysicalDeviceType::CPU => 3,
+        _ => 4,
+    }
+}
+
 fn copy_spirv(src: DType, dst: DType) -> Result<&'static [u32]> {
     let name = match (src, dst) {
         (DType::F32, DType::F32) => "cpy_f32_f32",
@@ -7743,7 +7757,10 @@ impl VulkanStorage {
                 };
                 let num_blocks = elem_count / qdtype.block_size();
                 let blocks_per_workgroup = quantized_dequant_blocks_per_workgroup(qdtype)?;
-                let workgroups = (num_blocks as u32).div_ceil(blocks_per_workgroup);
+                // Clamp to the device x limit; the dequant shaders grid-stride
+                // over the remaining blocks.
+                let workgroups = u32::try_from(num_blocks.div_ceil(blocks_per_workgroup as usize))?
+                    .min(self.device.inner.max_workgroup_count_x.max(1));
                 self.device.run_compute(
                     spirv,
                     &[
@@ -7776,7 +7793,10 @@ impl VulkanStorage {
                 };
                 let num_blocks = elem_count / qdtype.block_size();
                 let blocks_per_workgroup = quantized_dequant_blocks_per_workgroup(qdtype)?;
-                let workgroups = (num_blocks as u32).div_ceil(blocks_per_workgroup);
+                // Clamp to the device x limit; the dequant shaders grid-stride
+                // over the remaining blocks.
+                let workgroups = u32::try_from(num_blocks.div_ceil(blocks_per_workgroup as usize))?
+                    .min(self.device.inner.max_workgroup_count_x.max(1));
                 self.device.run_compute(
                     spirv,
                     &[
@@ -12050,12 +12070,12 @@ impl VulkanStorage {
         let spirv = candle_vulkan_kernels::spirv(spirv_name)
             .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
         let rows: u32 = (left_size * ids_dim).try_into()?;
-        self.device.run_compute(
-            spirv,
-            &bindings,
-            Some(any_as_bytes(&params)),
-            rows.div_ceil(512),
-        )?;
+        // Clamp x to the device limit; set_rows grid-strides.
+        let workgroups = rows
+            .div_ceil(512)
+            .min(self.device.inner.max_workgroup_count_x.max(1));
+        self.device
+            .run_compute(spirv, &bindings, Some(any_as_bytes(&params)), workgroups)?;
         Ok(())
     }
 
@@ -12219,12 +12239,12 @@ impl VulkanStorage {
         let spirv = candle_vulkan_kernels::spirv(spirv_name)
             .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
         let rows: u32 = (left_size * ids_dim).try_into()?;
-        self.device.run_compute(
-            spirv,
-            &bindings,
-            Some(any_as_bytes(&params)),
-            rows.div_ceil(512),
-        )?;
+        // Clamp x to the device limit; set_rows_add grid-strides.
+        let workgroups = rows
+            .div_ceil(512)
+            .min(self.device.inner.max_workgroup_count_x.max(1));
+        self.device
+            .run_compute(spirv, &bindings, Some(any_as_bytes(&params)), workgroups)?;
         Ok(())
     }
 
@@ -12785,12 +12805,11 @@ impl VulkanStorage {
             let spirv = candle_vulkan_kernels::spirv("matmul_f64")
                 .ok_or_else(|| Error::Msg("vulkan shader matmul_f64 not generated".into()).bt())?;
             let total = b * m * n;
-            self.device.run_compute(
-                spirv,
-                &bindings,
-                Some(any_as_bytes(&params)),
-                total.div_ceil(256).try_into()?,
-            )?;
+            // Clamp x to the device limit; matmul_f64 grid-strides.
+            let workgroups = u32::try_from(total.div_ceil(256))?
+                .min(self.device.inner.max_workgroup_count_x.max(1));
+            self.device
+                .run_compute(spirv, &bindings, Some(any_as_bytes(&params)), workgroups)?;
             drop(lhs_contiguous);
             return Ok(dst);
         }
@@ -13647,12 +13666,11 @@ impl VulkanStorage {
         ];
         let spirv = candle_vulkan_kernels::spirv("pool2d_f32")
             .ok_or_else(|| Error::Msg("vulkan shader pool2d_f32 not generated".into()).bt())?;
-        self.device.run_compute(
-            spirv,
-            &bindings,
-            Some(any_as_bytes(&push)),
-            (out_shape.elem_count() as u32).div_ceil(512),
-        )?;
+        // Clamp x to the device limit; pool2d grid-strides.
+        let workgroups = u32::try_from(out_shape.elem_count().div_ceil(512))?
+            .min(self.device.inner.max_workgroup_count_x.max(1));
+        self.device
+            .run_compute(spirv, &bindings, Some(any_as_bytes(&push)), workgroups)?;
         drop(input_contiguous);
         Ok(dst)
     }
@@ -16018,12 +16036,19 @@ impl BackendDevice for VulkanDevice {
         let app_name = CString::new("candle-vulkan").map_err(Error::wrap)?;
         let subgroup_size_control_ext = c"VK_EXT_subgroup_size_control";
         let cooperative_matrix_ext = vk::KHR_COOPERATIVE_MATRIX_NAME;
+        // The bundled shaders are compiled for `--target-env=vulkan1.2`
+        // (SPIR-V 1.5). Request a 1.2 instance when the loader supports it,
+        // and fall back to 1.1 on older loaders / 1.0-style queries (B37).
+        let api_version = match unsafe { entry.try_enumerate_instance_version() } {
+            Ok(Some(version)) if version >= vk::API_VERSION_1_2 => vk::API_VERSION_1_2,
+            _ => vk::API_VERSION_1_1,
+        };
         let app_info = vk::ApplicationInfo::default()
             .application_name(&app_name)
             .application_version(0)
             .engine_name(&app_name)
             .engine_version(0)
-            .api_version(vk::API_VERSION_1_1);
+            .api_version(api_version);
         let instance_info = vk::InstanceCreateInfo::default().application_info(&app_info);
         let instance =
             unsafe { entry.create_instance(&instance_info, None) }.map_err(Error::wrap)?;
@@ -16057,31 +16082,28 @@ impl BackendDevice for VulkanDevice {
                     ))
                 })?
         } else {
-            let mut preferred = physical_devices.iter().filter_map(|physical_device| {
-                let properties =
-                    unsafe { instance.get_physical_device_properties(*physical_device) };
-                (properties.device_type != vk::PhysicalDeviceType::CPU).then(|| {
-                    let device_name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
-                        .to_string_lossy()
-                        .into_owned();
-                    (*physical_device, properties.device_type, device_name)
-                })
-            });
-            preferred
-                .nth(ordinal)
-                .or_else(|| {
-                    physical_devices.iter().find_map(|physical_device| {
-                        let properties =
-                            unsafe { instance.get_physical_device_properties(*physical_device) };
-                        (properties.device_type != vk::PhysicalDeviceType::CPU).then(|| {
-                            let device_name =
-                                unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
-                                    .to_string_lossy()
-                                    .into_owned();
-                            (*physical_device, properties.device_type, device_name)
-                        })
+            let mut preferred: Vec<_> = physical_devices
+                .iter()
+                .filter_map(|physical_device| {
+                    let properties =
+                        unsafe { instance.get_physical_device_properties(*physical_device) };
+                    (properties.device_type != vk::PhysicalDeviceType::CPU).then(|| {
+                        let device_name =
+                            unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
+                                .to_string_lossy()
+                                .into_owned();
+                        (*physical_device, properties.device_type, device_name)
                     })
                 })
+                .collect();
+            // Prefer discrete GPUs, then integrated, then virtual/other, and
+            // keep the loader's enumeration order within each rank (stable
+            // sort) so the ordinal mapping of equal-ranked GPUs is unchanged.
+            preferred.sort_by_key(|(_, device_type, _)| vulkan_device_type_rank(*device_type));
+            preferred
+                .get(ordinal)
+                .or_else(|| preferred.first())
+                .cloned()
                 .or_else(|| {
                     physical_devices.first().map(|physical_device| {
                         let properties =

@@ -22,16 +22,14 @@ layout(binding = 1) writeonly buffer Dst {
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    const uint idx = gl_GlobalInvocationID.x;
-    if (idx >= p.num_blocks) {
-        return;
+    for (uint idx = gl_GlobalInvocationID.x; idx < p.num_blocks;
+         idx += gl_NumWorkGroups.x * gl_WorkGroupSize.x) {
+        const block_q8_1 src = data_src[idx];
+        block_q8_0 dst;
+        dst.d = src.ds[0];
+        for (uint i = 0; i < 32; ++i) {
+            dst.qs[i] = src.qs[i];
+        }
+        data_dst[idx] = dst;
     }
-
-    const block_q8_1 src = data_src[idx];
-    block_q8_0 dst;
-    dst.d = src.ds[0];
-    for (uint i = 0; i < 32; ++i) {
-        dst.qs[i] = src.qs[i];
-    }
-    data_dst[idx] = dst;
 }

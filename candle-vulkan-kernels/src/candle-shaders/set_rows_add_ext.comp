@@ -104,35 +104,33 @@ void atomic_add_f64(uint dst_elem_idx, double value) {
 // lose an update. Single-writer / distinct-id case remains correct. This is a
 // documented limitation until a 64b atomic extension path is available.
 void main() {
-    const uint idx = gl_GlobalInvocationID.x;
-    if (idx >= p.ne) {
-        return;
-    }
+    for (uint idx = gl_GlobalInvocationID.x; idx < p.ne;
+         idx += gl_NumWorkGroups.x * gl_WorkGroupSize.x) {
+        uint i00, i01, i02, i03;
+        get_indices(idx, i00, i01, i02, i03);
 
-    uint i00, i01, i02, i03;
-    get_indices(idx, i00, i01, i02, i03);
+        const uint i12 = fastmod(i03, p.ne12);
+        const uint i11 = fastmod(i02, p.ne11);
+        const uint i10 = i01;
+        const uint dst_row = data_b[src1_idx(i10, i11, i12, 0) + get_boffset()];
 
-    const uint i12 = fastmod(i03, p.ne12);
-    const uint i11 = fastmod(i02, p.ne11);
-    const uint i10 = i01;
-    const uint dst_row = data_b[src1_idx(i10, i11, i12, 0) + get_boffset()];
-
-    const uint src_idx = src0_idx(i00, i01, i02, i03) + get_aoffset();
-    const uint out_idx = dst_idx(i00, dst_row, i02, i03) + get_doffset();
-    // Robust access only discards out-of-range reads/atomics, so reject
-    // out-of-range destination ids explicitly (CPU errors with InvalidIndex).
-    const uint dst_ne = p.ne20 * p.ne21 * p.ne22 * p.ne23;
-    if (dst_row >= p.ne21 || out_idx >= dst_ne) {
-        return;
-    }
+        const uint src_idx = src0_idx(i00, i01, i02, i03) + get_aoffset();
+        const uint out_idx = dst_idx(i00, dst_row, i02, i03) + get_doffset();
+        // Robust access only discards out-of-range reads/atomics, so reject
+        // out-of-range destination ids explicitly (CPU errors with InvalidIndex).
+        const uint dst_ne = p.ne20 * p.ne21 * p.ne22 * p.ne23;
+        if (dst_row >= p.ne21 || out_idx >= dst_ne) {
+            continue;
+        }
 
 #if defined(SRC_U8)
-    atomic_add_u8(out_idx, data_a[src_idx]);
+        atomic_add_u8(out_idx, data_a[src_idx]);
 #elif defined(SRC_U32)
-    atomic_add_u32(out_idx, data_a[src_idx]);
+        atomic_add_u32(out_idx, data_a[src_idx]);
 #elif defined(SRC_I64)
-    atomic_add_i64(out_idx, int64_t(data_a[src_idx]));
+        atomic_add_i64(out_idx, int64_t(data_a[src_idx]));
 #elif defined(SRC_F64)
-    atomic_add_f64(out_idx, double(data_a[src_idx]));
+        atomic_add_f64(out_idx, double(data_a[src_idx]));
 #endif
+    }
 }

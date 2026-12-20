@@ -37,15 +37,14 @@ float rand01(uint idx) {
 }
 
 void main() {
-    const uint idx = gl_GlobalInvocationID.x;
-    if (idx >= p.ne) {
-        return;
-    }
-    const float u = rand01(idx);
-    const float span = p.max_val - p.min_val;
+    for (uint idx = gl_GlobalInvocationID.x; idx < p.ne;
+         idx += gl_NumWorkGroups.x * gl_WorkGroupSize.x) {
+        const float u = rand01(idx);
+        const float span = p.max_val - p.min_val;
 #if defined(USE_F64)
-    data[idx] = float64_t(p.min_val + u * span);
+        data[idx] = float64_t(p.min_val + u * span);
 #else
-    data[idx] = p.min_val + u * span;
+        data[idx] = p.min_val + u * span;
 #endif
+    }
 }

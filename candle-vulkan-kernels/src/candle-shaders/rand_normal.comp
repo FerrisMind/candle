@@ -38,17 +38,16 @@ float rand01(uint idx) {
 }
 
 void main() {
-    const uint idx = gl_GlobalInvocationID.x;
-    if (idx >= p.ne) {
-        return;
-    }
-    const float u1 = max(rand01(idx * 2u), 1.19209290e-7);
-    const float u2 = rand01(idx * 2u + 1u);
-    const float mag = p.std * sqrt(-2.0 * log(u1));
-    const float z0 = mag * cos(TWO_PI * u2) + p.mean;
+    for (uint idx = gl_GlobalInvocationID.x; idx < p.ne;
+         idx += gl_NumWorkGroups.x * gl_WorkGroupSize.x) {
+        const float u1 = max(rand01(idx * 2u), 1.19209290e-7);
+        const float u2 = rand01(idx * 2u + 1u);
+        const float mag = p.std * sqrt(-2.0 * log(u1));
+        const float z0 = mag * cos(TWO_PI * u2) + p.mean;
 #if defined(USE_F64)
-    data[idx] = float64_t(z0);
+        data[idx] = float64_t(z0);
 #else
-    data[idx] = z0;
+        data[idx] = z0;
 #endif
+    }
 }
