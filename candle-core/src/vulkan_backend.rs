@@ -11,8 +11,9 @@ use gpu_allocator::MemoryLocation;
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 use std::ffi::{CStr, CString};
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use tracing::trace_span;
 
 #[repr(C)]
@@ -24,6 +25,8 @@ struct GgmlHeadParams {
     param2: f32,
     param3: f32,
     param4: f32,
+    misalign_offsets: u32,
+    aoffset_ext: u32,
 }
 
 #[repr(C)]
@@ -38,6 +41,7 @@ struct VulkanArgsortParams {
     outer_end: u32,
     inner_start: u32,
     inner_end: u32,
+    src_offset: u32,
 }
 
 const VULKAN_ARGSORT_NUM_PIPELINES: u32 = 11;
@@ -144,6 +148,25 @@ fn vulkan_virtual_bt_all() -> bool {
     })
 }
 
+/// Selects the legacy-quant GEMM tile via `CANDLE_VK_Q8_TILE` (64x64 default,
+/// 64x128 or 128x64). Read once and cached: this sits on the per-dispatch
+/// matmul path.
+fn vulkan_q8_tile() -> &'static str {
+    static TILE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    *TILE.get_or_init(|| {
+        match std::env::var("CANDLE_VK_Q8_TILE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "64x128" => "64x128",
+            "128x64" => "128x64",
+            _ => "",
+        }
+    })
+}
+
 /// Selects the f32 softmax kernel variant. Both variants keep the exact
 /// arithmetic and workgroup-reduction order of `soft_max.comp` (bit-identical
 /// output); the shared variant only caches the row in shared memory so the max,
@@ -164,20 +187,25 @@ fn vulkan_softmax_variant() -> &'static str {
     })
 }
 
-/// Cap on the number of power-of-two size classes the GPU buffer pool may skip
-/// upward when reusing a larger buffer. 0 (default) keeps the unbounded search:
-/// on dense vision models (vggt/pi3/pi3x) bounding it to 4x raised the
-/// deferred-free traffic from 166 GiB to 421 GiB and doubled vggt's wall time.
-/// The residency that unbounded reuse pins is bounded separately by
-/// `CANDLE_VK_POOL_MAX_PINNED_SLACK_BYTES`; set a positive value here to bound
-/// the per-request ratio as well.
+/// Cap on the number of power-of-two size classes the GPU buffer pool and the
+/// deferred-free reuse path may skip upward when reusing a larger buffer
+/// (`CANDLE_VK_POOL_MAX_SLACK_CLASSES`). Default 1 bounds a request to buffers
+/// at most 2x its size class (up to 4x the requested bytes); 0 disables the
+/// cap and restores the unbounded search. Bounding the per-request ratio stops
+/// a small allocation from pinning a much larger pooled/deferred buffer (e.g.
+/// the 519 MiB embedding-table clone revived for a 0.6 MB logits tensor on
+/// qwen2.5-0.5b). The total padding pinned this way is also bounded by
+/// `CANDLE_VK_POOL_MAX_PINNED_SLACK_BYTES` (see `VulkanPoolBudgets`).
+/// Set 0 only for dense vision models (vggt/pi3/pi3x), where the 4x cap was
+/// measured to raise deferred-free traffic from 166 GiB to 421 GiB and double
+/// vggt's wall time.
 fn vulkan_pool_max_slack_classes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         std::env::var("CANDLE_VK_POOL_MAX_SLACK_CLASSES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
+            .unwrap_or(1)
     })
 }
 
@@ -213,6 +241,9 @@ struct GgmlBinaryParams {
     param1: f32,
     param2: f32,
     param3: i32,
+    aoffset_ext: u32,
+    boffset_ext: u32,
+    doffset_ext: u32,
 }
 
 #[repr(C)]
@@ -352,6 +383,7 @@ struct GgmlSumRowsParams {
     ne0_12l: u32,
     ne0_1mp: u32,
     ne0_1l: u32,
+    aoffset_ext: u32,
 }
 
 #[repr(C)]
@@ -371,6 +403,7 @@ struct IntSumRowsParams {
     ne0_12l: u32,
     ne0_1mp: u32,
     ne0_1l: u32,
+    aoffset_ext: u32,
 }
 
 #[repr(C)]
@@ -402,6 +435,7 @@ struct GgmlSoftmaxParams {
     n_head_log2: u32,
     nrows_x: u32,
     has_sinks: u32,
+    src_offset: u32,
 }
 
 #[repr(C)]
@@ -652,11 +686,111 @@ pub struct VulkanDevice {
 
 // Same wgpu/ash auto-trait recursion overflow (E0275) as WgpuDevice: fields are
 // genuinely Send+Sync (ash::Entry/Instance and vk handles are Send+Sync), but
-// rustc's solver recurses too deep. Short-circuit explicitly.
+// rustc's solver recurses too deep. Short-circuit explicitly. Cross-thread
+// access to the single-threaded recording/submission state is serialized by
+// `VulkanInner::op_lock` (see `VulkanOpLock`).
 unsafe impl Send for VulkanDevice {}
 unsafe impl Sync for VulkanDevice {}
 
+/// Device-level reentrant operation lock.
+///
+/// The backend records commands into one active command buffer per queue and
+/// keeps batching/pool invariants that assume a single recording thread (for
+/// example `flush_active_batch` removes a batch from the active slot before it
+/// is pushed to `pending_submissions`, so a concurrent readback could observe
+/// "no active batch and no pending submission" and read stale staging memory).
+/// Candle allows a `Device` to be shared across threads (`Arc<Device>`,
+/// `thread::scope`), so every public storage/device operation and every buffer
+/// drop path that mutates the pools takes this lock. It is reentrant on the
+/// same thread so nested calls (a storage op calling another storage op, or
+/// temporaries dropping inside an op) never deadlock; the single-threaded cost
+/// is one uncontended mutex lock/unlock pair per top-level operation.
+struct VulkanOpLock {
+    state: Mutex<VulkanOpLockState>,
+    cvar: Condvar,
+}
+
+#[derive(Default)]
+struct VulkanOpLockState {
+    owner: Option<std::thread::ThreadId>,
+    depth: usize,
+    waiters: usize,
+}
+
+impl VulkanOpLock {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(VulkanOpLockState::default()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    /// Acquires the lock and returns an owned guard (holds an `Arc` to the
+    /// lock, not a borrow of the device) so callers keep full access to `self`.
+    #[must_use = "holding the guard keeps the device operation lock held"]
+    fn lock_arc(self: &Arc<Self>) -> VulkanOpGuard {
+        let current = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match state.owner {
+                Some(owner) if owner == current => {
+                    state.depth += 1;
+                    return VulkanOpGuard {
+                        lock: Arc::clone(self),
+                        _not_send: PhantomData,
+                    };
+                }
+                Some(_) => {
+                    state.waiters += 1;
+                    state = self.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    state.waiters -= 1;
+                }
+                None => {
+                    state.owner = Some(current);
+                    state.depth = 1;
+                    return VulkanOpGuard {
+                        lock: Arc::clone(self),
+                        _not_send: PhantomData,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Number of threads currently parked waiting to acquire the lock.
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).waiters
+    }
+}
+
+/// RAII guard for the reentrant device operation lock.
+///
+/// The guard is `!Send`: `Drop` decrements the owning thread's recursion
+/// depth, so moving it to another thread would release the lock while the
+/// acquiring thread is still inside its critical section.
+#[must_use = "dropping the guard immediately releases the device operation lock"]
+struct VulkanOpGuard {
+    lock: Arc<VulkanOpLock>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for VulkanOpGuard {
+    fn drop(&mut self) {
+        let mut state = self.lock.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.depth -= 1;
+        if state.depth == 0 {
+            state.owner = None;
+            drop(state);
+            self.lock.cvar.notify_one();
+        }
+    }
+}
+
 struct VulkanInner {
+    /// Serializes operations on the single-threaded batching/submission state.
+    /// Always acquired before any internal mutex (never while holding one).
+    op_lock: Arc<VulkanOpLock>,
     ordinal: usize,
     physical_device_name: String,
     physical_device_type: vk::PhysicalDeviceType,
@@ -667,6 +801,9 @@ struct VulkanInner {
     integer_dot_product: bool,
     /// shaderFloat64 feature enabled; required for native F64 compute.
     shader_float64: bool,
+    /// shaderFloat16 feature enabled; required by shaders that perform
+    /// arithmetic on float16 values (storage-only F16 kernels do not need it).
+    shader_float16: bool,
     /// VK_KHR_cooperative_matrix enabled (tensor-core style GEMM shaders).
     cooperative_matrix: bool,
     /// Device exposes subgroup cooperative matrices with signed 8-bit A/B and
@@ -696,7 +833,7 @@ struct VulkanInner {
     transfer_queue: Option<vk::Queue>,
     allocator: Mutex<Option<Allocator>>,
     seed_value: RwLock<u64>,
-    pipeline_cache: Mutex<HashMap<VulkanPipelineCacheKey, Arc<VulkanCachedPipeline>>>,
+    pipeline_cache: Mutex<VulkanPipelineCacheState>,
     pending_submissions: Mutex<Vec<VulkanPendingSubmission>>,
     active_compute_batch: Mutex<Option<VulkanActiveBatch>>,
     active_transfer_batch: Mutex<Option<VulkanActiveBatch>>,
@@ -713,7 +850,7 @@ struct VulkanInner {
     /// were measured insufficient here (sporadic VK_ERROR_DEVICE_LOST on
     /// WDDM/NVIDIA when the CPU recorded far ahead).
     submit_sync: VulkanQueueSubmitSync,
-    deferred_buffer_frees: Mutex<Vec<VulkanDeferredBuffer>>,
+    deferred_buffer_frees: Mutex<VulkanDeferredFreeList>,
     /// Hot-path counter tracking ops since the last amortized submission cleanup.
     /// See `cleanup_pending_submissions_amortized` / `CLEANUP_DEBT_THRESHOLD`.
     alloc_cleanup_debt: AtomicU32,
@@ -734,10 +871,8 @@ struct VulkanInner {
     /// Resident bytes in `gpu_buffer_pool`, maintained incrementally so the
     /// hot drop path does not walk the pool.
     gpu_pool_bytes: AtomicUsize,
-    /// Per-device flag set while `flush_gpu_buffer_pool` is draining, so
-    /// buffers dropped by the flush go to the deferred-free list instead of
-    /// being pushed straight back into the pool they are draining.
-    pool_flush_bypass: AtomicBool,
+    /// VRAM-scaled pool budgets computed from the device-local heap at init.
+    pool_budgets: VulkanPoolBudgets,
     /// Timestamp (ms on `vulkan_pool_clock_ms`) of the last recycle-pool park
     /// or reuse. Used to trim the pool after a long idle period.
     gpu_pool_last_activity_ms: AtomicU64,
@@ -764,6 +899,13 @@ struct VulkanInner {
 }
 
 impl VulkanDevice {
+    /// Acquire the device-level operation lock for the duration of one public
+    /// storage/device operation. Reentrant on the same thread.
+    #[must_use = "holding the guard keeps the device operation lock held"]
+    fn lock_ops(&self) -> VulkanOpGuard {
+        self.inner.op_lock.lock_arc()
+    }
+
     pub fn physical_device_name(&self) -> &str {
         &self.inner.physical_device_name
     }
@@ -779,6 +921,11 @@ impl VulkanDevice {
     /// Returns true when the physical device exposes `shaderFloat64`.
     pub fn shader_float64_supported(&self) -> bool {
         self.inner.shader_float64
+    }
+
+    /// Returns true when the physical device exposes `shaderFloat16`.
+    pub fn shader_float16_supported(&self) -> bool {
+        self.inner.shader_float16
     }
 
     pub fn subgroup_arithmetic_supported(&self) -> bool {
@@ -947,6 +1094,11 @@ struct VulkanPendingSubmission {
     transfer_bytes: usize,
     compute_bytes: usize,
     retained_buffers: Vec<Arc<VulkanBuffer>>,
+    /// Pipelines referenced by this submission's command buffer, kept alive
+    /// until retirement so cache eviction cannot destroy an in-flight pipeline.
+    /// Held purely for its drop side effect; never read directly.
+    #[allow(dead_code)]
+    retained_pipelines: Vec<Arc<VulkanCachedPipeline>>,
     /// Semaphore this submission waited on (the previous submission's signal).
     /// Returned to the queue's free list once this submission retires.
     wait_semaphore: Option<vk::Semaphore>,
@@ -983,6 +1135,11 @@ struct VulkanActiveBatch {
     /// Non-staging buffers do not need this: `gpu_buffer_pool` keeps their
     /// memory resident and stream-ordered reuse is safe.
     copy_retained: Vec<Arc<VulkanBuffer>>,
+    /// Pipelines recorded into this batch. Holding an `Arc` here (and later in
+    /// the pending submission) makes eviction from the pipeline cache safe:
+    /// an evicted pipeline is destroyed only once its retired-list `Arc` is the
+    /// last one, i.e. no active or in-flight command buffer can reference it.
+    retained_pipelines: Vec<Arc<VulkanCachedPipeline>>,
     cached_descriptor_sets: HashMap<vk::DescriptorSetLayout, SmallVec<[vk::DescriptorSet; 8]>>,
     /// One entry per dispatch (profiler only): the SPIR-V module name.
     profile_names: Vec<Option<&'static str>>,
@@ -1367,29 +1524,98 @@ static POOL_PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 static DEFERRED_DRAIN_COOLDOWN: AtomicU32 = AtomicU32::new(0);
 /// Sum of `VulkanBuffer::pinned_slack` over all live buffers: idle padding
 /// pinned by cross-class pool reuse. Bounded by
-/// `vulkan_pool_pinned_slack_budget` so the unbounded reuse search cannot
+/// `VulkanPoolBudgets` so the unbounded reuse search cannot
 /// inflate the resident set arbitrarily.
 static PINNED_SLACK_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-/// Ceiling for `PINNED_SLACK_BYTES` (`CANDLE_VK_POOL_MAX_PINNED_SLACK_BYTES`).
-/// Cross-class reuse is what keeps the dense vision models (vggt, pi3, pi3x)
-/// off the allocator: a small request takes a parked large buffer instead of
-/// allocating and later deferring a fresh one (measured on vggt: bounding the
-/// reuse to 4x raised deferred-free traffic from 166 GiB to 421 GiB and doubled
-/// the wall). But a pinned buffer is live memory the pool byte cap does not see,
-/// and on the Trellis.2 512 VAE decode that padding reached ~2.8 GiB and the
-/// decode ran out of memory. Bounding the *total* padding keeps the reuse
-/// pattern intact for large tensors while capping the small-request case.
-/// 2 GiB is the smallest budget that leaves vggt at its unbounded wall time
-/// (1 GiB re-introduced the allocator churn: 12.2 s vs 6.7 s).
-fn vulkan_pool_pinned_slack_budget() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// Device-local VRAM budgets for the recycle pool, deferred-free list and
+/// pinned-slack allowance. Defaults scale with the device's device-local heap
+/// so small GPUs / iGPUs do not pin multi-GiB idle pools, while large discrete
+/// GPUs keep the previous caps. Each budget keeps its env override
+/// (`CANDLE_VK_POOL_MAX_PINNED_SLACK_BYTES`, `CANDLE_VK_DEFERRED_MAX_BYTES`,
+/// `CANDLE_VK_POOL_MAX_BYTES`); an override wins over the scaled default.
+///
+/// Scaled defaults for a heap of H bytes (0 = unknown -> old fixed caps):
+/// - pinned slack: `min(2 GiB, H / 8)`
+/// - deferred soft cap: `min(1 GiB, H / 8)` (hard cap = 2x soft)
+/// - recycle pool total: `min(512 MiB, H / 16)`
+#[derive(Clone, Copy, Debug)]
+struct VulkanPoolBudgets {
+    pinned_slack_bytes: usize,
+    deferred_soft_bytes: usize,
+    gpu_pool_total_bytes: usize,
+}
+
+fn vulkan_pool_pinned_slack_override() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         std::env::var("CANDLE_VK_POOL_MAX_PINNED_SLACK_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2 * 1024 * 1024 * 1024)
     })
+}
+
+fn vulkan_deferred_max_override() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CANDLE_VK_DEFERRED_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    })
+}
+
+fn vulkan_pool_max_override() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CANDLE_VK_POOL_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    })
+}
+
+impl VulkanPoolBudgets {
+    fn from_heap_bytes(heap_bytes: u64) -> Self {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+        let heap = usize::try_from(heap_bytes).unwrap_or(usize::MAX);
+        let scale = |divisor: usize, cap: usize| {
+            if heap == 0 {
+                cap
+            } else {
+                (heap / divisor).min(cap)
+            }
+        };
+        let pinned_slack_bytes =
+            vulkan_pool_pinned_slack_override().unwrap_or_else(|| scale(8, 2 * GIB));
+        let deferred_soft_bytes = vulkan_deferred_max_override().unwrap_or_else(|| scale(8, GIB));
+        let gpu_pool_total_bytes =
+            vulkan_pool_max_override().unwrap_or_else(|| scale(16, 512 * MIB));
+        Self {
+            pinned_slack_bytes,
+            deferred_soft_bytes,
+            gpu_pool_total_bytes,
+        }
+    }
+}
+
+fn vulkan_device_heap_bytes(properties: &vk::PhysicalDeviceMemoryProperties) -> u64 {
+    let mut device_local = 0u64;
+    let mut max_heap = 0u64;
+    for heap in properties
+        .memory_heaps
+        .iter()
+        .take(properties.memory_heap_count as usize)
+    {
+        max_heap = max_heap.max(heap.size);
+        if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            device_local = device_local.saturating_add(heap.size);
+        }
+    }
+    if device_local > 0 {
+        device_local
+    } else {
+        max_heap
+    }
 }
 
 /// Minimum allocation size that triggers a full pool flush before the
@@ -1407,6 +1633,13 @@ fn vulkan_pool_flush_min_alloc_bytes() -> usize {
             .and_then(|v| v.parse().ok())
             .unwrap_or(128 * 1024 * 1024)
     })
+}
+
+/// Diagnostic: log every readback (size, request, backtrace). Cached once
+/// because it sits on the per-readback path.
+fn readback_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CANDLE_VK_READBACK_TRACE").is_some())
 }
 
 /// Monotonic millisecond clock used for the recycle-pool idle timer. The
@@ -1470,6 +1703,23 @@ fn gpu_pool_class(size: usize) -> usize {
     size.max(1).next_power_of_two()
 }
 
+/// Largest buffer the recycle pool or the deferred-free list may hand to a
+/// request of `size` bytes. Bounded by `CANDLE_VK_POOL_MAX_SLACK_CLASSES`
+/// (default 1 = up to 4x the request; 0 disables the cap);
+/// `CANDLE_VK_POOL_EXACT=1` pins it to the exact request size.
+fn pool_max_reuse_size(size: usize) -> usize {
+    if VulkanDevice::pool_exact_size_only() {
+        return size;
+    }
+    let class = gpu_pool_class(size);
+    let slack = vulkan_pool_max_slack_classes();
+    if slack == 0 {
+        usize::MAX
+    } else {
+        class.saturating_mul(1 << slack.min(20))
+    }
+}
+
 /// Budget (bytes) of retained in-flight submission buffers before
 /// `flush_active_batch` drains the queue. Without a byte bound, chunky
 /// attention-score buffers (100+ MB each) pile up across in-flight batches and
@@ -1477,13 +1727,16 @@ fn gpu_pool_class(size: usize) -> usize {
 /// surfaces as allocator sync-retries and progressively slower layers.
 /// Override via `CANDLE_VULKAN_INFLIGHT_MAX_BYTES`.
 fn vulkan_inflight_byte_budget() -> u64 {
-    std::env::var("CANDLE_VULKAN_INFLIGHT_MAX_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        // 256 MiB measured best across pi3/pi3x/triposr on a WDDM system once
-        // the drain is grace-gated (see `vulkan_inflight_grace_multiplier`);
-        // with an always-blocking drain 512 MiB was optimal, 2 GiB+ cost 15-40%.
-        .unwrap_or(256 * 1024 * 1024)
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CANDLE_VULKAN_INFLIGHT_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            // 256 MiB measured best across pi3/pi3x/triposr on a WDDM system once
+            // the drain is grace-gated (see `vulkan_inflight_grace_multiplier`);
+            // with an always-blocking drain 512 MiB was optimal, 2 GiB+ cost 15-40%.
+            .unwrap_or(256 * 1024 * 1024)
+    })
 }
 
 /// How far the retained in-flight byte total may exceed
@@ -1498,14 +1751,17 @@ fn vulkan_inflight_byte_budget() -> u64 {
 /// blocking wait only fires under real memory pressure. Override via
 /// `CANDLE_VK_INFLIGHT_GRACE`.
 fn vulkan_inflight_grace_multiplier() -> f64 {
-    std::env::var("CANDLE_VK_INFLIGHT_GRACE")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        // 2: a grace of 8 let up to 2 GiB of in-flight buffers accumulate,
-        // which pushed VGGT/TripoSG ~0.7-1 GiB over the CUDA peak on 12 GiB
-        // cards. Grace 2 keeps most of the drain-avoidance benefit (pi3x
-        // 13.5s at grace 1 vs 12.0s here) without the memory blow-up.
-        .unwrap_or(2.0)
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CANDLE_VK_INFLIGHT_GRACE")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            // 2: a grace of 8 let up to 2 GiB of in-flight buffers accumulate,
+            // which pushed VGGT/TripoSG ~0.7-1 GiB over the CUDA peak on 12 GiB
+            // cards. Grace 2 keeps most of the drain-avoidance benefit (pi3x
+            // 13.5s at grace 1 vs 12.0s here) without the memory blow-up.
+            .unwrap_or(2.0)
+    })
 }
 
 fn gpu_profile_enabled() -> bool {
@@ -1639,7 +1895,7 @@ struct VulkanPipelineCacheKey {
     shader_len_words: usize,
     binding_signature: SmallVec<[u32; 8]>,
     push_constant_len: u32,
-    specialization_u32: SmallVec<[(u32, u32); 8]>,
+    specialization_u32: SmallVec<[(u32, u32); 16]>,
     require_full_subgroups: bool,
     required_subgroup_size: Option<u32>,
 }
@@ -1651,6 +1907,117 @@ struct VulkanCachedPipeline {
     descriptor_set_layout: vk::DescriptorSetLayout,
     /// Resolved SPIR-V module name (profiler only).
     spirv_name: Option<&'static str>,
+}
+
+struct VulkanPipelineCacheState {
+    entries: HashMap<VulkanPipelineCacheKey, (Arc<VulkanCachedPipeline>, u64)>,
+    /// Least-recently-used insertion counter.
+    tick: u64,
+    /// Evicted pipelines waiting until no recorded command buffer (active
+    /// batch or pending submission) holds an `Arc` to them.
+    retired: Vec<Arc<VulkanCachedPipeline>>,
+}
+
+impl VulkanPipelineCacheState {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::default(),
+            tick: 0,
+            retired: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, key: &VulkanPipelineCacheKey) -> Option<Arc<VulkanCachedPipeline>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries.get_mut(key).map(|(cached, last_used)| {
+            *last_used = tick;
+            cached.clone()
+        })
+    }
+
+    fn insert(
+        &mut self,
+        key: VulkanPipelineCacheKey,
+        cached: Arc<VulkanCachedPipeline>,
+        max_entries: usize,
+    ) {
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(key, (cached, self.tick));
+        if max_entries == 0 {
+            return;
+        }
+        while self.entries.len() > max_entries {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some((evicted, _)) = self.entries.remove(&oldest_key) {
+                self.retired.push(evicted);
+            }
+        }
+    }
+}
+
+/// Cap on cached pipelines (`CANDLE_VK_PIPELINE_CACHE_MAX`, default 256; 0
+/// disables eviction). Runtime-dimension specialization keys (m/batch/conv
+/// params/row_chunk) would otherwise grow the cache without bound in
+/// long-running servers.
+fn max_cached_pipelines() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("CANDLE_VK_PIPELINE_CACHE_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256)
+    })
+}
+
+/// RAII cleanup for a pipeline creation attempt: destroys whichever handles
+/// were created if an intermediate step fails. Disarmed by taking the fields on
+/// success.
+struct VulkanPipelineCreateGuard<'a> {
+    device: &'a ash::Device,
+    shader: Option<vk::ShaderModule>,
+    descriptor_set_layout: Option<vk::DescriptorSetLayout>,
+    pipeline_layout: Option<vk::PipelineLayout>,
+    pipeline: Option<vk::Pipeline>,
+}
+
+impl<'a> VulkanPipelineCreateGuard<'a> {
+    fn new(device: &'a ash::Device) -> Self {
+        Self {
+            device,
+            shader: None,
+            descriptor_set_layout: None,
+            pipeline_layout: None,
+            pipeline: None,
+        }
+    }
+}
+
+impl Drop for VulkanPipelineCreateGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(pipeline) = self.pipeline.take() {
+                self.device.destroy_pipeline(pipeline, None);
+            }
+            if let Some(pipeline_layout) = self.pipeline_layout.take() {
+                self.device.destroy_pipeline_layout(pipeline_layout, None);
+            }
+            if let Some(descriptor_set_layout) = self.descriptor_set_layout.take() {
+                self.device
+                    .destroy_descriptor_set_layout(descriptor_set_layout, None);
+            }
+            if let Some(shader) = self.shader.take() {
+                self.device.destroy_shader_module(shader, None);
+            }
+        }
+    }
 }
 
 struct VulkanDeferredBuffer {
@@ -1666,6 +2033,103 @@ struct VulkanDeferredBuffer {
     /// entry is freed only once both queues have retired past them.
     compute_seq: u64,
     transfer_seq: u64,
+    /// Monotonic insertion order assigned by `VulkanDeferredFreeList::push`,
+    /// used to evict the oldest ready entries first under memory pressure.
+    order: u64,
+}
+
+/// Deferred-free backlog indexed by power-of-two size class. Reuse lookups
+/// only scan the classes a request can actually use instead of walking the
+/// whole list under the mutex on every pool miss.
+#[derive(Default)]
+struct VulkanDeferredFreeList {
+    buckets: HashMap<usize, Vec<VulkanDeferredBuffer>>,
+    len: usize,
+    next_order: u64,
+}
+
+impl VulkanDeferredFreeList {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, mut entry: VulkanDeferredBuffer) {
+        entry.order = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
+        self.insert_entry(entry);
+    }
+
+    fn insert_entry(&mut self, entry: VulkanDeferredBuffer) {
+        let class = gpu_pool_class(entry.size);
+        self.buckets.entry(class).or_default().push(entry);
+        self.len += 1;
+    }
+
+    fn take_all(&mut self) -> Vec<VulkanDeferredBuffer> {
+        let mut entries = Vec::with_capacity(self.len);
+        for (_, bucket) in self.buckets.drain() {
+            entries.extend(bucket);
+        }
+        self.len = 0;
+        entries
+    }
+
+    fn extend_entries(&mut self, entries: impl IntoIterator<Item = VulkanDeferredBuffer>) {
+        for entry in entries {
+            // Preserve the original insertion order of entries that were
+            // temporarily removed (take_all) and kept.
+            self.insert_entry(entry);
+        }
+    }
+
+    /// Remove and return the smallest eligible non-staging entry whose size is
+    /// in `[size, max_reuse_size]`, scanning only the size classes in range.
+    fn take_best(
+        &mut self,
+        size: usize,
+        max_reuse_size: usize,
+        eligible: impl Fn(&VulkanDeferredBuffer) -> bool,
+    ) -> Option<VulkanDeferredBuffer> {
+        let max_class = if max_reuse_size == usize::MAX {
+            usize::MAX
+        } else {
+            gpu_pool_class(max_reuse_size)
+        };
+        let mut class = gpu_pool_class(size);
+        loop {
+            if let Some(bucket) = self.buckets.get_mut(&class) {
+                let mut best: Option<usize> = None;
+                for (index, entry) in bucket.iter().enumerate() {
+                    if entry.is_staging || entry.size < size || entry.size > max_reuse_size {
+                        continue;
+                    }
+                    if !eligible(entry) {
+                        continue;
+                    }
+                    match best {
+                        Some(best_index) if bucket[best_index].size <= entry.size => {}
+                        _ => best = Some(index),
+                    }
+                }
+                if let Some(index) = best {
+                    let entry = bucket.swap_remove(index);
+                    if bucket.is_empty() {
+                        self.buckets.remove(&class);
+                    }
+                    self.len -= 1;
+                    return Some(entry);
+                }
+            }
+            if class >= max_class {
+                return None;
+            }
+            class = class.checked_mul(2)?;
+        }
+    }
 }
 
 struct VulkanInitGuard {
@@ -1821,6 +2285,7 @@ unsafe impl Sync for VulkanStorage {}
 
 impl Drop for VulkanStorage {
     fn drop(&mut self) {
+        let _ops = self.device.lock_ops();
         // When this storage owns the last Arc, hand the existing Arc back to
         // the device pool/deferred path instead of letting
         // `VulkanBuffer::drop` allocate a replacement Arc just to park the
@@ -1841,6 +2306,46 @@ pub fn shader_source(name: &str) -> Option<&'static str> {
 
 fn vulkan_spirv_exists(name: &str) -> bool {
     candle_vulkan_kernels::spirv(name).is_some()
+}
+
+/// Intern a shader name assembled from static parts. The set of distinct
+/// names is bounded by the dtype/op/variant combinations, so each is formatted
+/// once instead of allocating on every dispatch.
+fn cached_shader_name(
+    prefix: &'static str,
+    stem: &'static str,
+    suffix: &'static str,
+) -> &'static str {
+    static CACHE: std::sync::OnceLock<
+        Mutex<HashMap<(&'static str, &'static str, &'static str), &'static str>>,
+    > = std::sync::OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(HashMap::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(&name) = cache.get(&(prefix, stem, suffix)) {
+        return name;
+    }
+    let name: &'static str = Box::leak(format!("{prefix}{stem}{suffix}").into_boxed_str());
+    cache.insert((prefix, stem, suffix), name);
+    name
+}
+
+/// Maps a matmul shader base name to its generated `_bias` epilogue variant,
+/// built once from the registry so the hot matmul path does not format a
+/// `{name}_bias` string per dispatch.
+fn vulkan_bias_shader_names() -> &'static HashMap<&'static str, &'static str> {
+    static NAMES: std::sync::OnceLock<HashMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        candle_vulkan_kernels::spirv_modules()
+            .iter()
+            .filter_map(|module| {
+                let name = module.name();
+                name.strip_suffix("_bias").map(|base| (base, name))
+            })
+            .collect()
+    })
 }
 
 fn vulkan_quantized_stem(dtype: GgmlDType) -> Result<&'static str> {
@@ -2031,15 +2536,15 @@ fn vulkan_dmmv_workgroup(
 fn vulkan_dmmv_shader_name(
     device: &VulkanDevice,
     qdtype: GgmlDType,
-    base_name: String,
+    base_name: &'static str,
     workgroup: VulkanDmmvWorkgroup,
-) -> String {
+) -> &'static str {
     if !vulkan_dmmv_use_subgroups(device, qdtype) {
         return base_name;
     }
     match workgroup {
-        VulkanDmmvWorkgroup::Subgroup => format!("{base_name}_subgroup"),
-        VulkanDmmvWorkgroup::Large => format!("{base_name}_subgroup_no_shmem"),
+        VulkanDmmvWorkgroup::Subgroup => cached_shader_name(base_name, "", "_subgroup"),
+        VulkanDmmvWorkgroup::Large => cached_shader_name(base_name, "", "_subgroup_no_shmem"),
     }
 }
 
@@ -2089,12 +2594,14 @@ fn vulkan_dmmv_rows_per_group(
     Ok(rows)
 }
 
-fn vulkan_q8_1_rhs_matmul_shader_name(qdtype: GgmlDType) -> Result<Option<String>> {
+fn vulkan_q8_1_rhs_matmul_shader_name(
+    qdtype: GgmlDType,
+) -> Result<Option<(&'static str, &'static [u32])>> {
     if !vulkan_supports_q8_1_rhs(qdtype) {
         return Ok(None);
     }
-    let name = format!("matmul_{}_q8_1", vulkan_quantized_stem(qdtype)?);
-    Ok(vulkan_spirv_exists(&name).then_some(name))
+    let name = cached_shader_name("matmul_", vulkan_quantized_stem(qdtype)?, "_q8_1");
+    Ok(candle_vulkan_kernels::spirv(name).map(|words| (name, words)))
 }
 
 fn vulkan_q8_1_rhs_matvec_shader_name(
@@ -2108,27 +2615,29 @@ fn vulkan_q8_1_rhs_matvec_shader_name(
     // heuristic can otherwise steer small single-row matvecs onto the raw-f32
     // activation path, which silently drops the companion A-side quantization.
     force_q8_1_rhs: bool,
-) -> Result<Option<(String, VulkanDmmvWorkgroup)>> {
+) -> Result<Option<(&'static str, &'static [u32], VulkanDmmvWorkgroup)>> {
     if !vulkan_supports_q8_1_rhs(qdtype)
         || (!force_q8_1_rhs && !vulkan_should_use_mmvq(device, qdtype, n, k))
     {
         return Ok(None);
     }
-    // Q5_1 multi-column MMVQ (q8_1 rhs) is numerically incorrect on current
-    // ggml-lineage SPIR-V variants (validated against CPU QMatMul / f32-rhs
-    // matvec). Prefer the f32 activation path when more than one column is
-    // processed in a single matvec launch.
-    if qdtype == GgmlDType::Q5_1 && n > 1 && !indexed {
+    // Q5_0/Q5_1 dp4a (q8_1 upper-right) matvec kernels are numerically
+    // incorrect on current ggml-lineage SPIR-V variants (validated against
+    // CPU QMatMul and the raw-f32 matvec path), including single-column and
+    // k > 4096 cases (NVIDIA's mmvq heuristic selects the q8_1 kernel for
+    // n == 1 when k > 4096). Forcing the raw-f32 activation path is correct.
+    if matches!(qdtype, GgmlDType::Q5_0 | GgmlDType::Q5_1) {
         return Ok(None);
     }
     let workgroup = vulkan_dmmv_workgroup(device, qdtype, n, k, true);
+    let stem = vulkan_quantized_stem(qdtype)?;
     let base_name = if indexed {
-        format!("mul_mat_vec_id_{}_q8_1_f32", vulkan_quantized_stem(qdtype)?)
+        cached_shader_name("mul_mat_vec_id_", stem, "_q8_1_f32")
     } else {
-        format!("mul_mat_vec_{}_q8_1_f32", vulkan_quantized_stem(qdtype)?)
+        cached_shader_name("mul_mat_vec_", stem, "_q8_1_f32")
     };
     let name = vulkan_dmmv_shader_name(device, qdtype, base_name, workgroup);
-    Ok(vulkan_spirv_exists(&name).then_some((name, workgroup)))
+    Ok(candle_vulkan_kernels::spirv(name).map(|words| (name, words, workgroup)))
 }
 
 fn vulkan_q8_1_x4_bytes(elem_count: usize) -> Result<usize> {
@@ -2306,6 +2815,15 @@ pub(crate) fn quantize_f32_storage_to_q8_0(
     src: &VulkanStorage,
     elem_count: usize,
 ) -> Result<VulkanStorage> {
+    let _ops = device.lock_ops();
+    if !device.same_device(src.device()) {
+        return Err(Error::DeviceMismatchBinaryOp {
+            lhs: device.location(),
+            rhs: src.device().location(),
+            op: "vulkan quantize_q8_0",
+        }
+        .bt());
+    }
     if src.dtype != DType::F32 {
         return Err(Error::UnsupportedDTypeForOp(src.dtype, "vulkan quantize_q8_0").bt());
     }
@@ -2339,6 +2857,15 @@ pub(crate) fn quantize_f32_storage_to_q4_0(
     src: &VulkanStorage,
     elem_count: usize,
 ) -> Result<VulkanStorage> {
+    let _ops = device.lock_ops();
+    if !device.same_device(src.device()) {
+        return Err(Error::DeviceMismatchBinaryOp {
+            lhs: device.location(),
+            rhs: src.device().location(),
+            op: "vulkan quantize_q4_0",
+        }
+        .bt());
+    }
     if src.dtype != DType::F32 {
         return Err(Error::UnsupportedDTypeForOp(src.dtype, "vulkan quantize_q4_0").bt());
     }
@@ -2372,6 +2899,15 @@ pub(crate) fn quantize_f32_storage_to_q4_1(
     src: &VulkanStorage,
     elem_count: usize,
 ) -> Result<VulkanStorage> {
+    let _ops = device.lock_ops();
+    if !device.same_device(src.device()) {
+        return Err(Error::DeviceMismatchBinaryOp {
+            lhs: device.location(),
+            rhs: src.device().location(),
+            op: "vulkan quantize_q4_1",
+        }
+        .bt());
+    }
     if src.dtype != DType::F32 {
         return Err(Error::UnsupportedDTypeForOp(src.dtype, "vulkan quantize_q4_1").bt());
     }
@@ -2405,6 +2941,15 @@ pub(crate) fn quantize_f32_storage_to_q5_0(
     src: &VulkanStorage,
     elem_count: usize,
 ) -> Result<VulkanStorage> {
+    let _ops = device.lock_ops();
+    if !device.same_device(src.device()) {
+        return Err(Error::DeviceMismatchBinaryOp {
+            lhs: device.location(),
+            rhs: src.device().location(),
+            op: "vulkan quantize_q5_0",
+        }
+        .bt());
+    }
     if src.dtype != DType::F32 {
         return Err(Error::UnsupportedDTypeForOp(src.dtype, "vulkan quantize_q5_0").bt());
     }
@@ -2438,6 +2983,15 @@ pub(crate) fn quantize_f32_storage_to_q5_1(
     src: &VulkanStorage,
     elem_count: usize,
 ) -> Result<VulkanStorage> {
+    let _ops = device.lock_ops();
+    if !device.same_device(src.device()) {
+        return Err(Error::DeviceMismatchBinaryOp {
+            lhs: device.location(),
+            rhs: src.device().location(),
+            op: "vulkan quantize_q5_1",
+        }
+        .bt());
+    }
     if src.dtype != DType::F32 {
         return Err(Error::UnsupportedDTypeForOp(src.dtype, "vulkan quantize_q5_1").bt());
     }
@@ -2503,6 +3057,7 @@ pub fn triplane_sample(
     scale: f64,
 ) -> Result<crate::Tensor> {
     let dev = positions.device().as_vulkan_device()?;
+    let _ops = dev.lock_ops();
     if !xy.device().same_device(positions.device())
         || !xz.device().same_device(positions.device())
         || !yz.device().same_device(positions.device())
@@ -3032,21 +3587,33 @@ impl VulkanDevice {
         })
     }
 
-    /// Soft cap for the deferred-free backlog. The deferred list holds dropped
-    /// buffers until the submission that last used them retires; without a cap
-    /// it grows to the CPU-ahead window's transient footprint (measured
-    /// 8.5 GiB on pi3x, which pushed the device into WDDM paging). Above this
-    /// cap a non-blocking poll runs (cooldown-gated); above 2x this cap
-    /// (`deferred_hard_cap`) the poll may be followed by a blocking drain back
-    /// to this soft cap. Override with `CANDLE_VK_DEFERRED_MAX_BYTES`.
-    fn deferred_max_bytes() -> usize {
-        static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *MAX.get_or_init(|| {
-            std::env::var("CANDLE_VK_DEFERRED_MAX_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1024 * 1024 * 1024)
-        })
+    /// Soft cap for the deferred-free backlog (see `VulkanPoolBudgets`). The
+    /// deferred list holds dropped buffers until the submission that last used
+    /// them retires; without a cap it grows to the CPU-ahead window's transient
+    /// footprint (measured 8.5 GiB on pi3x, which pushed the device into WDDM
+    /// paging). Above this cap a non-blocking poll runs (cooldown-gated); above
+    /// 2x this cap (`deferred_hard_cap`) the poll may be followed by a blocking
+    /// drain back to this soft cap. Override with `CANDLE_VK_DEFERRED_MAX_BYTES`.
+    fn deferred_max_bytes(&self) -> usize {
+        self.inner.pool_budgets.deferred_soft_bytes
+    }
+
+    /// Ceiling for `PINNED_SLACK_BYTES` (see `VulkanPoolBudgets`). Cross-class
+    /// reuse is what keeps the dense vision models (vggt, pi3, pi3x) off the
+    /// allocator: a small request takes a parked large buffer instead of
+    /// allocating and later deferring a fresh one (measured on vggt: bounding
+    /// the reuse to 4x raised deferred-free traffic from 166 GiB to 421 GiB and
+    /// doubled the wall). But a pinned buffer is live memory the pool byte cap
+    /// does not see, and on the Trellis.2 512 VAE decode that padding reached
+    /// ~2.8 GiB and the decode ran out of memory. Bounding the *total* padding
+    /// keeps the reuse pattern intact for large tensors while capping the
+    /// small-request case. Scaled to heap/8 (capped at 2 GiB); on >= 16 GiB
+    /// GPUs this stays 2 GiB, which is the smallest budget that left vggt at
+    /// its unbounded wall time (1 GiB re-introduced the allocator churn:
+    /// 12.2 s vs 6.7 s). Override with
+    /// `CANDLE_VK_POOL_MAX_PINNED_SLACK_BYTES`.
+    fn pinned_slack_budget(&self) -> usize {
+        self.inner.pool_budgets.pinned_slack_bytes
     }
     /// Maximum number of staging buffers per size class in the pool.
     const MAX_STAGING_PER_SIZE_CLASS: usize = 32;
@@ -3086,23 +3653,10 @@ impl VulkanDevice {
     /// drains (WDDM pump stalls). A larger pool keeps the working set resident
     /// and reused, but an idle pool also pins VRAM: the default stays at
     /// 512 MiB and idle pools are trimmed after `pool_idle_timeout_ms`.
-    /// Override via `CANDLE_VK_POOL_MAX_BYTES`.
-    fn max_gpu_pool_total_bytes() -> usize {
-        static TOTAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *TOTAL.get_or_init(|| {
-            std::env::var("CANDLE_VK_POOL_MAX_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                // Stream-ordered recycle pool (see `VulkanBuffer::drop`). The
-                // pool is what removes the fence-wait drain from the hot path:
-                // dropped transients are reused in queue order instead of being
-                // retained until their submission retires. 512 MiB absorbs the
-                // per-op transients of the dense 3D pipelines without letting
-                // an idle pool pin a GiB of VRAM; larger values trade VRAM for
-                // fewer vkAllocateMemory calls. Idle buffers are also trimmed
-                // after `pool_idle_timeout_ms`.
-                .unwrap_or(512 * 1024 * 1024)
-        })
+    /// Override via `CANDLE_VK_POOL_MAX_BYTES`; scaled to `min(512 MiB,
+    /// heap/16)` by `VulkanPoolBudgets`.
+    fn max_gpu_pool_total_bytes(&self) -> usize {
+        self.inner.pool_budgets.gpu_pool_total_bytes
     }
 
     /// Idle time after which the recycle pool is flushed on the next pool
@@ -3232,70 +3786,87 @@ impl VulkanDevice {
             SubmissionQueueKind::Compute => &self.inner.reusable_compute_submissions,
             SubmissionQueueKind::Transfer => &self.inner.reusable_transfer_submissions,
         };
-        let resources =
-            if let Some(resources) = pool.lock().map_err(|e| Error::wrap(e.to_string()))?.pop() {
-                resources
-            } else {
-                self.create_submission_resources(queue_kind, queue_family_index)?
-            };
-        unsafe {
+        let resources = if let Some(resources) = pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop()
+        {
+            resources
+        } else {
+            self.create_submission_resources(queue_kind, queue_family_index)?
+        };
+        let reset_result = unsafe {
             self.inner
                 .device
                 .reset_fences(std::slice::from_ref(&resources.fence))
-                .map_err(Error::wrap)?;
-            self.inner
-                .device
-                .reset_command_pool(resources.command_pool, vk::CommandPoolResetFlags::empty())
-                .map_err(Error::wrap)?;
-            self.inner
-                .device
-                .reset_descriptor_pool(
-                    resources.descriptor_pool,
-                    vk::DescriptorPoolResetFlags::empty(),
-                )
-                .map_err(Error::wrap)?;
+                .map_err(Error::wrap)
+                .and_then(|()| {
+                    self.inner
+                        .device
+                        .reset_command_pool(
+                            resources.command_pool,
+                            vk::CommandPoolResetFlags::empty(),
+                        )
+                        .map_err(Error::wrap)
+                })
+                .and_then(|()| {
+                    self.inner
+                        .device
+                        .reset_descriptor_pool(
+                            resources.descriptor_pool,
+                            vk::DescriptorPoolResetFlags::empty(),
+                        )
+                        .map_err(Error::wrap)
+                })
+        };
+        if let Err(err) = reset_result {
+            // These resources are not in flight (they came from the retired
+            // pool or were just created), so destroying them instead of
+            // dropping the raw handles keeps the reset-error path leak-free.
+            self.destroy_submission_resources(resources);
+            return Err(err);
         }
         Ok(resources)
     }
 
+    /// Return a retired submission's resources to the reusable pool, or destroy
+    /// them when the pool is full. Never fails: a poisoned pool mutex is
+    /// recovered so the handles are still recycled/destroyed instead of leaked.
     fn recycle_submission_resources(
         &self,
         queue_kind: SubmissionQueueKind,
         resources: VulkanSubmissionResources,
-    ) -> Result<()> {
+    ) {
         let pool = match queue_kind {
             SubmissionQueueKind::Compute => &self.inner.reusable_compute_submissions,
             SubmissionQueueKind::Transfer => &self.inner.reusable_transfer_submissions,
         };
-        let mut pool = pool.lock().map_err(|e| Error::wrap(e.to_string()))?;
+        let mut pool = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if pool.len() >= Self::MAX_REUSABLE_SUBMISSIONS_PER_QUEUE {
             drop(pool);
-            unsafe {
-                self.inner.device.destroy_fence(resources.fence, None);
-                self.inner
-                    .device
-                    .destroy_command_pool(resources.command_pool, None);
-                self.inner
-                    .device
-                    .destroy_descriptor_pool(resources.descriptor_pool, None);
-            }
-            return Ok(());
+            self.destroy_submission_resources(resources);
+            return;
         }
         pool.push(resources);
-        Ok(())
     }
 
     /// Destroy a submission's Vulkan handles without returning them to the
     /// reusable pool. Caller must ensure the GPU is no longer using them.
     fn destroy_submission_resources(&self, resources: VulkanSubmissionResources) {
         unsafe {
-            self.inner.device.destroy_fence(resources.fence, None);
-            self.inner
-                .device
-                .destroy_command_pool(resources.command_pool, None);
-            self.inner
-                .device
-                .destroy_descriptor_pool(resources.descriptor_pool, None);
+            if resources.fence != vk::Fence::null() {
+                self.inner.device.destroy_fence(resources.fence, None);
+            }
+            if resources.command_pool != vk::CommandPool::null() {
+                self.inner
+                    .device
+                    .destroy_command_pool(resources.command_pool, None);
+            }
+            if resources.descriptor_pool != vk::DescriptorPool::null() {
+                self.inner
+                    .device
+                    .destroy_descriptor_pool(resources.descriptor_pool, None);
+            }
         }
     }
 
@@ -3329,9 +3900,12 @@ impl VulkanDevice {
         let Some(semaphore) = semaphore else {
             return;
         };
-        if let Ok(mut free) = self.submit_sync().free.lock() {
-            free.push(semaphore);
-        }
+        let mut free = self
+            .submit_sync()
+            .free
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        free.push(semaphore);
     }
 
     /// Vulkan results that a driver (notably WDDM when the CPU records far
@@ -3444,13 +4018,7 @@ impl VulkanDevice {
             {
                 profiler.collect(profile);
             }
-            if let Err(err) =
-                self.recycle_submission_resources(submission.queue_kind, submission.resources)
-            {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
+            self.recycle_submission_resources(submission.queue_kind, submission.resources);
         }
         if let Err(err) = self.drain_staging_pending() {
             if first_err.is_none() {
@@ -3462,34 +4030,65 @@ impl VulkanDevice {
                 first_err = Some(err);
             }
         }
+        self.reap_retired_pipelines();
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
         }
     }
 
-    /// Submit to `queue`, retrying once after draining pending submissions when
-    /// the driver reports a retryable error (WDDM returns `VK_ERROR_UNKNOWN`
-    /// instead of blocking when the submit queue is saturated). The recorded
-    /// command buffer stays intact across the retry; only after the retry also
-    /// fails is a contextual error returned.
+    /// Submit `command_buffer` to `queue`, retrying once after draining pending
+    /// submissions when the driver reports a retryable error (WDDM returns
+    /// `VK_ERROR_UNKNOWN` instead of blocking when the submit queue is
+    /// saturated). The recorded command buffer stays intact across the retry;
+    /// only after the retry also fails is a contextual error returned.
+    ///
+    /// After a failed submit the fence and signal semaphores' state is
+    /// unspecified, so the retry uses freshly created ones (VUID
+    /// `vkQueueSubmit-fence-00048` requires the fence to be unsignaled) and the
+    /// old ones are destroyed after the device is idle. `wait_semaphores` are
+    /// dropped on retry: the drain already waited for every prior submission,
+    /// so re-waiting a binary semaphore whose wait may already have been
+    /// consumed could deadlock.
+    ///
+    /// On error `resources.fence` and `signal_semaphores` are left in a state
+    /// the caller can destroy/recycle: a null fence or an empty semaphore list
+    /// when replacing the old handles itself failed.
     fn queue_submit_with_retry(
         &self,
         queue: vk::Queue,
-        submit_info: &vk::SubmitInfo<'_>,
-        fence: vk::Fence,
+        command_buffer: vk::CommandBuffer,
+        wait_semaphore: &mut Option<vk::Semaphore>,
+        signal_semaphores: &mut SmallVec<[vk::Semaphore; 1]>,
+        resources: &mut VulkanSubmissionResources,
         operation: &'static str,
     ) -> Result<()> {
-        let first = unsafe {
-            self.inner.device.queue_submit(
-                queue,
-                std::slice::from_ref(submit_info),
-                fence,
-            )
-        };
-        let first_err = match first {
-            Ok(()) => return Ok(()),
-            Err(err) => err,
+        let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+        let first_err = {
+            let mut submit_info =
+                vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&command_buffer));
+            let wait_semaphores = wait_semaphore
+                .iter()
+                .copied()
+                .collect::<SmallVec<[vk::Semaphore; 1]>>();
+            if !wait_semaphores.is_empty() {
+                submit_info = submit_info
+                    .wait_semaphores(&wait_semaphores)
+                    .wait_dst_stage_mask(&wait_stages);
+            }
+            if !signal_semaphores.is_empty() {
+                submit_info = submit_info.signal_semaphores(signal_semaphores);
+            }
+            match unsafe {
+                self.inner.device.queue_submit(
+                    queue,
+                    std::slice::from_ref(&submit_info),
+                    resources.fence,
+                )
+            } {
+                Ok(()) => return Ok(()),
+                Err(err) => err,
+            }
         };
         if !Self::retryable_submit_result(first_err) {
             return Err(Error::msg(format!(
@@ -3506,22 +4105,120 @@ impl VulkanDevice {
             "[vk-retry] queue_submit in {operation} returned {first_err:?} with {pending_before} pending submissions; draining and retrying once"
         );
         let drain_result = self.drain_pending_submissions_for_submit_retry();
+        // The failed submit may have partially executed or signaled its fence/
+        // semaphores; wait for the device to go idle before destroying them.
+        unsafe {
+            let _ = self.inner.device.device_wait_idle();
+        }
+        // Fresh unsignaled fence for the retry.
+        match unsafe {
+            self.inner
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        } {
+            Ok(new_fence) => {
+                unsafe {
+                    self.inner.device.destroy_fence(resources.fence, None);
+                }
+                resources.fence = new_fence;
+            }
+            Err(fence_err) => {
+                unsafe {
+                    self.inner.device.destroy_fence(resources.fence, None);
+                }
+                resources.fence = vk::Fence::null();
+                for semaphore in signal_semaphores.drain(..) {
+                    unsafe {
+                        self.inner.device.destroy_semaphore(semaphore, None);
+                    }
+                }
+                if drain_result.is_ok() {
+                    if let Some(semaphore) = wait_semaphore.take() {
+                        unsafe {
+                            self.inner.device.destroy_semaphore(semaphore, None);
+                        }
+                    }
+                }
+                return Err(Error::msg(format!(
+                    "vulkan queue_submit failed in {operation}: initial error {first_err:?} with {pending_before} pending submissions; creating retry fence failed: {fence_err:?}"
+                )));
+            }
+        }
+        // Fresh signal semaphores for the retry (destroy the old ones only
+        // after every replacement has been created).
+        let old_signals = std::mem::take(signal_semaphores);
+        let mut new_signals = SmallVec::<[vk::Semaphore; 1]>::new();
+        let mut semaphore_err = None;
+        for _ in old_signals.iter() {
+            match unsafe {
+                self.inner
+                    .device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+            } {
+                Ok(semaphore) => new_signals.push(semaphore),
+                Err(err) => {
+                    semaphore_err = Some(err);
+                    break;
+                }
+            }
+        }
+        for semaphore in old_signals {
+            unsafe {
+                self.inner.device.destroy_semaphore(semaphore, None);
+            }
+        }
+        if let Some(semaphore_err) = semaphore_err {
+            for semaphore in new_signals {
+                unsafe {
+                    self.inner.device.destroy_semaphore(semaphore, None);
+                }
+            }
+            if drain_result.is_ok() {
+                if let Some(semaphore) = wait_semaphore.take() {
+                    unsafe {
+                        self.inner.device.destroy_semaphore(semaphore, None);
+                    }
+                }
+            }
+            return Err(Error::msg(format!(
+                "vulkan queue_submit failed in {operation}: initial error {first_err:?} with {pending_before} pending submissions; creating retry signal semaphore failed: {semaphore_err:?}"
+            )));
+        }
+        *signal_semaphores = new_signals;
         if let Err(drain_err) = drain_result {
             // The drain could not prove the previous submissions completed, so
             // retrying the submit would race with still-in-flight work. Leave
-            // the pending queue intact and report both errors.
+            // the pending queue intact (and the previous wait semaphore in
+            // `last_signal`) and report both errors.
             return Err(Error::msg(format!(
                 "vulkan queue_submit failed in {operation}: initial error {first_err:?} with {pending_before} pending submissions; drain after error failed: {drain_err}; not retrying submit"
             )));
         }
-        let retry = unsafe {
-            self.inner.device.queue_submit(
-                queue,
-                std::slice::from_ref(submit_info),
-                fence,
-            )
+        // The drain waited for every prior submission (and retired it), so the
+        // retry must not wait on the old wait semaphore: its wait may already
+        // have been consumed, and re-waiting a binary semaphore whose signal is
+        // gone would deadlock. Destroy it instead of recycling it: its signaled
+        // state is unspecified after the failed submit.
+        if let Some(semaphore) = wait_semaphore.take() {
+            unsafe {
+                self.inner.device.destroy_semaphore(semaphore, None);
+            }
+        }
+        let retry_err = {
+            let mut submit_info =
+                vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&command_buffer));
+            if !signal_semaphores.is_empty() {
+                submit_info = submit_info.signal_semaphores(signal_semaphores);
+            }
+            unsafe {
+                self.inner.device.queue_submit(
+                    queue,
+                    std::slice::from_ref(&submit_info),
+                    resources.fence,
+                )
+            }
         };
-        match retry {
+        match retry_err {
             Ok(()) => Ok(()),
             Err(retry_err) => Err(Error::msg(format!(
                 "vulkan queue_submit failed in {operation}: initial error {first_err:?} with {pending_before} pending submissions; drain after error: ok; retry error {retry_err:?}"
@@ -3547,11 +4244,15 @@ impl VulkanDevice {
         let resources = self.acquire_submission_resources(queue_kind, queue_family_index)?;
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        unsafe {
+        if let Err(err) = unsafe {
             self.inner
                 .device
                 .begin_command_buffer(resources.command_buffer, &begin_info)
-                .map_err(Error::wrap)?;
+        } {
+            // Nothing was recorded; recycle the resources instead of dropping
+            // the raw handles when the command buffer cannot be begun.
+            self.recycle_submission_resources(queue_kind, resources);
+            return Err(Error::wrap(err));
         }
         // The query pool is shared by all compute batches in flight; resetting
         // the whole pool at batch start keeps each batch's timestamps confined
@@ -3601,6 +4302,7 @@ impl VulkanDevice {
                 .next_buffer_seq
                 .load(std::sync::atomic::Ordering::Relaxed),
             copy_retained: Vec::new(),
+            retained_pipelines: Vec::new(),
             cached_descriptor_sets: HashMap::default(),
             profile_names: Vec::new(),
             profile_slot,
@@ -3665,12 +4367,19 @@ impl VulkanDevice {
             }
             if should_create {
                 let batch = self.begin_active_batch(queue_kind, queue_family_index)?;
-                let mut slot = self
-                    .active_batch_slot(queue_kind)
-                    .lock()
-                    .map_err(|e| Error::wrap(e.to_string()))?;
+                let mut slot = match self.active_batch_slot(queue_kind).lock() {
+                    Ok(slot) => slot,
+                    Err(poisoned) => {
+                        self.recycle_submission_resources(queue_kind, batch.resources);
+                        return Err(Error::wrap(poisoned.to_string()));
+                    }
+                };
                 if slot.is_none() {
                     *slot = Some(batch);
+                } else {
+                    // Another thread opened the batch first. Recycle the fresh
+                    // resources instead of silently dropping the raw handles.
+                    self.recycle_submission_resources(queue_kind, batch.resources);
                 }
             }
             return Ok(());
@@ -3750,7 +4459,7 @@ impl VulkanDevice {
             return Ok(false);
         };
         if !batch.has_commands() {
-            self.recycle_submission_resources(queue_kind, batch.resources)?;
+            self.recycle_submission_resources(queue_kind, batch.resources);
             return Ok(false);
         }
         // Freeze the keep-alive set before any cleanup can drop tensors. Only
@@ -3792,21 +4501,24 @@ impl VulkanDevice {
             } else {
                 None
             };
-        cpu_phase!(
-            "flush_end",
-            unsafe {
-                self.inner
-                    .device
-                    .end_command_buffer(batch.resources.command_buffer)
-                    .map_err(Error::wrap)?
-            }
-        );
+        let end_result = cpu_phase!("flush_end", unsafe {
+            self.inner
+                .device
+                .end_command_buffer(batch.resources.command_buffer)
+        });
+        if let Err(err) = end_result {
+            self.recycle_submission_resources(queue_kind, batch.resources);
+            return Err(Error::wrap(err));
+        }
         let queue = match queue_kind {
             SubmissionQueueKind::Compute => self.inner.queue,
-            SubmissionQueueKind::Transfer => self
-                .inner
-                .transfer_queue
-                .ok_or_else(|| Error::msg("missing transfer queue for active batch flush"))?,
+            SubmissionQueueKind::Transfer => match self.inner.transfer_queue {
+                Some(queue) => queue,
+                None => {
+                    self.recycle_submission_resources(queue_kind, batch.resources);
+                    return Err(Error::msg("missing transfer queue for active batch flush"));
+                }
+            },
         };
         let queue_name = match queue_kind {
             SubmissionQueueKind::Compute => "compute",
@@ -3822,8 +4534,7 @@ impl VulkanDevice {
             compute_bytes_in_batch = batch.compute_bytes
         )
         .entered();
-        let submit_info = vk::SubmitInfo::default()
-            .command_buffers(std::slice::from_ref(&batch.resources.command_buffer));
+        let command_buffer = batch.resources.command_buffer;
         let _submit_span = if batch.dispatch_count > 0 {
             Some(
                 trace_span!(
@@ -3854,69 +4565,88 @@ impl VulkanDevice {
         // It also serializes batches on the GPU, so it can be disabled for
         // measurement (`CANDLE_VK_SUBMIT_SEMAPHORES=0`), in which case the
         // cross-queue dependency paths fall back to blocking fence waits.
-        let (wait_semaphore, submit_result) = if Self::submit_semaphores_enabled() {
-            let sync = self.submit_sync();
-            let _submit_guard = sync
-                .submit_lock
-                .lock()
-                .map_err(|e| Error::wrap(e.to_string()))?;
-            let wait_semaphore = *sync
-                .last_signal
-                .lock()
-                .map_err(|e| Error::wrap(e.to_string()))?;
-            let signal_semaphore = self.acquire_submit_semaphore()?;
-            let wait_semaphores = wait_semaphore
-                .into_iter()
-                .collect::<SmallVec<[vk::Semaphore; 1]>>();
-            let signal_semaphores = [signal_semaphore];
-            let mut submit_info = submit_info;
-            let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-            if !wait_semaphores.is_empty() {
-                submit_info = submit_info
-                    .wait_semaphores(&wait_semaphores)
-                    .wait_dst_stage_mask(&wait_stages);
-            }
-            submit_info = submit_info.signal_semaphores(&signal_semaphores);
-            let submit_result = cpu_phase!(
-                "flush_submit",
-                self.queue_submit_with_retry(
-                    queue,
-                    &submit_info,
-                    batch.resources.fence,
-                    "flush_active_batch",
-                )
-            );
-            match submit_result {
-                Ok(()) => {
-                    // Recover a poisoned mutex: the submission is already in
-                    // flight, so it must still be tracked as the next wait.
-                    *sync.last_signal.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(signal_semaphore);
-                    (wait_semaphore, Ok(()))
+        let (wait_semaphore, failed_signal_semaphores, submit_result) =
+            if Self::submit_semaphores_enabled() {
+                let sync = self.submit_sync();
+                let _submit_guard = match sync.submit_lock.lock() {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        // The batch was already taken from its slot, so its raw
+                        // command buffer/fence/pools must still be recycled even
+                        // though the submission never starts.
+                        self.recycle_submission_resources(queue_kind, batch.resources);
+                        return Err(Error::wrap(err.to_string()));
+                    }
+                };
+                let mut wait_semaphore = match sync.last_signal.lock() {
+                    Ok(last_signal) => *last_signal,
+                    Err(err) => {
+                        self.recycle_submission_resources(queue_kind, batch.resources);
+                        return Err(Error::wrap(err.to_string()));
+                    }
+                };
+                let signal_semaphore = match self.acquire_submit_semaphore() {
+                    Ok(semaphore) => semaphore,
+                    Err(err) => {
+                        self.recycle_submission_resources(queue_kind, batch.resources);
+                        return Err(err);
+                    }
+                };
+                let mut signal_semaphores =
+                    SmallVec::<[vk::Semaphore; 1]>::from_elem(signal_semaphore, 1);
+                let submit_result = cpu_phase!(
+                    "flush_submit",
+                    self.queue_submit_with_retry(
+                        queue,
+                        command_buffer,
+                        &mut wait_semaphore,
+                        &mut signal_semaphores,
+                        &mut batch.resources,
+                        "flush_active_batch",
+                    )
+                );
+                match submit_result {
+                    Ok(()) => {
+                        // Recover a poisoned mutex: the submission is already in
+                        // flight, so it must still be tracked as the next wait.
+                        if let Some(signal_semaphore) = signal_semaphores.pop() {
+                            *sync.last_signal.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(signal_semaphore);
+                        }
+                        (wait_semaphore, SmallVec::new(), Ok(()))
+                    }
+                    Err(err) => {
+                        // The submission did not enter the queue, so any signal
+                        // semaphore still held here was either passed to a
+                        // failed vkQueueSubmit (unspecified state per spec) or
+                        // was a fresh replacement that was never submitted; it
+                        // must not go back to the free list, so destroy it
+                        // after the device is idle. If the retry path destroyed
+                        // the previous submission's wait semaphore, clear
+                        // `last_signal` so no later submission waits on a
+                        // destroyed handle.
+                        if wait_semaphore.is_none() {
+                            *sync.last_signal.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        }
+                        (wait_semaphore, signal_semaphores, Err(err))
+                    }
                 }
-                Err(err) => {
-                    // The submission did not enter the queue, so the signal
-                    // semaphore stays unused; return it for reuse. `last_signal`
-                    // is left pointing at the previous submission's signal.
-                    sync.free
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(signal_semaphore);
-                    (wait_semaphore, Err(err))
-                }
-            }
-        } else {
-            let submit_result = cpu_phase!(
-                "flush_submit",
-                self.queue_submit_with_retry(
-                    queue,
-                    &submit_info,
-                    batch.resources.fence,
-                    "flush_active_batch",
-                )
-            );
-            (None, submit_result)
-        };
+            } else {
+                let mut no_signals = SmallVec::<[vk::Semaphore; 1]>::new();
+                let mut no_wait = None;
+                let submit_result = cpu_phase!(
+                    "flush_submit",
+                    self.queue_submit_with_retry(
+                        queue,
+                        command_buffer,
+                        &mut no_wait,
+                        &mut no_signals,
+                        &mut batch.resources,
+                        "flush_active_batch",
+                    )
+                );
+                (no_wait, SmallVec::new(), submit_result)
+            };
         if let Err(err) = submit_result {
             // The submission never entered the queue, so its command buffer,
             // fence, command pool and descriptor pool are no longer needed.
@@ -3925,6 +4655,11 @@ impl VulkanDevice {
             // leaking.
             unsafe {
                 let _ = self.inner.device.device_wait_idle();
+            }
+            for semaphore in failed_signal_semaphores {
+                unsafe {
+                    self.inner.device.destroy_semaphore(semaphore, None);
+                }
             }
             self.destroy_submission_resources(batch.resources);
             return Err(err);
@@ -3945,6 +4680,7 @@ impl VulkanDevice {
                 transfer_bytes: batch.transfer_bytes,
                 compute_bytes: batch.compute_bytes,
                 retained_buffers: retained_strong,
+                retained_pipelines: std::mem::take(&mut batch.retained_pipelines),
                 wait_semaphore,
                 profile: batch_profile,
             });
@@ -4160,6 +4896,10 @@ impl VulkanDevice {
     }
 
     pub fn transfer_to_device(&self, storage: &VulkanStorage) -> Result<VulkanStorage> {
+        // Stage through host memory: `to_cpu_storage` takes and releases the
+        // source device's op lock before this device's lock is acquired, so
+        // cross-device transfer never nests two device locks (and still works
+        // when `storage` belongs to a different Vulkan device).
         let cpu = storage.to_cpu_storage()?;
         self.storage_from_cpu_storage(&cpu)
     }
@@ -4207,10 +4947,19 @@ impl VulkanDevice {
         let flush_min = vulkan_pool_flush_min_alloc_bytes();
         if flush_min > 0
             && size >= flush_min
-            && self.inner.gpu_pool_bytes.load(Ordering::Relaxed) > 0
+            && (self.inner.gpu_pool_bytes.load(Ordering::Relaxed) > 0
+                || DEFERRED_BYTES.load(Ordering::Relaxed) > 0)
         {
-            self.flush_gpu_buffer_pool();
-            self.destroy_deferred_buffers()?;
+            // Large transient: trim only parked buffers large enough to
+            // fragment the allocator for this request (>= size/4) and keep the
+            // small reuse working set. Deferred entries are kept as well unless
+            // they are large enough to matter or the backlog exceeds its hard
+            // cap (then the oldest ready entries are evicted first). If this is
+            // still not enough, the allocation-failure reclaim path below
+            // falls back to a full flush.
+            let large_threshold = (size / 4).max(1);
+            self.flush_large_gpu_pool_buffers(large_threshold);
+            self.destroy_deferred_buffers_for_large_alloc(large_threshold)?;
         }
         let mut info = vk::BufferCreateInfo::default()
             .size(size as u64)
@@ -4391,12 +5140,27 @@ impl VulkanDevice {
                 }
             }
         };
-        cpu_phase!("alloc_bind", unsafe {
+        let bind_result = cpu_phase!("alloc_bind", unsafe {
             self.inner
                 .device
                 .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())
-                .map_err(Error::wrap)
-        })?;
+        });
+        if let Err(err) = bind_result {
+            // Neither the VkBuffer nor the allocation is owned by anything yet,
+            // so release both instead of dropping the raw handle/allocation.
+            unsafe {
+                self.inner.device.destroy_buffer(buffer, None);
+            }
+            let mut allocator = self
+                .inner
+                .allocator
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(allocator) = allocator.as_mut() {
+                let _ = allocator.free(allocation);
+            }
+            return Err(Error::wrap(err));
+        }
         Ok(Arc::new(VulkanBuffer {
             device: self.clone(),
             buffer,
@@ -4517,6 +5281,14 @@ impl VulkanDevice {
     /// it has fully completed, even though the CPU freed the tensor and handed
     /// the buffer out long before that completion.
     fn take_pooled_gpu_buffer(&self, size: usize) -> Result<Option<Arc<VulkanBuffer>>> {
+        // Pool reuse relies on the per-submission binary semaphore chain to
+        // order a new use after the submission that last used the memory. With
+        // semaphores disabled that ordering is not guaranteed, so fall through
+        // to the deferred path, which gates on retired submission sequence
+        // numbers.
+        if size == 0 || !Self::submit_semaphores_enabled() {
+            return Ok(None);
+        }
         let mut pool = self
             .inner
             .gpu_buffer_pool
@@ -4538,16 +5310,7 @@ impl VulkanDevice {
         // decode). A tightened slack was measured to regress TripoSG SDF from
         // 10s to 74s through allocator/deferred churn before deferred-buffer
         // reuse existed; 4x preserves that reuse path.
-        let max_cross_class = if exact {
-            class
-        } else {
-            let slack = vulkan_pool_max_slack_classes();
-            if slack == 0 {
-                usize::MAX
-            } else {
-                class.saturating_mul(1 << slack.min(20))
-            }
-        };
+        let max_cross_class = pool_max_reuse_size(size);
         loop {
             if let Some(entry) = pool.get_mut(&class) {
                 let mut best: Option<usize> = None;
@@ -4570,7 +5333,7 @@ impl VulkanDevice {
                         // other candidate in every larger class is worse:
                         // allocate fresh instead.
                         let prev = PINNED_SLACK_BYTES.fetch_add(slack, Ordering::Relaxed);
-                        if prev + slack > vulkan_pool_pinned_slack_budget() {
+                        if prev + slack > self.pinned_slack_budget() {
                             PINNED_SLACK_BYTES.fetch_sub(slack, Ordering::Relaxed);
                             entry.push(buffer);
                             return Ok(None);
@@ -4608,25 +5371,19 @@ impl VulkanDevice {
             return Ok(None);
         }
         let chained = Self::submit_semaphores_enabled();
-        let retired_compute = self
-            .inner
-            .retired_compute_batch_seq
-            .load(Ordering::Relaxed);
+        let retired_compute = self.inner.retired_compute_batch_seq.load(Ordering::Relaxed);
         let retired_transfer = self
             .inner
             .retired_transfer_batch_seq
             .load(Ordering::Relaxed);
-        let entry = {
+        let max_reuse_size = pool_max_reuse_size(size);
+        let (entry, slack) = {
             let mut deferred = self
                 .inner
                 .deferred_buffer_frees
                 .lock()
                 .map_err(|e| Error::wrap(e.to_string()))?;
-            let mut best: Option<usize> = None;
-            for (index, entry) in deferred.iter().enumerate() {
-                if entry.is_staging || entry.size < size {
-                    continue;
-                }
+            let Some(entry) = deferred.take_best(size, max_reuse_size, |entry| {
                 // The compute semaphore chain orders new compute work after
                 // every queued compute submission, so a compute-only entry is
                 // safe to revive. It says nothing about the transfer queue:
@@ -4634,20 +5391,29 @@ impl VulkanDevice {
                 // must wait for that submission to retire, otherwise the copy
                 // can overwrite the memory after the new dispatch started.
                 if entry.transfer_seq > 0 && retired_transfer < entry.transfer_seq {
-                    continue;
+                    return false;
                 }
                 if !chained && retired_compute < entry.compute_seq {
-                    continue;
+                    return false;
                 }
-                match best {
-                    Some(best_index) if deferred[best_index].size <= entry.size => {}
-                    _ => best = Some(index),
+                true
+            }) else {
+                return Ok(None);
+            };
+            let slack = entry.size - size;
+            if slack > 0 {
+                // Charge the padding to the same global budget as pooled
+                // cross-class reuse. The best entry is the smallest that fits
+                // under the slack cap, so if it would overflow the budget every
+                // larger candidate is worse: allocate fresh instead.
+                let prev = PINNED_SLACK_BYTES.fetch_add(slack, Ordering::Relaxed);
+                if prev + slack > self.pinned_slack_budget() {
+                    PINNED_SLACK_BYTES.fetch_sub(slack, Ordering::Relaxed);
+                    deferred.push(entry);
+                    return Ok(None);
                 }
             }
-            best.map(|index| deferred.swap_remove(index))
-        };
-        let Some(entry) = entry else {
-            return Ok(None);
+            (entry, slack)
         };
         DEFERRED_BYTES.fetch_sub(entry.size, Ordering::Relaxed);
         // `alloc_seq = 0` marks the memory as already resident: it was charged
@@ -4664,7 +5430,7 @@ impl VulkanDevice {
             alloc_seq: 0,
             last_compute_seq: AtomicU64::new(0),
             last_transfer_seq: AtomicU64::new(0),
-            pinned_slack: AtomicUsize::new(0),
+            pinned_slack: AtomicUsize::new(slack),
         })))
     }
 
@@ -4898,29 +5664,25 @@ impl VulkanDevice {
                 pending.push(Arc::clone(buffer));
                 return;
             }
-        } else if buffer.size > 0 && !self.inner.pool_flush_bypass.load(Ordering::Relaxed) {
+        } else if buffer.size > 0 {
             if let Ok(mut pool) = self.inner.gpu_buffer_pool.lock() {
-                // Re-check under the lock: a pool flush may have set the
-                // bypass between the cheap check above and this lock.
-                if !self.inner.pool_flush_bypass.load(Ordering::Relaxed) {
-                    let class = gpu_pool_class(buffer.size);
-                    let total = self.inner.gpu_pool_bytes.load(Ordering::Relaxed);
-                    let entry = pool.entry(class).or_default();
-                    if entry.len() < Self::max_gpu_pool_per_size_class()
-                        && total + buffer.size <= Self::max_gpu_pool_total_bytes()
-                    {
-                        entry.push(Arc::clone(buffer));
-                        let bytes = self
-                            .inner
-                            .gpu_pool_bytes
-                            .fetch_add(buffer.size, Ordering::Relaxed)
-                            + buffer.size;
-                        if VULKAN_CPU_PROFILE_ENABLED.load(Ordering::Relaxed) {
-                            POOL_PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
-                        }
-                        self.note_pool_activity();
-                        return;
+                let class = gpu_pool_class(buffer.size);
+                let total = self.inner.gpu_pool_bytes.load(Ordering::Relaxed);
+                let entry = pool.entry(class).or_default();
+                if entry.len() < Self::max_gpu_pool_per_size_class()
+                    && total + buffer.size <= self.max_gpu_pool_total_bytes()
+                {
+                    entry.push(Arc::clone(buffer));
+                    let bytes = self
+                        .inner
+                        .gpu_pool_bytes
+                        .fetch_add(buffer.size, Ordering::Relaxed)
+                        + buffer.size;
+                    if VULKAN_CPU_PROFILE_ENABLED.load(Ordering::Relaxed) {
+                        POOL_PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
                     }
+                    self.note_pool_activity();
+                    return;
                 }
             }
         }
@@ -4949,13 +5711,10 @@ impl VulkanDevice {
     /// handed out through cross-class reuse stays live (and uncapped) for the
     /// lifetime of an unrelated small tensor, so the resident set can sit well
     /// above the cap — measured ~2.8 GiB during the Trellis.2 VAE decode.
-    /// Draining the pool routes those buffers to the deferred-free list
-    /// (`pool_flush_bypass` stops `VulkanBuffer::drop` from re-parking them),
-    /// where the next cleanup pass releases them to the allocator.
+    /// Drained buffers have their allocations moved straight to the
+    /// deferred-free list (no re-park race: nothing is dropped through
+    /// `VulkanBuffer::drop` while the pool is being flushed).
     fn flush_gpu_buffer_pool(&self) {
-        // Set the bypass before taking the pool lock so concurrent recyclers
-        // that acquire the lock after us also observe it.
-        self.inner.pool_flush_bypass.store(true, Ordering::Relaxed);
         let mut drained = Vec::new();
         {
             let mut pool = match self.inner.gpu_buffer_pool.lock() {
@@ -4970,10 +5729,75 @@ impl VulkanDevice {
             // count.
             self.inner.gpu_pool_bytes.store(0, Ordering::Relaxed);
         }
-        // Drop outside the pool lock: `VulkanBuffer::drop` takes the pool lock
-        // itself before checking the bypass.
-        drop(drained);
-        self.inner.pool_flush_bypass.store(false, Ordering::Relaxed);
+        for buffer in drained {
+            self.defer_parked_buffer(buffer);
+        }
+    }
+
+    /// Move parked pool buffers of at least `min_size` bytes to the
+    /// deferred-free list, keeping smaller pooled buffers warm. Used before a
+    /// large allocation so fragmentation-relevant blocks can be released
+    /// without evicting the whole small-buffer working set.
+    fn flush_large_gpu_pool_buffers(&self, min_size: usize) {
+        let mut drained = Vec::new();
+        {
+            let mut pool = match self.inner.gpu_buffer_pool.lock() {
+                Ok(pool) => pool,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mut removed_bytes = 0usize;
+            let mut emptied_classes = Vec::new();
+            for (class, entry) in pool.iter_mut() {
+                if entry.iter().any(|buffer| buffer.size >= min_size) {
+                    let mut keep = Vec::with_capacity(entry.len());
+                    for buffer in entry.drain(..) {
+                        if buffer.size >= min_size {
+                            removed_bytes += buffer.size;
+                            drained.push(buffer);
+                        } else {
+                            keep.push(buffer);
+                        }
+                    }
+                    *entry = keep;
+                }
+                if entry.is_empty() {
+                    emptied_classes.push(*class);
+                }
+            }
+            for class in emptied_classes {
+                pool.remove(&class);
+            }
+            if removed_bytes > 0 {
+                self.inner
+                    .gpu_pool_bytes
+                    .fetch_sub(removed_bytes, Ordering::Relaxed);
+            }
+        }
+        for buffer in drained {
+            self.defer_parked_buffer(buffer);
+        }
+    }
+
+    /// Move a pooled buffer's allocation directly to the deferred-free list.
+    /// The caller holds the sole `Arc` (removed from the pool), and taking the
+    /// allocation leaves `VulkanBuffer::drop` with nothing to re-park.
+    fn defer_parked_buffer(&self, buffer: Arc<VulkanBuffer>) {
+        let (last_compute_seq, last_transfer_seq) = buffer.last_use();
+        let mut allocation = match buffer.allocation.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(allocation) = allocation.take() else {
+            return;
+        };
+        self.push_deferred_free(
+            buffer.buffer,
+            allocation,
+            buffer.size,
+            buffer.is_staging,
+            last_compute_seq,
+            last_transfer_seq,
+        );
     }
 
     /// Retire submissions oldest-first until the deferred-free backlog is
@@ -5048,7 +5872,8 @@ impl VulkanDevice {
         {
             profiler.collect(profile);
         }
-        self.recycle_submission_resources(submission.queue_kind, submission.resources)?;
+        self.recycle_submission_resources(submission.queue_kind, submission.resources);
+        self.reap_retired_pipelines();
         self.destroy_deferred_buffers()?;
         Ok(true)
     }
@@ -5060,7 +5885,7 @@ impl VulkanDevice {
                 .deferred_buffer_frees
                 .lock()
                 .map_err(|e| Error::wrap(e.to_string()))?;
-            std::mem::take(&mut *deferred)
+            deferred.take_all()
         };
         if deferred.is_empty() {
             return Ok(());
@@ -5069,10 +5894,7 @@ impl VulkanDevice {
         // Entries produced by the recycle-pool overflow path can still be
         // referenced by in-flight command buffers; destroying them early would
         // be a use-after-free on the GPU.
-        let retired_compute = self
-            .inner
-            .retired_compute_batch_seq
-            .load(Ordering::Relaxed);
+        let retired_compute = self.inner.retired_compute_batch_seq.load(Ordering::Relaxed);
         let retired_transfer = self
             .inner
             .retired_transfer_batch_seq
@@ -5082,9 +5904,15 @@ impl VulkanDevice {
         });
         if !keep.is_empty() {
             if let Ok(mut deferred) = self.inner.deferred_buffer_frees.lock() {
-                deferred.extend(keep);
+                deferred.extend_entries(keep);
             }
         }
+        self.free_deferred_entries(ready)
+    }
+
+    /// Free retired deferred entries back to the allocator. Caller must ensure
+    /// every entry's last referencing submission has retired.
+    fn free_deferred_entries(&self, ready: Vec<VulkanDeferredBuffer>) -> Result<()> {
         if ready.is_empty() {
             return Ok(());
         }
@@ -5114,6 +5942,58 @@ impl VulkanDevice {
         }
     }
 
+    /// Large-allocation reclaim: release ready deferred entries that are large
+    /// enough to matter for fragmentation (`>= min_size`), and when the
+    /// deferred backlog exceeds its hard cap evict the oldest ready entries
+    /// (insertion order) until it is back under the soft cap. Small deferred
+    /// entries are kept for reuse.
+    fn destroy_deferred_buffers_for_large_alloc(&self, min_size: usize) -> Result<()> {
+        let soft_cap = self.deferred_max_bytes();
+        let hard_cap = soft_cap.saturating_mul(2);
+        let retired_compute = self.inner.retired_compute_batch_seq.load(Ordering::Relaxed);
+        let retired_transfer = self
+            .inner
+            .retired_transfer_batch_seq
+            .load(Ordering::Relaxed);
+        let to_free = {
+            let mut deferred = self
+                .inner
+                .deferred_buffer_frees
+                .lock()
+                .map_err(|e| Error::wrap(e.to_string()))?;
+            let entries = deferred.take_all();
+            if entries.is_empty() {
+                return Ok(());
+            }
+            let over_hard_cap = DEFERRED_BYTES.load(Ordering::Relaxed) > hard_cap;
+            let mut remaining_bytes: usize = entries.iter().map(|entry| entry.size).sum();
+            let mut ready = Vec::new();
+            let mut keep = Vec::new();
+            for entry in entries {
+                if retired_compute >= entry.compute_seq && retired_transfer >= entry.transfer_seq {
+                    ready.push(entry);
+                } else {
+                    keep.push(entry);
+                }
+            }
+            ready.sort_by_key(|entry| entry.order);
+            let mut to_free = Vec::new();
+            for entry in ready {
+                let large = entry.size >= min_size;
+                let over_cap = over_hard_cap && remaining_bytes > soft_cap;
+                if large || over_cap {
+                    remaining_bytes -= entry.size;
+                    to_free.push(entry);
+                } else {
+                    keep.push(entry);
+                }
+            }
+            deferred.extend_entries(keep);
+            to_free
+        };
+        self.free_deferred_entries(to_free)
+    }
+
     /// Advance the retired sequence number for a queue. In-order execution
     /// means every submission up to `seq` has completed once this one retires;
     /// deferred frees gated on `seq` can proceed.
@@ -5139,21 +6019,25 @@ impl VulkanDevice {
         compute_seq: u64,
         transfer_seq: u64,
     ) {
-        if let Ok(mut deferred) = self.inner.deferred_buffer_frees.lock() {
-            deferred.push(VulkanDeferredBuffer {
-                buffer,
-                allocation,
-                size,
-                is_staging,
-                compute_seq,
-                transfer_seq,
-            });
-            let bytes = DEFERRED_BYTES.fetch_add(size, Ordering::Relaxed) + size;
-            if VULKAN_CPU_PROFILE_ENABLED.load(Ordering::Relaxed) {
-                DEFERRED_TOTAL.fetch_add(size, Ordering::Relaxed);
-                DEFERRED_PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
-                DEFERRED_PEAK_ENTRIES.fetch_max(deferred.len(), Ordering::Relaxed);
-            }
+        let mut deferred = self
+            .inner
+            .deferred_buffer_frees
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        deferred.push(VulkanDeferredBuffer {
+            buffer,
+            allocation,
+            size,
+            is_staging,
+            compute_seq,
+            transfer_seq,
+            order: 0,
+        });
+        let bytes = DEFERRED_BYTES.fetch_add(size, Ordering::Relaxed) + size;
+        if VULKAN_CPU_PROFILE_ENABLED.load(Ordering::Relaxed) {
+            DEFERRED_TOTAL.fetch_add(size, Ordering::Relaxed);
+            DEFERRED_PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
+            DEFERRED_PEAK_ENTRIES.fetch_max(deferred.len(), Ordering::Relaxed);
         }
     }
 
@@ -5237,7 +6121,7 @@ impl VulkanDevice {
         // when the backlog is dominated by in-flight work. A short cooldown
         // keeps a backlog sitting just over a cap from running the cascade on
         // every op.
-        let deferred_soft_cap = Self::deferred_max_bytes();
+        let deferred_soft_cap = self.deferred_max_bytes();
         let deferred_hard_cap = deferred_soft_cap.saturating_mul(2);
         let deferred_bytes = DEFERRED_BYTES.load(Ordering::Relaxed);
         if deferred_bytes > deferred_hard_cap {
@@ -5364,17 +6248,27 @@ impl VulkanDevice {
                     ready.iter().map(|s| s.seq).collect::<SmallVec<[u64; 16]>>()
                 );
             }
-            let _wait_span = trace_span!("vulkan.submit.wait_fences", count = fences.len()).entered();
-            self.wait_for_fences_checked(
-                &fences,
-                true,
-                u64::MAX,
-                "cleanup_pending_submissions",
-            )?;
+            let _wait_span =
+                trace_span!("vulkan.submit.wait_fences", count = fences.len()).entered();
+            if let Err(err) =
+                self.wait_for_fences_checked(&fences, true, u64::MAX, "cleanup_pending_submissions")
+            {
+                // The wait did not prove completion, so none of the removed
+                // submissions may be retired or freed. Restore them in front of
+                // any submissions queued concurrently while we unlocked.
+                let mut restored = match self.inner.pending_submissions.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let newer = std::mem::replace(&mut *restored, ready);
+                restored.extend(newer);
+                return Err(err);
+            }
             if Self::trace_batches() {
                 eprintln!("[vk-trace] wait done queue={only_queue_kind:?}");
             }
         }
+        let mut first_err = None;
         for submission in ready {
             self.note_submission_retired(submission.queue_kind, submission.seq);
             self.recycle_wait_semaphore(submission.wait_semaphore);
@@ -5384,7 +6278,7 @@ impl VulkanDevice {
             {
                 profiler.collect(profile);
             }
-            self.recycle_submission_resources(submission.queue_kind, submission.resources)?;
+            self.recycle_submission_resources(submission.queue_kind, submission.resources);
         }
         // Buffers reach `deferred_buffer_frees` only after their storage Arc is
         // gone and every submission that referenced them has retired (the
@@ -5394,9 +6288,21 @@ impl VulkanDevice {
         // was exhausted, so large transients (the 2M-row sparse-VAE stage)
         // failed allocation and paid a full `synchronize_pending` (~1.3 s) per
         // failure instead of reusing the freed blocks.
-        self.drain_staging_pending()?;
-        cpu_phase!("destroy_deferred", self.destroy_deferred_buffers())?;
-        Ok(())
+        if let Err(err) = self.drain_staging_pending() {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+        if let Err(err) = cpu_phase!("destroy_deferred", self.destroy_deferred_buffers()) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+        self.reap_retired_pipelines();
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn synchronize_pending(&self) -> Result<()> {
@@ -5728,7 +6634,7 @@ impl VulkanDevice {
                 buffer.size
             )
         }
-        if std::env::var_os("CANDLE_VK_READBACK_TRACE").is_some() {
+        if readback_trace_enabled() {
             eprintln!(
                 "[vk-readback] size={} requested={} bytes\n{}",
                 buffer.size,
@@ -5772,7 +6678,7 @@ impl VulkanDevice {
                 .unwrap_or(usize::MAX);
             let wait_started = std::time::Instant::now();
             cpu_phase!("readback_fence", self.cleanup_pending_submissions(true))?;
-            if std::env::var_os("CANDLE_VK_READBACK_TRACE").is_some() {
+            if readback_trace_enabled() {
                 eprintln!(
                     "[vk-readback] size={} requested={} pending_before={} wait_ms={:.1}",
                     buffer.size,
@@ -5870,6 +6776,82 @@ impl VulkanDevice {
         Ok(())
     }
 
+    /// Destroy evicted pipelines once no active batch or pending submission
+    /// holds an `Arc` to them (the retired list is then their last owner).
+    fn reap_retired_pipelines(&self) {
+        let destroy = {
+            let mut cache = match self.inner.pipeline_cache.lock() {
+                Ok(cache) => cache,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if cache.retired.is_empty() {
+                return;
+            }
+            let mut keep = Vec::new();
+            let mut destroy = Vec::new();
+            for cached in cache.retired.drain(..) {
+                if Arc::strong_count(&cached) == 1 {
+                    destroy.push(cached);
+                } else {
+                    keep.push(cached);
+                }
+            }
+            cache.retired = keep;
+            destroy
+        };
+        for cached in destroy {
+            unsafe {
+                self.inner.device.destroy_pipeline(cached.pipeline, None);
+                self.inner
+                    .device
+                    .destroy_pipeline_layout(cached.pipeline_layout, None);
+                self.inner
+                    .device
+                    .destroy_descriptor_set_layout(cached.descriptor_set_layout, None);
+                self.inner.device.destroy_shader_module(cached.shader, None);
+            }
+        }
+    }
+
+    /// Allocate one descriptor set for `layout` from the active batch's
+    /// descriptor pool, caching any extra sets allocated in the chunk.
+    fn allocate_batch_descriptor_set(
+        &self,
+        batch: &mut VulkanActiveBatch,
+        layout: vk::DescriptorSetLayout,
+    ) -> Result<vk::DescriptorSet> {
+        if let Some(cached_sets) = batch.cached_descriptor_sets.get_mut(&layout) {
+            if let Some(descriptor_set) = cached_sets.pop() {
+                return Ok(descriptor_set);
+            }
+        }
+        let remaining_capacity = Self::max_allocated_descriptor_sets_per_batch()
+            .saturating_sub(batch.allocated_descriptor_set_count);
+        if remaining_capacity == 0 {
+            crate::bail!("vulkan descriptor set cache exhausted inside active batch")
+        }
+        let alloc_count = remaining_capacity.min(Self::DESCRIPTOR_SET_ALLOC_CHUNK) as usize;
+        let set_layouts = SmallVec::<[vk::DescriptorSetLayout; 8]>::from_elem(layout, alloc_count);
+        let set_alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(batch.resources.descriptor_pool)
+            .set_layouts(&set_layouts);
+        let mut descriptor_sets =
+            unsafe { self.inner.device.allocate_descriptor_sets(&set_alloc_info) }
+                .map_err(Error::wrap)?;
+        batch.allocated_descriptor_set_count += alloc_count as u32;
+        let descriptor_set = descriptor_sets
+            .pop()
+            .ok_or_else(|| Error::msg("vulkan descriptor allocation returned no sets"))?;
+        if !descriptor_sets.is_empty() {
+            batch
+                .cached_descriptor_sets
+                .entry(layout)
+                .or_default()
+                .extend(descriptor_sets);
+        }
+        Ok(descriptor_set)
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn run_compute_with_shader(
         &self,
@@ -5913,7 +6895,12 @@ impl VulkanDevice {
             binding_signature,
             push_constant_len: push_constants_len,
             specialization_u32: specialization_u32
-                .map(|specs| specs.iter().copied().collect::<SmallVec<[(u32, u32); 8]>>())
+                .map(|specs| {
+                    specs
+                        .iter()
+                        .copied()
+                        .collect::<SmallVec<[(u32, u32); 16]>>()
+                })
                 .unwrap_or_default(),
             require_full_subgroups,
             required_subgroup_size,
@@ -5947,6 +6934,8 @@ impl VulkanDevice {
                     .device
                     .create_shader_module(&shader_info, None)
                     .map_err(Error::wrap)?;
+                let mut create_guard = VulkanPipelineCreateGuard::new(&self.inner.device);
+                create_guard.shader = Some(shader);
                 let layout_bindings = bindings
                     .iter()
                     .enumerate()
@@ -5965,6 +6954,7 @@ impl VulkanDevice {
                     .device
                     .create_descriptor_set_layout(&set_layout_info, None)
                     .map_err(Error::wrap)?;
+                create_guard.descriptor_set_layout = Some(descriptor_set_layout);
                 let push_constant_ranges = push_constants
                     .map(|bytes| {
                         SmallVec::<[vk::PushConstantRange; 1]>::from_buf([
@@ -5983,6 +6973,7 @@ impl VulkanDevice {
                     .device
                     .create_pipeline_layout(&pipeline_layout_info, None)
                     .map_err(Error::wrap)?;
+                create_guard.pipeline_layout = Some(pipeline_layout);
                 let entry = CString::new("main").map_err(Error::wrap)?;
                 let mut spec_entries = SmallVec::<[vk::SpecializationMapEntry; 8]>::new();
                 let mut spec_data = SmallVec::<[u8; 32]>::new();
@@ -6035,14 +7026,28 @@ impl VulkanDevice {
                         None,
                     )
                     .map_err(|(_, e)| Error::wrap(e))?;
+                create_guard.pipeline = Some(pipelines[0]);
                 let cached = Arc::new(VulkanCachedPipeline {
-                    shader,
-                    pipeline: pipelines[0],
-                    pipeline_layout,
-                    descriptor_set_layout,
+                    shader: create_guard
+                        .shader
+                        .take()
+                        .expect("shader module created above"),
+                    pipeline: create_guard
+                        .pipeline
+                        .take()
+                        .expect("compute pipeline created above"),
+                    pipeline_layout: create_guard
+                        .pipeline_layout
+                        .take()
+                        .expect("pipeline layout created above"),
+                    descriptor_set_layout: create_guard
+                        .descriptor_set_layout
+                        .take()
+                        .expect("descriptor set layout created above"),
                     spirv_name: candle_vulkan_kernels::name_of(spirv),
                 });
-                cache.insert(cache_key, cached.clone());
+                drop(create_guard);
+                cache.insert(cache_key, cached.clone(), max_cached_pipelines());
                 (cached, false)
             }
         });
@@ -6091,77 +7096,8 @@ impl VulkanDevice {
             .as_mut()
             .ok_or_else(|| Error::msg("vulkan compute batch missing after ensure"))?;
         let descriptor_set = cpu_phase!("descriptor_set", {
-            let descriptor_set = if let Some(cached_sets) = batch
-                .cached_descriptor_sets
-                .get_mut(&cached.descriptor_set_layout)
-            {
-                if let Some(descriptor_set) = cached_sets.pop() {
-                    descriptor_set
-                } else {
-                    let remaining_capacity = Self::max_allocated_descriptor_sets_per_batch()
-                        .saturating_sub(batch.allocated_descriptor_set_count);
-                    if remaining_capacity == 0 {
-                        crate::bail!("vulkan descriptor set cache exhausted inside active batch")
-                    }
-                    let alloc_count =
-                        remaining_capacity.min(Self::DESCRIPTOR_SET_ALLOC_CHUNK) as usize;
-                    let set_layouts = SmallVec::<[vk::DescriptorSetLayout; 8]>::from_elem(
-                        cached.descriptor_set_layout,
-                        alloc_count,
-                    );
-                    let set_alloc_info = vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(batch.resources.descriptor_pool)
-                        .set_layouts(&set_layouts);
-                    let mut descriptor_sets = self
-                        .inner
-                        .device
-                        .allocate_descriptor_sets(&set_alloc_info)
-                        .map_err(Error::wrap)?;
-                    batch.allocated_descriptor_set_count += alloc_count as u32;
-                    let descriptor_set = descriptor_sets.pop().ok_or_else(|| {
-                        Error::msg("vulkan descriptor allocation returned no sets")
-                    })?;
-                    if !descriptor_sets.is_empty() {
-                        batch
-                            .cached_descriptor_sets
-                            .entry(cached.descriptor_set_layout)
-                            .or_default()
-                            .extend(descriptor_sets);
-                    }
-                    descriptor_set
-                }
-            } else {
-                let remaining_capacity = Self::max_allocated_descriptor_sets_per_batch()
-                    .saturating_sub(batch.allocated_descriptor_set_count);
-                if remaining_capacity == 0 {
-                    crate::bail!("vulkan descriptor set cache exhausted inside active batch")
-                }
-                let alloc_count = remaining_capacity.min(Self::DESCRIPTOR_SET_ALLOC_CHUNK) as usize;
-                let set_layouts = SmallVec::<[vk::DescriptorSetLayout; 8]>::from_elem(
-                    cached.descriptor_set_layout,
-                    alloc_count,
-                );
-                let set_alloc_info = vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(batch.resources.descriptor_pool)
-                    .set_layouts(&set_layouts);
-                let mut descriptor_sets = self
-                    .inner
-                    .device
-                    .allocate_descriptor_sets(&set_alloc_info)
-                    .map_err(Error::wrap)?;
-                batch.allocated_descriptor_set_count += alloc_count as u32;
-                let descriptor_set = descriptor_sets
-                    .pop()
-                    .ok_or_else(|| Error::msg("vulkan descriptor allocation returned no sets"))?;
-                if !descriptor_sets.is_empty() {
-                    batch
-                        .cached_descriptor_sets
-                        .entry(cached.descriptor_set_layout)
-                        .or_default()
-                        .extend(descriptor_sets);
-                }
-                descriptor_set
-            };
+            let descriptor_set =
+                self.allocate_batch_descriptor_set(batch, cached.descriptor_set_layout)?;
             let buffer_infos = bindings
                 .iter()
                 .map(|binding| {
@@ -6254,6 +7190,7 @@ impl VulkanDevice {
             self.cmd_batch_memory_barrier(command_buffer);
         });
         batch.dispatch_count += 1;
+        batch.retained_pipelines.push(cached.clone());
         if self.inner.gpu_profile.is_some() {
             batch.profile_names.push(cached.spirv_name);
         }
@@ -6300,6 +7237,33 @@ impl VulkanBinding<'_> {
             Self::Storage(_) => vk::DescriptorType::STORAGE_BUFFER,
         }
     }
+}
+
+/// Split 32-bit element offsets into the legacy packed `misalign_offsets`
+/// word (src low 16 bits, rhs low 8 bits, dst low 8 bits) and the extension
+/// words that carry the remaining high bits.
+fn split_binary_offsets(src: usize, rhs: usize, dst: usize) -> Result<(u32, u32, u32, u32)> {
+    let src: u32 = src.try_into()?;
+    let rhs: u32 = rhs.try_into()?;
+    let dst: u32 = dst.try_into()?;
+    Ok((
+        ((src & 0xFFFF) << 16) | ((rhs & 0xFF) << 8) | (dst & 0xFF),
+        src >> 16,
+        rhs >> 8,
+        dst >> 8,
+    ))
+}
+
+/// Split 32-bit src/dst element offsets for the unary push-constant layout
+/// (`misalign_offsets` carries low 16 bits of each; ext words carry the rest).
+fn split_unary_offsets(src: usize, dst: usize) -> (u32, u32, u32) {
+    let src = src as u32;
+    let dst = dst as u32;
+    (
+        ((src & 0xFFFF) << 16) | (dst & 0xFFFF),
+        src >> 16,
+        dst >> 16,
+    )
 }
 
 fn dims4_ggml(layout: &Layout) -> Result<([u32; 4], [u32; 4])> {
@@ -6428,7 +7392,7 @@ fn unary_spirv(op: &str, dtype: DType) -> Result<(&'static [u32], VulkanUnaryKin
         DType::BF16 => "bf16",
         _ => return Err(Error::UnsupportedDTypeForOp(dtype, "vulkan unary").bt()),
     };
-    let stem = match op {
+    let stem: &'static str = match op {
         "abs" => "abs",
         "ceil" => "ceil",
         "cos" if dtype == DType::F32 => "cos",
@@ -6455,12 +7419,12 @@ fn unary_spirv(op: &str, dtype: DType) -> Result<(&'static [u32], VulkanUnaryKin
         "tanh" => "tanh",
         _ => return Err(unsupported("unary")),
     };
-    let name = format!("{stem}_{suffix}");
+    let name = cached_shader_name(stem, "_", suffix);
     let kind = match op {
         "cos" | "erf" | "log" | "recip" | "sin" | "sqr" | "sqrt" => VulkanUnaryKind::Generic,
         _ => VulkanUnaryKind::Head,
     };
-    let spirv = candle_vulkan_kernels::spirv(&name)
+    let spirv = candle_vulkan_kernels::spirv(name)
         .ok_or_else(|| Error::Msg(format!("vulkan shader {name} not generated")).bt())?;
     Ok((spirv, kind))
 }
@@ -6469,6 +7433,7 @@ fn binary_spirv(op: &str, dtype: DType) -> Result<&'static [u32]> {
     let suffix = match dtype {
         DType::F32 => "f32_f32_f32",
         DType::F16 => "f16_f16_f16",
+        DType::BF16 => "bf16_bf16_bf16",
         DType::U8 | DType::U32 | DType::I32 | DType::I64 => {
             // One opcode-switched Candle-owned shader per integer dtype.
             let name = match dtype {
@@ -6483,15 +7448,33 @@ fn binary_spirv(op: &str, dtype: DType) -> Result<&'static [u32]> {
         }
         _ => return Err(Error::UnsupportedDTypeForOp(dtype, "vulkan binary").bt()),
     };
-    let stem = match op {
+    let stem: &'static str = match op {
         "add" => "add",
         "div" => "div",
         "mul" => "mul",
         "sub" => "sub",
         _ => return Err(unsupported("binary")),
     };
-    let name = format!("{stem}_{suffix}");
-    candle_vulkan_kernels::spirv(&name)
+    let name = cached_shader_name(stem, "_", suffix);
+    candle_vulkan_kernels::spirv(name)
+        .ok_or_else(|| Error::Msg(format!("vulkan shader {name} not generated")).bt())
+}
+
+/// Native elementwise maximum/minimum shaders (single-pass ternary select).
+fn minmax_spirv(op: &'static str, dtype: DType) -> Result<&'static [u32]> {
+    let suffix = match dtype {
+        DType::F32 => "f32_f32_f32",
+        DType::F16 => "f16_f16_f16",
+        DType::BF16 => "bf16_bf16_bf16",
+        _ => return Err(Error::UnsupportedDTypeForOp(dtype, "vulkan binary").bt()),
+    };
+    let stem: &'static str = match op {
+        "maximum" => "maximum",
+        "minimum" => "minimum",
+        _ => return Err(unsupported("binary min/max")),
+    };
+    let name = cached_shader_name(stem, "_", suffix);
+    candle_vulkan_kernels::spirv(name)
         .ok_or_else(|| Error::Msg(format!("vulkan shader {name} not generated")).bt())
 }
 
@@ -6540,7 +7523,7 @@ fn copy_spirv(src: DType, dst: DType) -> Result<&'static [u32]> {
         (DType::F32, DType::F8E4M3) => "convert_f32_f8e4m3",
         (DType::F8E4M3, DType::F16) => "convert_f8e4m3_f16",
         (DType::F16, DType::F8E4M3) => "convert_f16_f8e4m3",
-        (DType::F32, DType::I32) => "cpy_f32_i32",
+        (DType::F32, DType::I32) => "convert_f32_i32",
         (DType::I32, DType::F32) => "cpy_i32_f32",
         (DType::U32, DType::F32) => "cpy_u32_f32",
         (DType::F32, DType::F16) => "cpy_f32_f16",
@@ -6582,6 +7565,13 @@ fn copy_spirv(src: DType, dst: DType) -> Result<&'static [u32]> {
         (DType::I64, DType::U8) => "convert_i64_u8",
         (DType::I64, DType::U32) => "convert_i64_u32",
         (DType::I64, DType::BF16) => "convert_i64_bf16",
+        (DType::I32, DType::I64) => "convert_i32_i64",
+        (DType::I16, DType::I64) => "convert_i16_i64",
+        (DType::I16, DType::U32) => "convert_i16_u32",
+        (DType::I16, DType::U8) => "convert_i16_u8",
+        (DType::I16, DType::I32) => "convert_i16_i32",
+        (DType::I64, DType::I32) => "convert_i64_i32",
+        (DType::I64, DType::I16) => "convert_i64_i16",
         _ => {
             return Err(Error::Msg(format!(
                 "vulkan backend op to_dtype {src:?}->{dst:?} not implemented"
@@ -6661,11 +7651,33 @@ impl VulkanStorage {
         self.count
     }
 
+    /// Reject a storage owned by a different `VulkanDevice` before any foreign
+    /// buffer handle is bound or a second device's `op_lock` is acquired.
+    ///
+    /// The tensor layer normally enforces `same_device`, but direct backend
+    /// callers (for example `QMatMul::forward` for quantized Vulkan weights)
+    /// can reach these methods with mismatched devices. Locking two devices in
+    /// arbitrary order could deadlock, and foreign Vulkan handles are invalid
+    /// anyway, so mismatch is always an error at this boundary.
+    fn check_same_device(&self, other: &Self, op: &'static str) -> Result<()> {
+        if self.device.same_device(&other.device) {
+            Ok(())
+        } else {
+            Err(Error::DeviceMismatchBinaryOp {
+                lhs: self.device.location(),
+                rhs: other.device.location(),
+                op,
+            }
+            .bt())
+        }
+    }
+
     pub(crate) fn quantized_dequantize_f32(
         &self,
         qdtype: GgmlDType,
         elem_count: usize,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         if !elem_count.is_multiple_of(qdtype.block_size()) {
             crate::bail!(
                 "vulkan quantized dequantize expects element count divisible by block size {}, got {elem_count}",
@@ -6799,7 +7811,7 @@ impl VulkanStorage {
         let spirv_name = vulkan_dmmv_shader_name(
             &self.device,
             GgmlDType::F32,
-            "mul_mat_vec_f32_f32_f32".to_string(),
+            "mul_mat_vec_f32_f32_f32",
             dmmv_workgroup,
         );
         let spirv = candle_vulkan_kernels::spirv(&spirv_name)
@@ -7108,7 +8120,9 @@ impl VulkanStorage {
     fn materialize_to_f32(&self, layout: &Layout) -> Result<Self> {
         if self.dtype == DType::F32 {
             if layout.is_contiguous() && layout.start_offset() == 0 {
-                self.try_clone(layout)
+                // Read-only operand: share the contiguous buffer Arc instead of
+                // copying the whole tensor just to pass a layout through.
+                Ok(self.share_buffer(layout.shape().elem_count()))
             } else if layout.dims().len() > 4 {
                 let (materialized, _) = self.materialize_rank_gt4_compact(layout)?;
                 Ok(materialized)
@@ -7122,10 +8136,9 @@ impl VulkanStorage {
             let (materialized, compact_l) = self.materialize_rank_gt4_compact(layout)?;
             materialized.to_dtype(&compact_l, DType::F32)
         } else {
-            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
-            <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
-            let contiguous_layout = Layout::contiguous(layout.shape());
-            materialized.to_dtype(&contiguous_layout, DType::F32)
+            // `to_dtype` handles both strides and view offsets, so no
+            // same-dtype materialization copy is needed before the cast.
+            self.to_dtype(layout, DType::F32)
         }
     }
 
@@ -7170,7 +8183,10 @@ impl VulkanStorage {
         // tiny copy per leading index; casting a stored F16 3x3x3 conv weight
         // (e.g. [O, I, 3, 3, 3]) to F32 issued O*I copies of 54 bytes each.
         if layout.is_contiguous() && layout.start_offset() == 0 {
-            return Ok((self.try_clone(layout)?, compact_layout));
+            return Ok((
+                self.share_buffer(layout.shape().elem_count()),
+                compact_layout,
+            ));
         }
         let mut out = unsafe { self.device.alloc_uninit(&compact_shape, self.dtype)? };
         let rank = layout.dims().len();
@@ -7205,9 +8221,9 @@ impl VulkanStorage {
         cols: usize,
     ) -> Result<Self> {
         // A contiguous operand is already in the (batch, rows, cols) order the
-        // matmul flattening expects; cloning once avoids one copy per batch.
+        // matmul flattening expects; share the buffer Arc instead of copying.
         if layout.is_contiguous() && layout.start_offset() == 0 {
-            return self.try_clone(layout);
+            return Ok(self.share_buffer(layout.shape().elem_count()));
         }
         let out_shape = Shape::from(vec![batch, rows, cols]);
         let mut out = unsafe { self.device.alloc_uninit(&out_shape, self.dtype)? };
@@ -7425,7 +8441,7 @@ impl VulkanStorage {
             let (materialized, compact_l) = self.materialize_rank_gt4_compact(layout)?;
             return materialized.run_unary_head(&compact_l, spirv);
         }
-        if !layout.is_contiguous() || layout.start_offset() != 0 {
+        if !layout.is_contiguous() || layout.start_offset() > u32::MAX as usize {
             let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
             let contiguous_layout = Layout::contiguous(layout.shape());
@@ -7433,6 +8449,7 @@ impl VulkanStorage {
         }
         let count = layout.shape().elem_count();
         let dst = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+        let src_offset = layout.start_offset() as u32;
         let params = GgmlHeadParams {
             kx: count.try_into()?,
             ky: 1,
@@ -7440,6 +8457,8 @@ impl VulkanStorage {
             param2: 0.0,
             param3: 0.0,
             param4: 0.0,
+            misalign_offsets: (src_offset & 0xFFFF) << 16,
+            aoffset_ext: src_offset >> 16,
         };
         let bindings = [
             VulkanBinding::Storage(&self.buffer),
@@ -7474,12 +8493,14 @@ impl VulkanStorage {
             return tmp
                 .run_unary_generic_with_params_dtype(&compact_l, spirv, param1, param2, dst_dtype);
         }
-        if !layout.is_contiguous() || layout.start_offset() != 0 {
-            // Several shaders dispatched through this helper (scale, powf,
-            // clamp) index the source storage linearly from element 0 rather
-            // than honoring a layout offset, so strided or offset views are
-            // first materialized contiguously on the GPU instead of either
-            // producing wrong results or dropping the op to the CPU.
+        let fp8_conversion = matches!(self.dtype, DType::F8E4M3) || dst_dtype == DType::F8E4M3;
+        if !layout.is_contiguous()
+            || layout.start_offset() > u32::MAX as usize
+            || (fp8_conversion && layout.start_offset() != 0)
+        {
+            // Strided views (and fp8 conversions, whose kernel has no offset
+            // field) are materialized contiguously first. Contiguous views
+            // with a start offset pass the offset through the push constants.
             let mut tmp = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             self.copy_strided_src(&mut tmp, 0, layout)?;
             let contiguous = Layout::contiguous(layout.shape().clone());
@@ -7515,6 +8536,8 @@ impl VulkanStorage {
         let (ne1_012mp, ne1_012l) = fastdiv_values(dst_dims[2] * dst_dims[1] * dst_dims[0]);
         let (ne1_01mp, ne1_01l) = fastdiv_values(dst_dims[1] * dst_dims[0]);
         let (ne1_0mp, ne1_0l) = fastdiv_values(dst_dims[0]);
+        let (misalign_offsets, aoffset_ext, doffset_ext) =
+            split_unary_offsets(layout.start_offset(), 0);
         let params = GgmlUnaryParams {
             ne: count.try_into()?,
             ne00: src_dims[0],
@@ -7531,9 +8554,9 @@ impl VulkanStorage {
             nb11: dst_strides[1],
             nb12: dst_strides[2],
             nb13: dst_strides[3],
-            misalign_offsets: 0,
-            aoffset_ext: 0,
-            doffset_ext: 0,
+            misalign_offsets,
+            aoffset_ext,
+            doffset_ext,
             param1,
             param2,
             ne0_012mp,
@@ -7614,26 +8637,15 @@ impl VulkanStorage {
             };
             return lhs.run_cmp_u8(&rhs, &lhs_layout, &rhs_layout, op);
         }
-        let (lhs_tmp, lhs_layout) = if lhs_layout.start_offset() == 0 {
-            (None, lhs_layout.clone())
-        } else {
-            let mut tmp = unsafe { self.device.alloc_uninit(lhs_layout.shape(), self.dtype)? };
-            <Self as BackendStorage>::copy_strided_src(self, &mut tmp, 0, lhs_layout)?;
-            (Some(tmp), Layout::contiguous(lhs_layout.shape().clone()))
-        };
-        let lhs = lhs_tmp.as_ref().unwrap_or(self);
-        let (rhs_tmp, rhs_layout) = if rhs_layout.start_offset() == 0 {
-            (None, rhs_layout.clone())
-        } else {
-            let mut tmp = unsafe { rhs.device.alloc_uninit(rhs_layout.shape(), rhs.dtype)? };
-            <Self as BackendStorage>::copy_strided_src(rhs, &mut tmp, 0, rhs_layout)?;
-            (Some(tmp), Layout::contiguous(rhs_layout.shape().clone()))
-        };
-        let rhs = rhs_tmp.as_ref().unwrap_or(rhs);
-        let (lhs_dims, lhs_strides) = dims4_ggml(&lhs_layout)?;
-        let (rhs_dims, rhs_strides) = dims4_ggml(&rhs_layout)?;
+        // The cmp kernels walk both operands by explicit strides and honor
+        // 32-bit source offsets, so offset/strided rank<=4 views dispatch
+        // directly without a materialization copy.
+        let (lhs_dims, lhs_strides) = dims4_ggml(lhs_layout)?;
+        let (rhs_dims, rhs_strides) = dims4_ggml(rhs_layout)?;
         let count = lhs_layout.shape().elem_count();
         let dst = unsafe { self.device.alloc_uninit(lhs_layout.shape(), DType::U8)? };
+        let (misalign_offsets, aoffset_ext, boffset_ext, doffset_ext) =
+            split_binary_offsets(lhs_layout.start_offset(), rhs_layout.start_offset(), 0)?;
         let params = GgmlBinaryParams {
             ne: count.try_into()?,
             ne00: lhs_dims[0],
@@ -7660,13 +8672,16 @@ impl VulkanStorage {
             nb21: lhs_dims[0],
             nb22: lhs_dims[0] * lhs_dims[1],
             nb23: lhs_dims[0] * lhs_dims[1] * lhs_dims[2],
-            misalign_offsets: 0,
+            misalign_offsets,
+            aoffset_ext,
+            boffset_ext,
+            doffset_ext,
             param1: 0.0,
             param2: 0.0,
             param3: cmp_opcode(op),
         };
         let bindings = [
-            VulkanBinding::Storage(&lhs.buffer),
+            VulkanBinding::Storage(&self.buffer),
             VulkanBinding::Storage(&rhs.buffer),
             VulkanBinding::Storage(&dst.buffer),
         ];
@@ -7730,26 +8745,12 @@ impl VulkanStorage {
             };
             return lhs.run_cmp_f64(&rhs, &lhs_layout, &rhs_layout, op);
         }
-        let (lhs_tmp, lhs_layout) = if lhs_layout.start_offset() == 0 {
-            (None, lhs_layout.clone())
-        } else {
-            let mut tmp = unsafe { self.device.alloc_uninit(lhs_layout.shape(), DType::F64)? };
-            <Self as BackendStorage>::copy_strided_src(self, &mut tmp, 0, lhs_layout)?;
-            (Some(tmp), Layout::contiguous(lhs_layout.shape().clone()))
-        };
-        let lhs = lhs_tmp.as_ref().unwrap_or(self);
-        let (rhs_tmp, rhs_layout) = if rhs_layout.start_offset() == 0 {
-            (None, rhs_layout.clone())
-        } else {
-            let mut tmp = unsafe { rhs.device.alloc_uninit(rhs_layout.shape(), DType::F64)? };
-            <Self as BackendStorage>::copy_strided_src(rhs, &mut tmp, 0, rhs_layout)?;
-            (Some(tmp), Layout::contiguous(rhs_layout.shape().clone()))
-        };
-        let rhs = rhs_tmp.as_ref().unwrap_or(rhs);
-        let (lhs_dims, lhs_strides) = dims4_ggml(&lhs_layout)?;
-        let (rhs_dims, rhs_strides) = dims4_ggml(&rhs_layout)?;
+        let (lhs_dims, lhs_strides) = dims4_ggml(lhs_layout)?;
+        let (rhs_dims, rhs_strides) = dims4_ggml(rhs_layout)?;
         let count = lhs_layout.shape().elem_count();
         let dst = unsafe { self.device.alloc_uninit(lhs_layout.shape(), DType::U8)? };
+        let (misalign_offsets, aoffset_ext, boffset_ext, doffset_ext) =
+            split_binary_offsets(lhs_layout.start_offset(), rhs_layout.start_offset(), 0)?;
         let params = GgmlBinaryParams {
             ne: count.try_into()?,
             ne00: lhs_dims[0],
@@ -7776,13 +8777,16 @@ impl VulkanStorage {
             nb21: lhs_dims[0],
             nb22: lhs_dims[0] * lhs_dims[1],
             nb23: lhs_dims[0] * lhs_dims[1] * lhs_dims[2],
-            misalign_offsets: 0,
+            misalign_offsets,
+            aoffset_ext,
+            boffset_ext,
+            doffset_ext,
             param1: 0.0,
             param2: 0.0,
             param3: cmp_opcode(op),
         };
         let bindings = [
-            VulkanBinding::Storage(&lhs.buffer),
+            VulkanBinding::Storage(&self.buffer),
             VulkanBinding::Storage(&rhs.buffer),
             VulkanBinding::Storage(&dst.buffer),
         ];
@@ -7807,7 +8811,7 @@ impl VulkanStorage {
         }
         if !matches!(
             t.dtype,
-            DType::F32 | DType::F16 | DType::U8 | DType::U32 | DType::I64
+            DType::F32 | DType::F16 | DType::BF16 | DType::U8 | DType::U32 | DType::I64
         ) {
             return Err(Error::UnsupportedDTypeForOp(t.dtype, "vulkan where_cond").bt());
         }
@@ -7837,20 +8841,26 @@ impl VulkanStorage {
                 .bt()
             })?;
         if layout.dims().len() > 4 || t_l.dims().len() > 4 || f_l.dims().len() > 4 {
+            // Rank>4 operands are flattened to rank 4; rank<=4 operands are
+            // read-only here, so share their buffer Arc and keep their layout
+            // (the where shader handles strides and start offsets).
             let (cond, cond_l) = if layout.dims().len() > 4 {
                 self.materialize_rank_gt4_compact(layout)?
             } else {
-                (self.try_clone(layout)?, layout.clone())
+                (
+                    self.share_buffer(layout.shape().elem_count()),
+                    layout.clone(),
+                )
             };
             let (t, t_l) = if t_l.dims().len() > 4 {
                 t.materialize_rank_gt4_compact(t_l)?
             } else {
-                (t.try_clone(t_l)?, t_l.clone())
+                (t.share_buffer(t_l.shape().elem_count()), t_l.clone())
             };
             let (f, f_l) = if f_l.dims().len() > 4 {
                 f.materialize_rank_gt4_compact(f_l)?
             } else {
-                (f.try_clone(f_l)?, f_l.clone())
+                (f.share_buffer(f_l.shape().elem_count()), f_l.clone())
             };
             return cond.run_where_u8_cond(&cond_l, &t, &t_l, &f, &f_l);
         }
@@ -7890,6 +8900,7 @@ impl VulkanStorage {
         let spirv_name = match t.dtype {
             DType::F16 => "where_u8_f16",
             DType::F32 => "where_u8_f32",
+            DType::BF16 => "where_u8_bf16",
             DType::U8 => "where_u8_u8",
             DType::U32 => "where_u8_u32",
             DType::I64 => "where_u8_i64",
@@ -7911,7 +8922,11 @@ impl VulkanStorage {
         op: &'static str,
     ) -> Result<Self> {
         let int_dtype = matches!(self.dtype, DType::U8 | DType::U32 | DType::I32 | DType::I64);
-        if self.dtype != DType::F32 && self.dtype != DType::F16 && !int_dtype {
+        if self.dtype != DType::F32
+            && self.dtype != DType::F16
+            && self.dtype != DType::BF16
+            && !int_dtype
+        {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan binary").bt());
         }
         if rhs.dtype != self.dtype {
@@ -7928,17 +8943,13 @@ impl VulkanStorage {
                 }
                 .bt()
             })?;
-        // Contiguous views may still have start_offset != 0 (e.g. qkv.i(1) after
-        // contiguous-looking slice). Never drop the offset: materialize to a dense
-        // buffer starting at 0, otherwise shaders read sibling slices (q vs k).
-        if lhs_layout.start_offset() != 0
-            || rhs_layout.start_offset() != 0
-            || !lhs_layout.is_contiguous()
-            || !rhs_layout.is_contiguous()
-        {
+        // Non-contiguous layouts are materialized densely. Contiguous views
+        // with a start offset dispatch directly: the shaders combine the
+        // 32-bit offsets from misalign_offsets and the extension words.
+        if !lhs_layout.is_contiguous() || !rhs_layout.is_contiguous() {
             let mut lhs_mat = unsafe { self.device.alloc_uninit(lhs_layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut lhs_mat, 0, lhs_layout)?;
-            let mut rhs_mat = unsafe { self.device.alloc_uninit(rhs_layout.shape(), rhs.dtype)? };
+            let mut rhs_mat = unsafe { rhs.device.alloc_uninit(rhs_layout.shape(), rhs.dtype)? };
             <Self as BackendStorage>::copy_strided_src(rhs, &mut rhs_mat, 0, rhs_layout)?;
             let flat_l = Layout::contiguous(lhs_layout.shape());
             let flat_r = Layout::contiguous(rhs_layout.shape());
@@ -7948,6 +8959,8 @@ impl VulkanStorage {
         let (rhs_dims, rhs_strides) = dims4_ggml(rhs_layout)?;
         let count = lhs_layout.shape().elem_count();
         let dst = unsafe { self.device.alloc_uninit(lhs_layout.shape(), self.dtype)? };
+        let (misalign_offsets, aoffset_ext, boffset_ext, doffset_ext) =
+            split_binary_offsets(lhs_layout.start_offset(), rhs_layout.start_offset(), 0)?;
         let params = GgmlBinaryParams {
             ne: count.try_into()?,
             ne00: lhs_dims[0],
@@ -7974,7 +8987,10 @@ impl VulkanStorage {
             nb21: lhs_dims[0],
             nb22: lhs_dims[0] * lhs_dims[1],
             nb23: lhs_dims[0] * lhs_dims[1] * lhs_dims[2],
-            misalign_offsets: 0,
+            misalign_offsets,
+            aoffset_ext,
+            boffset_ext,
+            doffset_ext,
             param1: 0.0,
             param2: 0.0,
             param3: if int_dtype { binary_int_opcode(op)? } else { 0 },
@@ -8013,11 +9029,7 @@ impl VulkanStorage {
                 }
                 .bt()
             })?;
-        if lhs_layout.start_offset() != 0
-            || rhs_layout.start_offset() != 0
-            || !lhs_layout.is_contiguous()
-            || !rhs_layout.is_contiguous()
-        {
+        if !lhs_layout.is_contiguous() || !rhs_layout.is_contiguous() {
             let mut lhs_mat = unsafe { self.device.alloc_uninit(lhs_layout.shape(), DType::F64)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut lhs_mat, 0, lhs_layout)?;
             let mut rhs_mat = unsafe { rhs.device.alloc_uninit(rhs_layout.shape(), DType::F64)? };
@@ -8030,6 +9042,8 @@ impl VulkanStorage {
         let (rhs_dims, rhs_strides) = dims4_ggml(rhs_layout)?;
         let count = lhs_layout.shape().elem_count();
         let dst = unsafe { self.device.alloc_uninit(lhs_layout.shape(), DType::F64)? };
+        let (misalign_offsets, aoffset_ext, boffset_ext, doffset_ext) =
+            split_binary_offsets(lhs_layout.start_offset(), rhs_layout.start_offset(), 0)?;
         let params = GgmlBinaryParams {
             ne: count.try_into()?,
             ne00: lhs_dims[0],
@@ -8056,7 +9070,10 @@ impl VulkanStorage {
             nb21: lhs_dims[0],
             nb22: lhs_dims[0] * lhs_dims[1],
             nb23: lhs_dims[0] * lhs_dims[1] * lhs_dims[2],
-            misalign_offsets: 0,
+            misalign_offsets,
+            aoffset_ext,
+            boffset_ext,
+            doffset_ext,
             param1: 0.0,
             param2: 0.0,
             param3: binary_int_opcode(op)?,
@@ -8074,33 +9091,121 @@ impl VulkanStorage {
         Ok(dst)
     }
 
-    fn run_binary_min_max_f32(
+    fn run_binary_min_max(
         &self,
         rhs: &Self,
         lhs_layout: &Layout,
         rhs_layout: &Layout,
         op: &'static str,
     ) -> Result<Self> {
-        if self.dtype != DType::F32 {
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16) {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, op).bt());
         }
-        if rhs.dtype != DType::F32 {
+        if rhs.dtype != self.dtype {
             return Err(Error::UnsupportedDTypeForOp(rhs.dtype, op).bt());
         }
-
-        let out_layout = Layout::contiguous(lhs_layout.shape());
-        let sum = self.run_binary_named(rhs, lhs_layout, rhs_layout, "add")?;
-        let diff = self.run_binary_named(rhs, lhs_layout, rhs_layout, "sub")?;
-        let (abs_spirv, _) = unary_spirv("abs", DType::F32)?;
-        let abs = diff.run_unary_head(&out_layout, abs_spirv)?;
-        let combined = match op {
-            "maximum" => sum.run_binary_named(&abs, &out_layout, &out_layout, "add")?,
-            "minimum" => sum.run_binary_named(&abs, &out_layout, &out_layout, "sub")?,
-            _ => return Err(unsupported("binary min/max")),
+        self.device
+            .same_device(&rhs.device)
+            .then_some(())
+            .ok_or_else(|| {
+                Error::DeviceMismatchBinaryOp {
+                    lhs: self.device.location(),
+                    rhs: rhs.device.location(),
+                    op,
+                }
+                .bt()
+            })?;
+        // The native F16 kernel compares float16_t values directly and needs
+        // shaderFloat16; without it, compute in F32 through the F32 min/max
+        // path (no arithmetic round-off).
+        if self.dtype == DType::F16 && !self.device.shader_float16_supported() {
+            let lhs_f32 = self.to_dtype(lhs_layout, DType::F32)?;
+            let rhs_f32 = rhs.to_dtype(rhs_layout, DType::F32)?;
+            let lhs_contiguous = Layout::contiguous(lhs_layout.shape());
+            let rhs_contiguous = Layout::contiguous(rhs_layout.shape());
+            let out_f32 =
+                lhs_f32.run_binary_min_max(&rhs_f32, &lhs_contiguous, &rhs_contiguous, op)?;
+            return out_f32.to_dtype(&lhs_contiguous, DType::F16);
+        }
+        // Non-contiguous layouts are materialized densely. Contiguous views
+        // with a start offset dispatch directly with the offset packed into
+        // misalign_offsets / extension words.
+        if !lhs_layout.is_contiguous() || !rhs_layout.is_contiguous() {
+            let mut lhs_mat = unsafe { self.device.alloc_uninit(lhs_layout.shape(), self.dtype)? };
+            <Self as BackendStorage>::copy_strided_src(self, &mut lhs_mat, 0, lhs_layout)?;
+            let mut rhs_mat = unsafe { rhs.device.alloc_uninit(rhs_layout.shape(), self.dtype)? };
+            <Self as BackendStorage>::copy_strided_src(rhs, &mut rhs_mat, 0, rhs_layout)?;
+            let flat_l = Layout::contiguous(lhs_layout.shape());
+            let flat_r = Layout::contiguous(rhs_layout.shape());
+            return lhs_mat.run_binary_min_max(&rhs_mat, &flat_l, &flat_r, op);
+        }
+        if self.dtype == DType::F32 {
+            // The native `maximum_f32_f32_f32` / `minimum_f32_f32_f32` shader
+            // computes `(a < b) ? b : a` / `(a > b) ? b : a`, but NVIDIA's
+            // SPIR-V compiler folds that compare+select idiom into `min`/`max`
+            // instructions that return the non-NaN operand and pick a fixed
+            // signed zero. CPU `op.rs` returns `a` on an unordered compare and
+            // on equal zeros. An ordered compare plus select matches the CPU
+            // exactly (2 dispatches, no arithmetic round-off).
+            let cmp_op = if op == "maximum" {
+                CmpOp::Lt
+            } else {
+                CmpOp::Gt
+            };
+            let cond = self.cmp(cmp_op, rhs, lhs_layout, rhs_layout)?;
+            let cond_layout = Layout::contiguous(lhs_layout.shape());
+            return cond.where_cond(&cond_layout, rhs, rhs_layout, self, lhs_layout);
+        }
+        let (lhs_dims, lhs_strides) = dims4_ggml(lhs_layout)?;
+        let (rhs_dims, rhs_strides) = dims4_ggml(rhs_layout)?;
+        let count = lhs_layout.shape().elem_count();
+        let dst = unsafe { self.device.alloc_uninit(lhs_layout.shape(), self.dtype)? };
+        let (misalign_offsets, aoffset_ext, boffset_ext, doffset_ext) =
+            split_binary_offsets(lhs_layout.start_offset(), rhs_layout.start_offset(), 0)?;
+        let params = GgmlBinaryParams {
+            ne: count.try_into()?,
+            ne00: lhs_dims[0],
+            ne01: lhs_dims[1],
+            ne02: lhs_dims[2],
+            ne03: lhs_dims[3],
+            nb00: lhs_strides[0],
+            nb01: lhs_strides[1],
+            nb02: lhs_strides[2],
+            nb03: lhs_strides[3],
+            ne10: rhs_dims[0],
+            ne11: rhs_dims[1],
+            ne12: rhs_dims[2],
+            ne13: rhs_dims[3],
+            nb10: rhs_strides[0],
+            nb11: rhs_strides[1],
+            nb12: rhs_strides[2],
+            nb13: rhs_strides[3],
+            ne20: lhs_dims[0],
+            ne21: lhs_dims[1],
+            ne22: lhs_dims[2],
+            ne23: lhs_dims[3],
+            nb20: 1,
+            nb21: lhs_dims[0],
+            nb22: lhs_dims[0] * lhs_dims[1],
+            nb23: lhs_dims[0] * lhs_dims[1] * lhs_dims[2],
+            misalign_offsets,
+            aoffset_ext,
+            boffset_ext,
+            doffset_ext,
+            param1: 0.0,
+            param2: 0.0,
+            param3: 0,
         };
-        let scale_spirv = candle_vulkan_kernels::spirv("scale_f32")
-            .ok_or_else(|| Error::Msg("vulkan shader scale_f32 not generated".into()).bt())?;
-        combined.run_unary_generic_with_params(&out_layout, scale_spirv, 0.5, 0.0)
+        let bindings = [
+            VulkanBinding::Storage(&self.buffer),
+            VulkanBinding::Storage(&rhs.buffer),
+            VulkanBinding::Storage(&dst.buffer),
+        ];
+        let spirv = minmax_spirv(op, self.dtype)?;
+        let workgroups = ggml_linear_workgroups(count)?;
+        self.device
+            .run_compute_3d(spirv, &bindings, Some(any_as_bytes(&params)), workgroups)?;
+        Ok(dst)
     }
 
     fn run_copy_into(
@@ -8423,12 +9528,18 @@ impl VulkanStorage {
             let permuted_layout = Layout::contiguous(Shape::from(perm_shape));
             return permuted.run_int_reduce(op, &permuted_layout, &[rank - 1]);
         }
-        // Last-dim reduction. Materialize contiguously if needed.
+        // Last-dim reduction. Materialize contiguously if needed. Only the
+        // sum kernel carries a start-offset field; extrema/argextrema read
+        // from element 0, so offset views are materialized for those ops.
         let mut materialized_storage;
         let src;
         let src_layout;
         let contiguous_layout;
-        if layout.is_contiguous() && layout.start_offset() == 0 {
+        let supports_offset = matches!(op, ReduceOp::Sum);
+        if layout.is_contiguous()
+            && (layout.start_offset() == 0
+                || (supports_offset && layout.start_offset() <= u32::MAX as usize))
+        {
             src = self;
             src_layout = layout;
         } else {
@@ -8448,12 +9559,9 @@ impl VulkanStorage {
     }
 
     fn run_int_sum_rows(&self, layout: &Layout) -> Result<Self> {
-        if layout.start_offset() > u16::MAX as usize {
-            // The sum_rows kernels read a 16-bit start offset. Materialize the
-            // view into a fresh offset-0 storage; re-running on the same storage
-            // with a zero-offset layout summed the wrong elements.
-            let mut materialized =
-                unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+        if layout.start_offset() > u32::MAX as usize {
+            // Offsets beyond the shader's 32-bit offset field are materialized.
+            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
             return materialized.run_int_sum_rows(&Layout::contiguous(layout.shape()));
         }
@@ -8470,6 +9578,7 @@ impl VulkanStorage {
         let rows = src_dims[1] * src_dims[2] * src_dims[3];
         let (ne0_12mp, ne0_12l) = fastdiv_values(src_dims[1] * src_dims[2]);
         let (ne0_1mp, ne0_1l) = fastdiv_values(src_dims[1]);
+        let src_offset = layout.start_offset() as u32;
         let params = IntSumRowsParams {
             n_cols: src_dims[0],
             ne01: src_dims[1],
@@ -8480,7 +9589,8 @@ impl VulkanStorage {
             nb11: dst_strides[1],
             nb12: dst_strides[2],
             nb13: dst_strides[3],
-            misalign_offsets: (layout.start_offset() as u32) << 16,
+            misalign_offsets: (src_offset & 0xFFFF) << 16,
+            aoffset_ext: src_offset >> 16,
             ne0_12mp,
             ne0_12l,
             ne0_1mp,
@@ -8512,6 +9622,14 @@ impl VulkanStorage {
         let rank = layout.dims().len();
         if rank == 0 {
             return self.try_clone(layout);
+        }
+        if !layout.is_contiguous() || layout.start_offset() != 0 {
+            // This kernel has no start-offset field and indexes rows from
+            // element 0; materialize any offset/strided view first.
+            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+            <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
+            return materialized
+                .run_int_extrema_last_dim(&Layout::contiguous(layout.shape()), mode);
         }
         let kx = *layout.dims().last().unwrap_or(&1);
         let mut dst_dims = layout.dims().to_vec();
@@ -8554,6 +9672,14 @@ impl VulkanStorage {
                 self.device
                     .alloc_uninit(&Shape::from(&[] as &[usize]), DType::U32)?
             });
+        }
+        if !layout.is_contiguous() || layout.start_offset() != 0 {
+            // This kernel has no start-offset field and indexes rows from
+            // element 0; materialize any offset/strided view first.
+            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+            <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
+            return materialized
+                .run_int_argextrema_last_dim(&Layout::contiguous(layout.shape()), mode);
         }
         let kx = *layout.dims().last().unwrap_or(&1);
         let mut dst_dims = layout.dims().to_vec();
@@ -8634,12 +9760,18 @@ impl VulkanStorage {
             let permuted_layout = Layout::contiguous(Shape::from(perm_shape));
             return permuted.run_f64_reduce(op, &permuted_layout, &[rank - 1]);
         }
-        // Last-dim reduction. Materialize contiguously if needed.
+        // Last-dim reduction. Materialize contiguously if needed. Only the
+        // sum kernel carries a start-offset field; extrema/argextrema read
+        // from element 0, so offset views are materialized for those ops.
         let mut materialized_storage;
         let src;
         let src_layout;
         let contiguous_layout;
-        if layout.is_contiguous() && layout.start_offset() == 0 {
+        let supports_offset = matches!(op, ReduceOp::Sum);
+        if layout.is_contiguous()
+            && (layout.start_offset() == 0
+                || (supports_offset && layout.start_offset() <= u32::MAX as usize))
+        {
             src = self;
             src_layout = layout;
         } else {
@@ -8660,12 +9792,9 @@ impl VulkanStorage {
 
     /// F64 last-dim sum reduction using `sum_rows_f64.comp`.
     fn run_f64_sum_rows(&self, layout: &Layout) -> Result<Self> {
-        if layout.start_offset() > u16::MAX as usize {
-            // The sum_rows kernels read a 16-bit start offset. Materialize the
-            // view into a fresh offset-0 storage; re-running on the same storage
-            // with a zero-offset layout summed the wrong elements.
-            let mut materialized =
-                unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+        if layout.start_offset() > u32::MAX as usize {
+            // Offsets beyond the shader's 32-bit offset field are materialized.
+            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
             return materialized.run_f64_sum_rows(&Layout::contiguous(layout.shape()));
         }
@@ -8682,6 +9811,7 @@ impl VulkanStorage {
         let rows = src_dims[1] * src_dims[2] * src_dims[3];
         let (ne0_12mp, ne0_12l) = fastdiv_values(src_dims[1] * src_dims[2]);
         let (ne0_1mp, ne0_1l) = fastdiv_values(src_dims[1]);
+        let src_offset = layout.start_offset() as u32;
         let params = IntSumRowsParams {
             n_cols: src_dims[0],
             ne01: src_dims[1],
@@ -8692,7 +9822,8 @@ impl VulkanStorage {
             nb11: dst_strides[1],
             nb12: dst_strides[2],
             nb13: dst_strides[3],
-            misalign_offsets: (layout.start_offset() as u32) << 16,
+            misalign_offsets: (src_offset & 0xFFFF) << 16,
+            aoffset_ext: src_offset >> 16,
             ne0_12mp,
             ne0_12l,
             ne0_1mp,
@@ -8719,6 +9850,14 @@ impl VulkanStorage {
         let rank = layout.dims().len();
         if rank == 0 {
             return self.try_clone(layout);
+        }
+        if !layout.is_contiguous() || layout.start_offset() != 0 {
+            // This kernel has no start-offset field and indexes rows from
+            // element 0; materialize any offset/strided view first.
+            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), DType::F64)? };
+            <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
+            return materialized
+                .run_f64_extrema_last_dim(&Layout::contiguous(layout.shape()), mode);
         }
         let kx = *layout.dims().last().unwrap_or(&1);
         let mut dst_dims = layout.dims().to_vec();
@@ -8757,6 +9896,14 @@ impl VulkanStorage {
                 self.device
                     .alloc_uninit(&Shape::from(&[] as &[usize]), DType::U32)?
             });
+        }
+        if !layout.is_contiguous() || layout.start_offset() != 0 {
+            // This kernel has no start-offset field and indexes rows from
+            // element 0; materialize any offset/strided view first.
+            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), DType::F64)? };
+            <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
+            return materialized
+                .run_f64_argextrema_last_dim(&Layout::contiguous(layout.shape()), mode);
         }
         let kx = *layout.dims().last().unwrap_or(&1);
         let mut dst_dims = layout.dims().to_vec();
@@ -8842,12 +9989,9 @@ impl VulkanStorage {
         }
     }
     fn run_sum_rows(&self, layout: &Layout) -> Result<Self> {
-        if layout.start_offset() > u16::MAX as usize {
-            // The sum_rows kernels read a 16-bit start offset. Materialize the
-            // view into a fresh offset-0 storage; re-running on the same storage
-            // with a zero-offset layout summed the wrong elements.
-            let mut materialized =
-                unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+        if layout.start_offset() > u32::MAX as usize {
+            // Offsets beyond the shader's 32-bit offset field are materialized.
+            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut materialized, 0, layout)?;
             return materialized.run_sum_rows(&Layout::contiguous(layout.shape()));
         }
@@ -8864,6 +10008,7 @@ impl VulkanStorage {
         let rows = src_dims[1] * src_dims[2] * src_dims[3];
         let (ne0_12mp, ne0_12l) = fastdiv_values(src_dims[1] * src_dims[2]);
         let (ne0_1mp, ne0_1l) = fastdiv_values(src_dims[1]);
+        let src_offset = layout.start_offset() as u32;
         let params = GgmlSumRowsParams {
             n_cols: src_dims[0],
             ne01: src_dims[1],
@@ -8875,7 +10020,8 @@ impl VulkanStorage {
             nb12: dst_strides[2],
             nb13: dst_strides[3],
             weight: 1.0,
-            misalign_offsets: (layout.start_offset() as u32) << 16,
+            misalign_offsets: (src_offset & 0xFFFF) << 16,
+            aoffset_ext: src_offset >> 16,
             ne0_12mp,
             ne0_12l,
             ne0_1mp,
@@ -8918,6 +10064,8 @@ impl VulkanStorage {
             param2: 0.0,
             param3: 0.0,
             param4: 0.0,
+            misalign_offsets: 0,
+            aoffset_ext: 0,
         };
         let bindings = [
             VulkanBinding::Storage(&self.buffer),
@@ -9032,6 +10180,7 @@ impl VulkanStorage {
         asc: bool,
         last_dim: usize,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         if matches!(
             self.dtype,
             DType::F16 | DType::BF16 | DType::U8 | DType::I16 | DType::I32 | DType::F8E4M3
@@ -9077,10 +10226,15 @@ impl VulkanStorage {
         if self.dtype != expected {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan argsort").bt());
         }
-        if !(layout.is_contiguous() && layout.start_offset() == 0) {
-            // The argsort pipelines bind the source storage without an offset.
-            // Sort a materialized copy; the previous path copied into a buffer
-            // the dispatch never bound and sorted the raw storage instead.
+        let max_offset = if matches!(sort_dtype, VulkanArgsortDType::F64) {
+            // f64 sources index u32 words at 2 * element_offset.
+            (u32::MAX / 2) as usize
+        } else {
+            u32::MAX as usize
+        };
+        if !layout.is_contiguous() || layout.start_offset() > max_offset {
+            // Strided views (and offsets beyond the shader field) run on a
+            // materialized copy. Contiguous views pass their start offset.
             let mut materialized_argsort =
                 unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut materialized_argsort, 0, layout)?;
@@ -9130,6 +10284,7 @@ impl VulkanStorage {
             outer_end: 0,
             inner_start: 0,
             inner_end: 0,
+            src_offset: layout.start_offset() as u32,
         };
 
         if use_small {
@@ -9265,18 +10420,20 @@ impl VulkanStorage {
     }
 
     fn run_cumsum_last_dim(&self, layout: &Layout) -> Result<Self> {
-        if self.dtype != DType::F32 {
-            return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan cumsum").bt());
-        }
-        if !(layout.is_contiguous() && layout.start_offset() <= u16::MAX as usize) {
-            // cumsum_f32 takes unit strides and a 16-bit start offset. Run it on
-            // a materialized copy; the previous path copied into a buffer the
-            // dispatch below never bound, so it read the raw storage instead.
+        let spirv_name = match self.dtype {
+            DType::F32 => "cumsum_f32",
+            DType::F16 => "cumsum_f16",
+            DType::BF16 => "cumsum_bf16",
+            _ => return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan cumsum").bt()),
+        };
+        if !(layout.is_contiguous() && layout.start_offset() <= u32::MAX as usize) {
+            // cumsum kernels take unit strides; non-contiguous views run on a
+            // materialized copy. Contiguous views pass their offset through
+            // the 32-bit offset fields.
             let mut materialized_cumsum =
                 unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut materialized_cumsum, 0, layout)?;
-            return materialized_cumsum
-                .run_cumsum_last_dim(&Layout::contiguous(layout.shape()));
+            return materialized_cumsum.run_cumsum_last_dim(&Layout::contiguous(layout.shape()));
         }
         let cumsum_layout = layout;
         let (src_dims, src_strides) = dims4_ggml(cumsum_layout)?;
@@ -9285,6 +10442,7 @@ impl VulkanStorage {
         let dst_strides = contiguous_strides_ggml(src_dims);
         let (ne0_12mp, ne0_12l) = fastdiv_values(src_dims[1] * src_dims[2]);
         let (ne0_1mp, ne0_1l) = fastdiv_values(src_dims[1]);
+        let src_offset = layout.start_offset() as u32;
         let params = GgmlSumRowsParams {
             n_cols: src_dims[0],
             ne01: src_dims[1],
@@ -9296,7 +10454,8 @@ impl VulkanStorage {
             nb12: dst_strides[2],
             nb13: dst_strides[3],
             weight: 1.0,
-            misalign_offsets: (layout.start_offset() as u32) << 16,
+            misalign_offsets: (src_offset & 0xFFFF) << 16,
+            aoffset_ext: src_offset >> 16,
             ne0_12mp,
             ne0_12l,
             ne0_1mp,
@@ -9306,8 +10465,8 @@ impl VulkanStorage {
             VulkanBinding::Storage(&self.buffer),
             VulkanBinding::Storage(&dst.buffer),
         ];
-        let spirv = candle_vulkan_kernels::spirv("cumsum_f32")
-            .ok_or_else(|| Error::Msg("vulkan shader cumsum_f32 not generated".into()).bt())?;
+        let spirv = candle_vulkan_kernels::spirv(spirv_name)
+            .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
         self.device.run_compute_specialized(
             spirv,
             &bindings,
@@ -9319,6 +10478,7 @@ impl VulkanStorage {
     }
 
     pub fn softmax_last_dim(&self, layout: &Layout) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         self.softmax_last_dim_scaled(layout, 1.0)
     }
 
@@ -9329,9 +10489,10 @@ impl VulkanStorage {
     /// separate affine + softmax passes while saving a full read+write of the
     /// score tensor.
     pub fn softmax_last_dim_scaled(&self, layout: &Layout, scale: f32) -> Result<Self> {
-        if !layout.is_contiguous() || layout.start_offset() != 0 {
-            // The softmax kernels index the source storage linearly from
-            // element 0, so strided or offset views are materialized first.
+        let _ops = self.device.lock_ops();
+        if !layout.is_contiguous() || layout.start_offset() > u32::MAX as usize {
+            // Strided views (and offsets beyond the shader field) are
+            // materialized first. Contiguous views pass their start offset.
             let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             self.copy_strided_src(&mut materialized, 0, layout)?;
             let contiguous_layout = Layout::contiguous(layout.shape().clone());
@@ -9344,7 +10505,21 @@ impl VulkanStorage {
         let (dims, _) = dims4_ggml(layout)?;
         let count = layout.shape().elem_count();
         let rows = count / layout.dims()[rank - 1];
-        if self.dtype == DType::BF16 && vulkan_spirv_available("soft_max_bf16") {
+        let src_offset = layout.start_offset() as u32;
+        let native_softmax_name = match self.dtype {
+            DType::BF16 if vulkan_spirv_available("soft_max_bf16") => Some("soft_max_bf16"),
+            DType::F16
+                if dims[0] <= 1088 && vulkan_spirv_available("soft_max_f16_shared_small") =>
+            {
+                Some("soft_max_f16_shared_small")
+            }
+            DType::F16 if dims[0] <= 3072 && vulkan_spirv_available("soft_max_f16_shared") => {
+                Some("soft_max_f16_shared")
+            }
+            DType::F16 if vulkan_spirv_available("soft_max_f16") => Some("soft_max_f16"),
+            _ => None,
+        };
+        if let Some(spirv_name) = native_softmax_name {
             let params = GgmlSoftmaxParams {
                 kx: dims[0],
                 ky: 0,
@@ -9363,15 +10538,20 @@ impl VulkanStorage {
                 n_head_log2: 0,
                 nrows_x: rows.try_into()?,
                 has_sinks: 0,
+                src_offset,
             };
+            // Out-of-place: the softmax kernel is read-only on bindings 0..=2
+            // and writes binding 3, so the destination must be a fresh buffer.
+            // Binding the input here would overwrite the caller's tensor.
+            let dst = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             let bindings = [
                 VulkanBinding::Storage(&self.buffer),
                 VulkanBinding::Storage(&self.buffer),
                 VulkanBinding::Storage(&self.buffer),
-                VulkanBinding::Storage(&self.buffer),
+                VulkanBinding::Storage(&dst.buffer),
             ];
-            let spirv = candle_vulkan_kernels::spirv("soft_max_bf16").ok_or_else(|| {
-                Error::Msg("vulkan shader soft_max_bf16 not generated".into()).bt()
+            let spirv = candle_vulkan_kernels::spirv(spirv_name).ok_or_else(|| {
+                Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt()
             })?;
             self.device.run_compute_specialized(
                 spirv,
@@ -9380,12 +10560,7 @@ impl VulkanStorage {
                 (rows.try_into()?, 1, 1),
                 Some(&[(0, self.device.inner.subgroup_size)]),
             )?;
-            return Ok(VulkanStorage {
-                buffer: self.buffer.clone(),
-                device: self.device.clone(),
-                count,
-                dtype: self.dtype,
-            });
+            return Ok(dst);
         }
         if matches!(self.dtype, DType::F16 | DType::BF16) {
             let src_f32 = self.to_dtype(layout, DType::F32)?;
@@ -9416,6 +10591,7 @@ impl VulkanStorage {
             n_head_log2: 0,
             nrows_x: rows.try_into()?,
             has_sinks: 0,
+            src_offset,
         };
         let bindings = [
             VulkanBinding::Storage(&self.buffer),
@@ -9458,6 +10634,8 @@ impl VulkanStorage {
         freq_base: f32,
         mode: u32,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(pos, "ggml_rope")?;
         if self.dtype != DType::F32 && self.dtype != DType::F16 && self.dtype != DType::BF16 {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan rope").bt());
         }
@@ -9480,21 +10658,29 @@ impl VulkanStorage {
                 return out_f32.to_dtype(&contiguous, self.dtype);
             }
         };
+        // The rope kernels index the source from element 0 (no offset push
+        // constant), so strided or offset views are materialized first.
+        if !layout.is_contiguous() || layout.start_offset() != 0 {
+            let mut materialized = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+            self.copy_strided_src(&mut materialized, 0, layout)?;
+            let contiguous_layout = Layout::contiguous(layout.shape().clone());
+            return materialized.ggml_rope(
+                &contiguous_layout,
+                pos,
+                pos_layout,
+                n_dims,
+                freq_base,
+                mode,
+            );
+        }
         let (dims, strides) = dims4_ggml(layout)?;
         let count = layout.shape().elem_count();
         let rows = count / layout.dims().last().copied().unwrap_or(1).max(1);
         let rows_u32: u32 = rows.try_into()?;
-        let in_place = layout.is_contiguous() && layout.start_offset() == 0;
-        let dst = if in_place {
-            VulkanStorage {
-                buffer: self.buffer.clone(),
-                device: self.device.clone(),
-                count,
-                dtype: self.dtype,
-            }
-        } else {
-            unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? }
-        };
+        // Always out-of-place: candle ops never mutate their inputs, and even a
+        // contiguous offset-0 tensor may be a view whose buffer is shared with
+        // other tensors (fused qkv, residual, caller reuse).
+        let dst = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
         let dst_strides = contiguous_strides_ggml(dims);
         let theta_scale = freq_base.powf(-2.0 / n_dims as f32);
         let params = VulkanRopeParams {
@@ -9550,6 +10736,8 @@ impl VulkanStorage {
         alpha_layout: &Layout,
         eps: f32,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(alpha, "rms_norm")?;
         // Rank>4 inputs (video latents [B,C,T,H,W] reach this fused kernel
         // through candle-nn RmsNorm on contiguous tensors): the ggml kernel is
         // rank-4, but the norm spans the last dim, so a contiguous flat view
@@ -9568,19 +10756,28 @@ impl VulkanStorage {
             let flat = Layout::contiguous(Shape::from(vec![rows, hidden]));
             return src.rms_norm(&flat, alpha, alpha_layout, eps);
         }
-        // CUDA parity: mixed dtypes and emulated F16 use a GPU-resident F32 hub.
-        if self.dtype == DType::BF16
-            && alpha.dtype == DType::BF16
-            && vulkan_spirv_available("rms_norm_bf16")
+        // CUDA parity: mixed dtypes and emulated F16/BF16 use a GPU-resident F32 hub.
+        let native_rms_eligible = alpha.dtype == self.dtype
             && layout.is_contiguous()
-            && layout.start_offset() == 0
+            && layout.start_offset() <= u32::MAX as usize
             && alpha_layout.is_contiguous()
-            && alpha_layout.start_offset() == 0
-        {
+            && alpha_layout.start_offset() <= u32::MAX as usize;
+        let native_rms_name = if native_rms_eligible {
+            match self.dtype {
+                DType::BF16 if vulkan_spirv_available("rms_norm_bf16") => Some("rms_norm_bf16"),
+                DType::F16 if vulkan_spirv_available("rms_norm_f16") => Some("rms_norm_f16"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(spirv_name) = native_rms_name {
             let (src_dims, src_strides) = dims4_ggml(layout)?;
             let (alpha_dims, alpha_strides) = dims4_ggml(alpha_layout)?;
             let count = layout.shape().elem_count();
             let dst_strides = contiguous_strides_ggml(src_dims);
+            let (misalign_offsets, aoffset_ext, boffset_ext, doffset_ext) =
+                split_binary_offsets(layout.start_offset(), alpha_layout.start_offset(), 0)?;
             let params = GgmlBinaryParams {
                 ne: count.try_into()?,
                 ne00: src_dims[0],
@@ -9607,18 +10804,24 @@ impl VulkanStorage {
                 nb21: dst_strides[1],
                 nb22: dst_strides[2],
                 nb23: dst_strides[3],
-                misalign_offsets: 0,
+                misalign_offsets,
+                aoffset_ext,
+                boffset_ext,
+                doffset_ext,
                 param1: eps,
                 param2: 0.0,
                 param3: 0,
             };
+            // Out-of-place: binding 2 is the destination, so allocate a fresh
+            // buffer instead of aliasing the input.
+            let dst = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
             let bindings = [
                 VulkanBinding::Storage(&self.buffer),
                 VulkanBinding::Storage(&alpha.buffer),
-                VulkanBinding::Storage(&self.buffer),
+                VulkanBinding::Storage(&dst.buffer),
             ];
-            let spirv = candle_vulkan_kernels::spirv("rms_norm_bf16").ok_or_else(|| {
-                Error::Msg("vulkan shader rms_norm_bf16 not generated".into()).bt()
+            let spirv = candle_vulkan_kernels::spirv(spirv_name).ok_or_else(|| {
+                Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt()
             })?;
             let rows = count / layout.dims()[layout.dims().len() - 1];
             self.device.run_compute_specialized(
@@ -9628,12 +10831,7 @@ impl VulkanStorage {
                 (rows.try_into()?, 1, 1),
                 Some(&[(1, 1)]),
             )?;
-            return Ok(VulkanStorage {
-                buffer: self.buffer.clone(),
-                device: self.device.clone(),
-                count,
-                dtype: self.dtype,
-            });
+            return Ok(dst);
         }
         if self.dtype != alpha.dtype
             || matches!(self.dtype, DType::F16)
@@ -9653,9 +10851,9 @@ impl VulkanStorage {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan rms_norm").bt());
         }
         if !layout.is_contiguous()
-            || layout.start_offset() != 0
             || !alpha_layout.is_contiguous()
-            || alpha_layout.start_offset() != 0
+            || layout.start_offset() > u32::MAX as usize
+            || alpha_layout.start_offset() > u32::MAX as usize
         {
             let src_shape = layout.shape().clone();
             let alpha_shape = alpha_layout.shape().clone();
@@ -9672,6 +10870,8 @@ impl VulkanStorage {
         let count = layout.shape().elem_count();
         let dst = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
         let dst_strides = contiguous_strides_ggml(src_dims);
+        let (misalign_offsets, aoffset_ext, boffset_ext, doffset_ext) =
+            split_binary_offsets(layout.start_offset(), alpha_layout.start_offset(), 0)?;
         let params = GgmlBinaryParams {
             ne: count.try_into()?,
             ne00: src_dims[0],
@@ -9698,7 +10898,10 @@ impl VulkanStorage {
             nb21: dst_strides[1],
             nb22: dst_strides[2],
             nb23: dst_strides[3],
-            misalign_offsets: 0,
+            misalign_offsets,
+            aoffset_ext,
+            boffset_ext,
+            doffset_ext,
             param1: eps,
             param2: 0.0,
             param3: 0,
@@ -9730,6 +10933,9 @@ impl VulkanStorage {
         beta_layout: &Layout,
         eps: f32,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(alpha, "layer_norm")?;
+        self.check_same_device(beta, "layer_norm")?;
         // Rank>4 inputs: same flat [rows, hidden] collapse as `rms_norm` —
         // the norm spans the last dim and element order is preserved.
         if layout.dims().len() > 4 {
@@ -9746,7 +10952,10 @@ impl VulkanStorage {
             let flat = Layout::contiguous(Shape::from(vec![rows, hidden]));
             return src.layer_norm(&flat, alpha, alpha_layout, beta, beta_layout, eps);
         }
-        if self.dtype != DType::F32 || alpha.dtype != DType::F32 || beta.dtype != DType::F32 {
+        if self.dtype != alpha.dtype
+            || self.dtype != beta.dtype
+            || !matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16)
+        {
             let out_dtype = self.dtype;
             let src_f32 = self.to_dtype(layout, DType::F32)?;
             let alpha_f32 = alpha.to_dtype(alpha_layout, DType::F32)?;
@@ -9817,8 +11026,14 @@ impl VulkanStorage {
             VulkanBinding::Storage(&beta.buffer),
             VulkanBinding::Storage(&dst.buffer),
         ];
-        let spirv = candle_vulkan_kernels::spirv("layernorm")
-            .ok_or_else(|| Error::Msg("vulkan shader layernorm not generated".into()).bt())?;
+        let spirv_name = match self.dtype {
+            DType::F32 => "layernorm",
+            DType::F16 => "layernorm_f16",
+            DType::BF16 => "layernorm_bf16",
+            _ => unreachable!(),
+        };
+        let spirv = candle_vulkan_kernels::spirv(spirv_name)
+            .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
         let rows = count / dims[0] as usize;
         self.device
             .run_compute(spirv, &bindings, Some(any_as_bytes(&pc)), rows.try_into()?)?;
@@ -9836,6 +11051,9 @@ impl VulkanStorage {
         scale: f32,
         causal: bool,
     ) -> Result<VulkanStorage> {
+        let _ops = q.device.lock_ops();
+        q.check_same_device(k, "flash_attn")?;
+        q.check_same_device(v, "flash_attn")?;
         Self::flash_attn_ext(
             q, q_layout, k, k_layout, v, v_layout, None, None, None, None, scale, causal,
         )
@@ -9856,24 +11074,31 @@ impl VulkanStorage {
         scale: f32,
         causal: bool,
     ) -> Result<VulkanStorage> {
+        let _ops = q.device.lock_ops();
+        q.check_same_device(k, "flash_attn_ext")?;
+        q.check_same_device(v, "flash_attn_ext")?;
+        if let Some(alibi) = alibi_slopes {
+            q.check_same_device(alibi, "flash_attn_ext")?;
+        }
         use crate::DType;
 
-        // Decide compute dtype: F16 when inputs are BF16/F16 (halves VRAM,
-        // matches CUDA flash-attn tensor-core path), F32 when inputs are F32.
-        let use_f16 = matches!(q.dtype, DType::BF16 | DType::F16);
-        let compute_dtype = if use_f16 { DType::F16 } else { DType::F32 };
+        // Native compute dtype: F16 / BF16 / F32 inputs dispatch a matching
+        // kernel so no lossy conversion or extra copy is needed. BF16 used to
+        // be converted to F16, which overflowed values > 65504 and flushed
+        // values < 6e-5. Any other input dtype falls back to the F32 kernel.
+        let compute_dtype = match q.dtype {
+            DType::F16 => DType::F16,
+            DType::BF16 => DType::BF16,
+            _ => DType::F32,
+        };
 
         let ensure_contiguous =
             |src: &VulkanStorage, l: &Layout| -> Result<(VulkanStorage, Layout)> {
                 let storage = if src.dtype == compute_dtype {
-                    if !l.is_contiguous() || l.start_offset() != 0 {
-                        let shape_ref = l.shape();
-                        let mut tmp = unsafe { src.device.alloc_uninit(shape_ref, compute_dtype)? };
-                        src.copy_strided_src(&mut tmp, 0, l)?;
-                        tmp
-                    } else {
-                        src.try_clone(l)?
-                    }
+                    // Read-only inputs: share the buffer for contiguous
+                    // offset-0 views instead of cloning Q/K/V (and the whole
+                    // KV cache) on every call.
+                    src.materialize_contiguous_readonly(l)?.0
                 } else {
                     src.to_dtype(l, compute_dtype)?
                 };
@@ -9952,10 +11177,10 @@ impl VulkanStorage {
             VulkanBinding::Storage(&alibi_ref.buffer),
         ];
 
-        let shader_name = if use_f16 {
-            "flash_attn_f16"
-        } else {
-            "flash_attn"
+        let shader_name = match compute_dtype {
+            DType::F16 => "flash_attn_f16",
+            DType::BF16 => "flash_attn_bf16",
+            _ => "flash_attn",
         };
         let spirv = candle_vulkan_kernels::spirv(shader_name)
             .ok_or_else(|| Error::Msg(format!("vulkan shader {shader_name} not generated")).bt())?;
@@ -10010,6 +11235,11 @@ impl VulkanStorage {
         softmax_scale: f32,
         causal: bool,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(k, "flash_attn_varlen")?;
+        self.check_same_device(v, "flash_attn_varlen")?;
+        self.check_same_device(cu_seqlens_q, "flash_attn_varlen")?;
+        self.check_same_device(cu_seqlens_k, "flash_attn_varlen")?;
         use crate::DType;
 
         if !matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16) {
@@ -10022,9 +11252,9 @@ impl VulkanStorage {
             .bt());
         }
 
-        let (q, q_l) = self.materialize_contiguous(layout)?;
-        let (k, k_l) = k.materialize_contiguous(k_l)?;
-        let (v, v_l) = v.materialize_contiguous(v_l)?;
+        let (q, q_l) = self.materialize_contiguous_readonly(layout)?;
+        let (k, k_l) = k.materialize_contiguous_readonly(k_l)?;
+        let (v, v_l) = v.materialize_contiguous_readonly(v_l)?;
 
         let dims_q = q_l.dims();
         let dims_k = k_l.dims();
@@ -10078,35 +11308,12 @@ impl VulkanStorage {
         }
         let batch = batch_q;
 
-        // F16/BF16 route through the F32 hub (GPU-resident conversion, exact
-        // for f16/bf16 inputs): compute in f32 like the CUDA kernel's f32
-        // accumulation, convert the result back to the input dtype.
-        if self.dtype != DType::F32 {
-            let q_f32 = q.to_dtype(&q_l, DType::F32)?;
-            let k_f32 = k.to_dtype(&k_l, DType::F32)?;
-            let v_f32 = v.to_dtype(&v_l, DType::F32)?;
-            let out = q_f32.flash_attn_varlen(
-                &q_l,
-                &k_f32,
-                &k_l,
-                &v_f32,
-                &v_l,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                max_seqlen_q,
-                max_seqlen_k,
-                softmax_scale,
-                causal,
-            )?;
-
-            let out_l = Layout::contiguous(Shape::from_dims(&[total_q, h_q, head_dim_v]));
-            return out.to_dtype(&out_l, self.dtype);
-        }
-
         let cu_q_shape = Shape::from_dims(&[cu_seqlens_q.count]);
         let cu_k_shape = Shape::from_dims(&[cu_seqlens_k.count]);
-        let (cu_q, _) = cu_seqlens_q.materialize_contiguous(&Layout::contiguous(cu_q_shape))?;
-        let (cu_k, _) = cu_seqlens_k.materialize_contiguous(&Layout::contiguous(cu_k_shape))?;
+        let (cu_q, _) =
+            cu_seqlens_q.materialize_contiguous_readonly(&Layout::contiguous(cu_q_shape))?;
+        let (cu_k, _) =
+            cu_seqlens_k.materialize_contiguous_readonly(&Layout::contiguous(cu_k_shape))?;
 
         let out_shape = Shape::from_dims(&[total_q, h_q, head_dim_v]);
         let dst = unsafe { self.device.alloc_uninit(&out_shape, self.dtype)? };
@@ -10160,14 +11367,17 @@ impl VulkanStorage {
         let spirv = candle_vulkan_kernels::spirv(shader_name)
             .ok_or_else(|| Error::Msg(format!("vulkan shader {shader_name} not generated")).bt())?;
 
-        // One thread per (q_row, q_head): x -> q_row, y -> q_head.
+        // One thread per (q_row, q_head, head_dim_v tile): x -> q_row,
+        // y -> q_head, z -> output-dim tile (must match TILE in the shader).
+        const V_TILE: u32 = 64;
         let workgroup_size = 256u32;
         let num_workgroups_x = (total_q as u32).div_ceil(workgroup_size);
+        let num_tiles = (head_dim_v as u32).div_ceil(V_TILE).max(1);
         q.device.run_compute_3d(
             spirv,
             &bindings,
             Some(any_as_bytes(&params)),
-            (num_workgroups_x, h_q as u32, 1),
+            (num_workgroups_x, h_q as u32, num_tiles),
         )?;
 
         Ok(dst)
@@ -10203,6 +11413,12 @@ impl VulkanStorage {
         softmax_scale: f32,
         causal: bool,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(k, "flash_attn_paged")?;
+        self.check_same_device(v, "flash_attn_paged")?;
+        self.check_same_device(cu_seqlens_q, "flash_attn_paged")?;
+        self.check_same_device(cu_seqlens_k, "flash_attn_paged")?;
+        self.check_same_device(block_table, "flash_attn_paged")?;
         use crate::DType;
 
         if !matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16) {
@@ -10215,9 +11431,9 @@ impl VulkanStorage {
             .bt());
         }
 
-        let (q, q_l) = self.materialize_contiguous(layout)?;
-        let (k, k_l) = k.materialize_contiguous(k_l)?;
-        let (v, v_l) = v.materialize_contiguous(v_l)?;
+        let (q, q_l) = self.materialize_contiguous_readonly(layout)?;
+        let (k, k_l) = k.materialize_contiguous_readonly(k_l)?;
+        let (v, v_l) = v.materialize_contiguous_readonly(v_l)?;
 
         let dims_q = q_l.dims();
         let dims_k = k_l.dims();
@@ -10304,39 +11520,13 @@ impl VulkanStorage {
         }
         let max_blocks_per_seq = bt_dims[1];
 
-        // F16/BF16 route through the F32 hub (GPU-resident conversion, exact
-        // for f16/bf16 inputs): compute in f32 like the CUDA kernel's f32
-        // accumulation, convert the result back to the input dtype.
-        if self.dtype != DType::F32 {
-            let q_f32 = q.to_dtype(&q_l, DType::F32)?;
-            let k_f32 = k.to_dtype(&k_l, DType::F32)?;
-            let v_f32 = v.to_dtype(&v_l, DType::F32)?;
-            let out = q_f32.flash_attn_paged(
-                &q_l,
-                &k_f32,
-                &k_l,
-                &v_f32,
-                &v_l,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                block_table,
-                block_table_l,
-                page_block_size,
-                max_seqlen_q,
-                max_seqlen_k,
-                softmax_scale,
-                causal,
-            )?;
-
-            let out_l = Layout::contiguous(Shape::from_dims(&[total_q, h_q, head_dim_v]));
-            return out.to_dtype(&out_l, self.dtype);
-        }
-
         let cu_q_shape = Shape::from_dims(&[cu_seqlens_q.count]);
         let cu_k_shape = Shape::from_dims(&[cu_seqlens_k.count]);
-        let (cu_q, _) = cu_seqlens_q.materialize_contiguous(&Layout::contiguous(cu_q_shape))?;
-        let (cu_k, _) = cu_seqlens_k.materialize_contiguous(&Layout::contiguous(cu_k_shape))?;
-        let (block_table, _) = block_table.materialize_contiguous(block_table_l)?;
+        let (cu_q, _) =
+            cu_seqlens_q.materialize_contiguous_readonly(&Layout::contiguous(cu_q_shape))?;
+        let (cu_k, _) =
+            cu_seqlens_k.materialize_contiguous_readonly(&Layout::contiguous(cu_k_shape))?;
+        let (block_table, _) = block_table.materialize_contiguous_readonly(block_table_l)?;
 
         let out_shape = Shape::from_dims(&[total_q, h_q, head_dim_v]);
         let dst = unsafe { self.device.alloc_uninit(&out_shape, self.dtype)? };
@@ -10386,24 +11576,33 @@ impl VulkanStorage {
             VulkanBinding::Storage(&dst.buffer),
         ];
 
-        let shader_name = "flash_attn_paged";
+        let shader_name = match self.dtype {
+            DType::F32 => "flash_attn_paged",
+            DType::F16 => "flash_attn_paged_f16",
+            DType::BF16 => "flash_attn_paged_bf16",
+            _ => unreachable!("dtype checked above"),
+        };
         let spirv = candle_vulkan_kernels::spirv(shader_name)
             .ok_or_else(|| Error::Msg(format!("vulkan shader {shader_name} not generated")).bt())?;
 
-        // One thread per (q_row, q_head): x -> q_row, y -> q_head.
+        // One thread per (q_row, q_head, head_dim_v tile): x -> q_row,
+        // y -> q_head, z -> output-dim tile (must match TILE in the shader).
+        const V_TILE: u32 = 64;
         let workgroup_size = 256u32;
         let num_workgroups_x = (total_q as u32).div_ceil(workgroup_size);
+        let num_tiles = (head_dim_v as u32).div_ceil(V_TILE).max(1);
         q.device.run_compute_3d(
             spirv,
             &bindings,
             Some(any_as_bytes(&params)),
-            (num_workgroups_x, h_q as u32, 1),
+            (num_workgroups_x, h_q as u32, num_tiles),
         )?;
 
         Ok(dst)
     }
 
     pub fn sigmoid(&self, layout: &Layout) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         if self.dtype != DType::F32 && self.dtype != DType::F16 && self.dtype != DType::BF16 {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan sigmoid").bt());
         }
@@ -10432,8 +11631,45 @@ impl VulkanStorage {
         Ok((compact, Layout::contiguous(layout.shape())))
     }
 
+    /// Share the underlying buffer `Arc` for a read-only operand (no device
+    /// copy) with `count` elements.
+    fn share_buffer(&self, count: usize) -> Self {
+        Self {
+            buffer: Arc::clone(&self.buffer),
+            device: self.device.clone(),
+            count,
+            dtype: self.dtype,
+        }
+    }
+
+    /// Read-only variant of `materialize_contiguous`: when the source is
+    /// already contiguous at offset 0, share the existing buffer Arc instead of
+    /// copying the whole tensor. Large read-only sources (embedding tables for
+    /// `index_select` / `gather`) previously cloned their full buffer per call.
+    fn materialize_contiguous_readonly(&self, layout: &Layout) -> Result<(Self, Layout)> {
+        if layout.is_contiguous() && layout.start_offset() == 0 {
+            return Ok((
+                self.share_buffer(layout.shape().elem_count()),
+                layout.clone(),
+            ));
+        }
+        self.materialize_contiguous(layout)
+    }
+
+    /// Source materialization for in-place scatter ops: share a contiguous
+    /// offset-0 source buffer instead of copying it, unless source and
+    /// destination reference the same buffer (the scatter mutates its own
+    /// input, so an independent copy is required).
+    fn materialize_scatter_src(&self, dst: &Self, layout: &Layout) -> Result<(Self, Layout)> {
+        if Arc::ptr_eq(&self.buffer, &dst.buffer) {
+            self.materialize_contiguous(layout)
+        } else {
+            self.materialize_contiguous_readonly(layout)
+        }
+    }
+
     fn normalize_index_ids(&self, ids_l: &Layout) -> Result<(Self, Layout)> {
-        let (ids, ids_l) = self.materialize_contiguous(ids_l)?;
+        let (ids, ids_l) = self.materialize_contiguous_readonly(ids_l)?;
         let normalized = match ids.dtype {
             DType::U32 => ids,
             DType::U8 | DType::I64 => ids.to_dtype(&ids_l, DType::U32)?,
@@ -10449,7 +11685,7 @@ impl VulkanStorage {
         ids_l: &Layout,
         dim: usize,
     ) -> Result<Self> {
-        let (src, src_l) = self.materialize_contiguous(src_l)?;
+        let (src, src_l) = self.materialize_contiguous_readonly(src_l)?;
         let (ids, ids_l) = ids.normalize_index_ids(ids_l)?;
         if !matches!(
             src.dtype,
@@ -10462,18 +11698,6 @@ impl VulkanStorage {
                 | DType::F64
         ) {
             return Err(Error::UnsupportedDTypeForOp(src.dtype, "vulkan index_select").bt());
-        }
-        if src.dtype == DType::F16 {
-            // CUDA parity: keep this on the GPU via a F32 hub, but preserve the
-            // requested output dtype (F16).
-            let src_f32 = src.to_dtype(&src_l, DType::F32)?;
-            let src_f32_l = Layout::contiguous(src_l.shape().clone());
-            let out_f32 = src_f32.run_index_select_f32(&ids, &src_f32_l, &ids_l, dim)?;
-            // For multi-dim ids, flatten to 1D count for the dispatch
-            let ids_total: usize = ids_l.dims().iter().product();
-            let mut dst_dims = src_l.dims().to_vec();
-            dst_dims[dim] = ids_total;
-            return out_f32.to_dtype(&Layout::contiguous(Shape::from(dst_dims)), DType::F16);
         }
         // Flatten multi-dim ids to 1D: copy to contiguous then use flat count
         let (ids_flat_buf, ids_flat_l) = if ids_l.dims().len() == 1 {
@@ -10494,6 +11718,8 @@ impl VulkanStorage {
         dst_dims[dim] = ids_len;
         let dst_shape = Shape::from(dst_dims);
         let dst = unsafe { src.device.alloc_uninit(&dst_shape, src.dtype)? };
+        let (misalign_offsets, aoffset_ext, boffset_ext, doffset_ext) =
+            split_binary_offsets(src_l.start_offset(), ids_l.start_offset(), 0)?;
         let params = GgmlBinaryParams {
             ne: (left_size * ids_len * right_size).try_into()?,
             ne00: right_size.try_into()?,
@@ -10520,8 +11746,10 @@ impl VulkanStorage {
             nb21: right_size.try_into()?,
             nb22: (ids_len * right_size).try_into()?,
             nb23: (left_size * ids_len * right_size).try_into()?,
-            misalign_offsets: ((src_l.start_offset() as u32) << 16)
-                | ((ids_l.start_offset() as u32) << 8),
+            misalign_offsets,
+            aoffset_ext,
+            boffset_ext,
+            doffset_ext,
             param1: 0.0,
             param2: 0.0,
             param3: 0,
@@ -10533,7 +11761,10 @@ impl VulkanStorage {
         ];
         let spirv_name = match src.dtype {
             DType::F32 => "get_rows_f32_f32",
-            DType::BF16 => "get_rows_bf16_raw",
+            // F16 reuses the raw 16-bit row-copy kernel (same uint16_t storage
+            // layout as BF16): bit-exact gather with no F16 arithmetic and no
+            // whole-source F32 conversion.
+            DType::F16 | DType::BF16 => "get_rows_bf16_raw",
             DType::U8 => "get_rows_u8",
             DType::U32 => "get_rows_i32",
             DType::I64 => "get_rows_i64",
@@ -10560,7 +11791,7 @@ impl VulkanStorage {
     }
 
     fn run_gather_last_dim_f32(&self, ids: &Self, src_l: &Layout, ids_l: &Layout) -> Result<Self> {
-        let (src, src_l) = self.materialize_contiguous(src_l)?;
+        let (src, src_l) = self.materialize_contiguous_readonly(src_l)?;
         let (ids, ids_l) = ids.normalize_index_ids(ids_l)?;
         if !matches!(
             src.dtype,
@@ -10596,6 +11827,8 @@ impl VulkanStorage {
         let src_dim = src_l.dims()[rank - 1];
         let dst_shape = ids_l.shape().clone();
         let dst = unsafe { src.device.alloc_uninit(&dst_shape, src.dtype)? };
+        let (misalign_offsets, aoffset_ext, boffset_ext, doffset_ext) =
+            split_binary_offsets(src_l.start_offset(), ids_l.start_offset(), 0)?;
         let params = GgmlBinaryParams {
             ne: (left_size * ids_dim).try_into()?,
             ne00: 1,
@@ -10622,8 +11855,10 @@ impl VulkanStorage {
             nb21: 1,
             nb22: ids_dim.try_into()?,
             nb23: (left_size * ids_dim).try_into()?,
-            misalign_offsets: ((src_l.start_offset() as u32) << 16)
-                | ((ids_l.start_offset() as u32) << 8),
+            misalign_offsets,
+            aoffset_ext,
+            boffset_ext,
+            doffset_ext,
             param1: 0.0,
             param2: 0.0,
             param3: 0,
@@ -10635,8 +11870,9 @@ impl VulkanStorage {
         ];
         let spirv_name = match src.dtype {
             DType::F32 => "get_rows_f32_f32",
-            DType::F16 => "get_rows_f16",
-            DType::BF16 => "get_rows_bf16_raw",
+            // F16 uses the raw 16-bit row-copy kernel (same uint16_t storage
+            // layout as BF16): bit-exact gather, no F16 arithmetic.
+            DType::F16 | DType::BF16 => "get_rows_bf16_raw",
             DType::U8 => "get_rows_u8",
             DType::U32 => "get_rows_i32",
             DType::I64 => "get_rows_i64",
@@ -10674,13 +11910,26 @@ impl VulkanStorage {
         src_l: &Layout,
     ) -> Result<()> {
         let (ids, ids_l) = ids.normalize_index_ids(ids_l)?;
-        let (src, src_l) = src.materialize_contiguous(src_l)?;
+        let (src, src_l) = src.materialize_scatter_src(self, src_l)?;
+        // normalize_index_ids shares the ids buffer Arc for contiguous offset-0
+        // U32 ids. If ids alias the in-place destination (e.g. scatter_set on a
+        // U32 tensor using a view of itself as ids), copy ids so the kernel
+        // does not read the memory it concurrently overwrites. `src` is shared
+        // only when it does not alias the destination (see
+        // materialize_scatter_src).
+        let ids = if Arc::ptr_eq(&ids.buffer, &self.buffer) {
+            let mut copy = unsafe { self.device.alloc_uninit(ids_l.shape(), ids.dtype)? };
+            ids.copy_strided_src(&mut copy, 0, &ids_l)?;
+            copy
+        } else {
+            ids
+        };
         if !dst_l.is_contiguous() || dst_l.start_offset() != 0 {
             let mut compact = unsafe { self.device.alloc_uninit(dst_l.shape(), self.dtype)? };
             self.copy_strided_src(&mut compact, 0, dst_l)?;
             let dst_cl = Layout::contiguous(dst_l.shape());
             compact.run_scatter_set_last_dim_f32(&dst_cl, &ids, &ids_l, &src, &src_l)?;
-            compact.copy_strided_src(self, dst_l.start_offset(), dst_l)?;
+            compact.copy_strided_src(self, dst_l.start_offset(), &dst_cl)?;
             return Ok(());
         }
         if !matches!(
@@ -10697,10 +11946,13 @@ impl VulkanStorage {
         {
             return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan scatter_set").bt());
         }
-        if matches!(
-            self.dtype,
-            DType::F16 | DType::BF16 | DType::U8 | DType::I64 | DType::F64
-        ) {
+        let rank = dst_l.dims().len();
+        if rank == 0 {
+            return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan scatter_set rank-0").bt());
+        }
+        // U8/I64/F64 have no native set_rows kernel yet; keep the F32 hub.
+        // F16/BF16 use the native set_rows_{f16,bf16}_i32 kernels below.
+        if matches!(self.dtype, DType::U8 | DType::I64 | DType::F64) {
             let mut dst_f32 = self.to_dtype(dst_l, DType::F32)?;
             let src_f32 = src.to_dtype(&src_l, DType::F32)?;
             let dst_f32_layout = Layout::contiguous(dst_l.shape().clone());
@@ -10715,10 +11967,6 @@ impl VulkanStorage {
             *self = dst_f32.to_dtype(&dst_f32_layout, self.dtype)?;
             return Ok(());
         }
-        let rank = dst_l.dims().len();
-        if rank == 0 {
-            return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan scatter_set rank-0").bt());
-        }
         // For matching-rank ids/src, use normal path
         let ids_dim = if ids_l.dims().len() == rank {
             ids_l.dims()[rank - 1]
@@ -10731,6 +11979,26 @@ impl VulkanStorage {
             1
         };
         let dst_dim = dst_l.dims()[rank - 1];
+        // Native set_rows variants: F16/BF16 destinations read an F32 source
+        // and write the native 16-bit destination, so only the (typically
+        // small) source is converted and the whole destination stays in its
+        // native dtype. The F16/BF16 -> F32 conversion is exact.
+        let converted_src = if matches!(self.dtype, DType::F16 | DType::BF16) {
+            Some(src.to_dtype(&src_l, DType::F32)?)
+        } else {
+            None
+        };
+        let native_src = converted_src.as_ref().unwrap_or(&src);
+        let native_src_offset = if converted_src.is_some() {
+            0
+        } else {
+            src_l.start_offset()
+        };
+        let (misalign_offsets, aoffset_ext, boffset_ext, doffset_ext) = split_binary_offsets(
+            native_src_offset,
+            ids_l.start_offset(),
+            dst_l.start_offset(),
+        )?;
         let params = GgmlBinaryParams {
             ne: (left_size * ids_dim).try_into()?,
             ne00: 1,
@@ -10757,21 +12025,25 @@ impl VulkanStorage {
             nb21: 1,
             nb22: dst_dim.try_into()?,
             nb23: (dst_dim * left_size).try_into()?,
-            misalign_offsets: ((src_l.start_offset() as u32) << 16)
-                | ((ids_l.start_offset() as u32) << 8)
-                | dst_l.start_offset() as u32,
+            misalign_offsets,
+            aoffset_ext,
+            boffset_ext,
+            doffset_ext,
             param1: 0.0,
             param2: 0.0,
             param3: 0,
         };
         let bindings = [
-            VulkanBinding::Storage(&src.buffer),
+            VulkanBinding::Storage(&native_src.buffer),
             VulkanBinding::Storage(&ids.buffer),
             VulkanBinding::Storage(&self.buffer),
         ];
         // U32/I32 payloads use a dedicated integer set_rows path (bit-identical
-        // for both). Float payloads keep the existing f32 shader.
+        // for both). F16/BF16 write the native 16-bit destination from an F32
+        // source. F32 keeps the existing f32 shader.
         let spirv_name = match self.dtype {
+            DType::F16 => "set_rows_f16_i32",
+            DType::BF16 => "set_rows_bf16_i32",
             DType::U32 | DType::I32 => "set_rows_u32_i32",
             _ => "set_rows_f32_i32",
         };
@@ -10796,18 +12068,28 @@ impl VulkanStorage {
         src_l: &Layout,
     ) -> Result<()> {
         let (ids, ids_l) = ids.normalize_index_ids(ids_l)?;
-        let (src, src_l) = src.materialize_contiguous(src_l)?;
+        let (src, src_l) = src.materialize_scatter_src(self, src_l)?;
+        // Same aliasing guard as scatter_set: shared zero-copy ids must not
+        // overlap the destination buffer the kernel updates in place.
+        let ids = if Arc::ptr_eq(&ids.buffer, &self.buffer) {
+            let mut copy = unsafe { self.device.alloc_uninit(ids_l.shape(), ids.dtype)? };
+            ids.copy_strided_src(&mut copy, 0, &ids_l)?;
+            copy
+        } else {
+            ids
+        };
         if !dst_l.is_contiguous() || dst_l.start_offset() != 0 {
             let mut compact = unsafe { self.device.alloc_uninit(dst_l.shape(), self.dtype)? };
             self.copy_strided_src(&mut compact, 0, dst_l)?;
             let dst_cl = Layout::contiguous(dst_l.shape());
             compact.run_scatter_add_last_dim_f32(&dst_cl, &ids, &ids_l, &src, &src_l)?;
-            compact.copy_strided_src(self, dst_l.start_offset(), dst_l)?;
+            compact.copy_strided_src(self, dst_l.start_offset(), &dst_cl)?;
             return Ok(());
         }
         // Native: F32 (atomicAdd), F16 (packed-half CAS), U32/U8/I64/F64 via
-        // the set_rows_add_ext family (word CAS), F64 via F32 hub is NOT used —
-        // the ext kernel accumulates through the FLOAT_TYPE path.
+        // the set_rows_add_ext family (word CAS). BF16 and F8E4M3 have no
+        // native scatter-add kernel (set_rows_add.comp only defines SRC_F16);
+        // they keep the exact-decode F32 hub below.
         if self.dtype != src.dtype
             || !matches!(
                 self.dtype,
@@ -10816,6 +12098,9 @@ impl VulkanStorage {
         {
             if self.dtype == DType::BF16 && src.dtype == DType::BF16 {
                 // GPUEmulated: decode both sides to f32, scatter_add, encode back.
+                // Missing native kernel: set_rows_add_bf16_i32 (packed bf16 CAS
+                // on u32 words, ABI matching set_rows_add_f16_i32 with
+                // A_TYPE=uint16_t, SRC_BF16).
                 let mut dst_f32 = self.to_dtype(dst_l, DType::F32)?;
                 let src_f32 = src.to_dtype(&src_l, DType::F32)?;
                 let contig_dst = Layout::contiguous(dst_l.shape());
@@ -10879,6 +12164,11 @@ impl VulkanStorage {
             .bt());
         };
         let dst_dim = dst_l.dims()[rank - 1];
+        let (misalign_offsets, aoffset_ext, boffset_ext, doffset_ext) = split_binary_offsets(
+            src_l.start_offset(),
+            ids_l.start_offset(),
+            dst_l.start_offset(),
+        )?;
         let params = GgmlBinaryParams {
             ne: (left_size * ids_dim).try_into()?,
             ne00: 1,
@@ -10905,9 +12195,10 @@ impl VulkanStorage {
             nb21: 1,
             nb22: dst_dim.try_into()?,
             nb23: (dst_dim * left_size).try_into()?,
-            misalign_offsets: ((src_l.start_offset() as u32) << 16)
-                | ((ids_l.start_offset() as u32) << 8)
-                | dst_l.start_offset() as u32,
+            misalign_offsets,
+            aoffset_ext,
+            boffset_ext,
+            doffset_ext,
             param1: 0.0,
             param2: 0.0,
             param3: 0,
@@ -10949,6 +12240,9 @@ impl VulkanStorage {
         lhs_l: &Layout,
         rhs_l: &Layout,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(rhs, "matmul_bias")?;
+        self.check_same_device(bias, "matmul_bias")?;
         self.run_matmul_f32_bias(rhs, bias, bmnk, lhs_l, rhs_l)
     }
 
@@ -10969,6 +12263,10 @@ impl VulkanStorage {
         apply_norm: bool,
         eps: f32,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(gamma_beta, "rope_layernorm")?;
+        self.check_same_device(cos, "rope_layernorm")?;
+        self.check_same_device(sin, "rope_layernorm")?;
         if self.dtype != DType::F32
             || gamma_beta.dtype != DType::F32
             || cos.dtype != DType::F32
@@ -11100,20 +12398,14 @@ impl VulkanStorage {
             let flat_rhs = Layout::contiguous(rhs_l.shape().clone());
             return lhs.run_matmul_f32(&rhs, (b, m, n, k), &flat_lhs, &flat_rhs);
         }
-        if self.dtype == DType::BF16 {
-            let lhs_f32 = self.to_dtype(lhs_l, DType::F32)?;
-            let rhs_f32 = rhs.to_dtype(rhs_l, DType::F32)?;
-            let lhs_f32_l = Layout::contiguous(lhs_l.shape().clone());
-            let rhs_f32_l = Layout::contiguous(rhs_l.shape().clone());
-            let out_f32 = lhs_f32.run_matmul_f32(&rhs_f32, (b, m, n, k), &lhs_f32_l, &rhs_f32_l)?;
-            let out_l = Layout::contiguous(Shape::from(vec![b, m, n]));
-            return out_f32.to_dtype(&out_l, DType::BF16);
-        }
-        // F16: dispatch directly to the `matmul_f16_fp32` kernel, which binds the
-        // ORIGINAL F16 weights and accumulates in f32. Previously the whole weight
-        // was upconverted to F32 via `to_dtype` (an f32 copy of e.g. lm_head
-        // [128256, 2048] ~1 GiB on EVERY decode step) which ballooned VRAM. Keep
-        // f32 accumulation for numeric parity with the cpu/wgpu reference.
+        // BF16/F16: dispatch directly to the native input-dtype kernels
+        // (`matmul_bf16_fp32` / `matmul_f16_fp32`), which bind the ORIGINAL
+        // low-precision operands and accumulate in f32. Previously BF16 (and
+        // earlier F16) upconverted BOTH operands to F32 via `to_dtype` (an f32
+        // copy of e.g. a [n, k] Linear weight on EVERY forward) and ran the
+        // f32 GEMM before casting back. Keep f32 accumulation for numeric
+        // parity with the cpu/wgpu reference; the f32 kernel output is cast
+        // back to the input dtype at the end of this function.
         if self.dtype != DType::F32
             && self.dtype != DType::F16
             && self.dtype != DType::BF16
@@ -11285,7 +12577,7 @@ impl VulkanStorage {
             let spirv_name = vulkan_dmmv_shader_name(
                 &self.device,
                 GgmlDType::F32,
-                "mul_mat_vec_f32_f32_f32".to_string(),
+                "mul_mat_vec_f32_f32_f32",
                 dmmv_workgroup,
             );
             let spirv = candle_vulkan_kernels::spirv(&spirv_name).ok_or_else(|| {
@@ -11311,6 +12603,80 @@ impl VulkanStorage {
             )?;
             drop(lhs_contiguous);
             return Ok(dst);
+        }
+        if rank == 2
+            && self.dtype == DType::BF16
+            && m == 1
+            && b == 1
+            && lhs_layout.is_contiguous()
+            && lhs_layout.start_offset() == 0
+            && rhs_t_layout.is_contiguous()
+            && rhs_t_layout.start_offset() == 0
+        {
+            // Decode weight matmuls on BF16: the native BF16 tile kernel
+            // (`matmul_bf16_fp32`) reads the original weight without an F32
+            // copy but wastes 63/64 of the M tile on m == 1. Convert only the
+            // tiny [1, k] activation to F32 (k elements) and dispatch the
+            // native BF16-weight / F32-activation matvec
+            // (`mul_mat_vec_bf16_f32_f32`), which accumulates in F32 and
+            // produces the same F32 result before the final cast to BF16.
+            let dmmv_workgroup = VulkanDmmvWorkgroup::Subgroup;
+            let spirv_name = vulkan_dmmv_shader_name(
+                &self.device,
+                GgmlDType::BF16,
+                "mul_mat_vec_bf16_f32_f32",
+                dmmv_workgroup,
+            );
+            if let Some(spirv) = candle_vulkan_kernels::spirv(&spirv_name) {
+                let lhs_f32 = lhs.to_dtype(&lhs_layout, DType::F32)?;
+                let lhs_f32_l = Layout::contiguous(lhs_layout.shape().clone());
+                let dst = unsafe { self.device.alloc_uninit(&dst_shape, DType::F32)? };
+                let params = VulkanMatVecParams {
+                    ncols: k.try_into()?,
+                    stride_a: k.try_into()?,
+                    stride_b: lhs_f32_l.stride()[0].try_into()?,
+                    stride_d: n.try_into()?,
+                    batch_stride_a: 0,
+                    batch_stride_b: k.try_into()?,
+                    batch_stride_d: n.try_into()?,
+                    fusion_flags: 0,
+                    base_work_group_y: 0,
+                    ne02: 1,
+                    ne12: 1,
+                    broadcast2: 1,
+                    broadcast3: 1,
+                };
+                let bindings = [
+                    VulkanBinding::Storage(&rhs_t.buffer),
+                    VulkanBinding::Storage(&lhs_f32.buffer),
+                    VulkanBinding::Storage(&dst.buffer),
+                    VulkanBinding::Storage(&dst.buffer),
+                    VulkanBinding::Storage(&dst.buffer),
+                ];
+                let block_size =
+                    vulkan_dmmv_block_size(&self.device, GgmlDType::BF16, dmmv_workgroup);
+                let rows_per_group = 1u32;
+                let spec = [(0, block_size), (1, rows_per_group), (2, m.try_into()?)];
+                let use_dmmv_subgroups = vulkan_dmmv_use_subgroups(&self.device, GgmlDType::BF16);
+                let required_subgroup_size = if use_dmmv_subgroups {
+                    Some(vulkan_dmmv_subgroup_size(&self.device))
+                } else {
+                    None
+                };
+                self.device.run_compute_specialized_with_options(
+                    spirv,
+                    &bindings,
+                    Some(any_as_bytes(&params)),
+                    (n.div_ceil(rows_per_group as usize).try_into()?, 1, 1),
+                    Some(&spec),
+                    use_dmmv_subgroups,
+                    required_subgroup_size,
+                )?;
+                drop(lhs_f32);
+                drop(lhs_contiguous);
+                let out_l = Layout::contiguous(dst_shape);
+                return dst.to_dtype(&out_l, DType::BF16);
+            }
         }
         if rank == 2
             && self.dtype == DType::F16
@@ -11429,14 +12795,11 @@ impl VulkanStorage {
             return Ok(dst);
         }
 
-        let dst_compute_dtype =
-            if self.dtype == DType::BF16 && vulkan_spirv_available("matmul_bf16") {
-                DType::BF16
-            } else if matches!(self.dtype, DType::BF16 | DType::F16) {
-                DType::F32
-            } else {
-                self.dtype
-            };
+        let dst_compute_dtype = if matches!(self.dtype, DType::BF16 | DType::F16) {
+            DType::F32
+        } else {
+            self.dtype
+        };
         let dst = unsafe { self.device.alloc_uninit(&dst_shape, dst_compute_dtype)? };
         // Contiguous B^T: stride_a = K. Virtual BT from physical (K,N): stride_a = N.
         let stride_a_val = if rhs_virtual_bt { n } else { k };
@@ -11584,7 +12947,6 @@ impl VulkanStorage {
                 "matmul_f32_f32_aligned_fp32"
             }
             DType::F32 => "matmul_f32_f32_fp32",
-            DType::BF16 if dst_compute_dtype == DType::BF16 => "matmul_bf16",
             DType::BF16 => "matmul_bf16_fp32",
             DType::F16 => "matmul_f16_fp32",
             other => {
@@ -11593,10 +12955,7 @@ impl VulkanStorage {
         };
         // Bias epilogue: swap in the BIAS_ADD variant and bind the bias
         // vector (length = candle N) as binding 3 (4th slice entry).
-        let bias_name = bias.and_then(|_| {
-            let name = format!("{spirv_name}_bias");
-            vulkan_spirv_exists(&name).then_some(name)
-        });
+        let bias_name = bias.and_then(|_| vulkan_bias_shader_names().get(spirv_name).copied());
         // A bias-epilogue kernel MUST be selected whenever a bias was passed.
         // Running the plain variant leaves binding 3 unused and the bias is
         // silently DROPPED (observed: MUL_MAT_ADD returned the plain matmul
@@ -12306,6 +13665,8 @@ impl VulkanStorage {
         ids_l: &Layout,
         dim: usize,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(ids, "quantized_index_select")?;
         if ids.dtype != DType::U32 {
             return Err(Error::UnsupportedDTypeForOp(
                 ids.dtype,
@@ -12378,6 +13739,9 @@ impl VulkanStorage {
             nb22: (ids_len * right_size).try_into()?,
             nb23: (left_size * ids_len * right_size).try_into()?,
             misalign_offsets: 0,
+            aoffset_ext: 0,
+            boffset_ext: 0,
+            doffset_ext: 0,
             param1: 0.0,
             param2: 0.0,
             param3: 0,
@@ -12387,8 +13751,8 @@ impl VulkanStorage {
             VulkanBinding::Storage(&ids_data.buffer),
             VulkanBinding::Storage(&dst.buffer),
         ];
-        let spirv_name = format!("get_rows_{}_f32", vulkan_quantized_stem(qdtype)?);
-        let spirv = candle_vulkan_kernels::spirv(&spirv_name)
+        let spirv_name = cached_shader_name("get_rows_", vulkan_quantized_stem(qdtype)?, "_f32");
+        let spirv = candle_vulkan_kernels::spirv(spirv_name)
             .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
         // The quantized get_rows shader also grid-strides over Y/Z.
         let groups_y = u32::try_from(ids_len)?
@@ -12413,6 +13777,8 @@ impl VulkanStorage {
         storage: &Self,
         layout: &Layout,
     ) -> Result<(Self, Shape)> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(storage, "quantized_matmul")?;
         self.quantized_matmul_impl(qdtype, qshape, storage, layout, false)
     }
 
@@ -12471,6 +13837,38 @@ impl VulkanStorage {
             drop(src_contiguous);
             return Ok((dst, dst_shape));
         }
+        // Legacy quants on devices without accelerated integer dot product
+        // (e.g. RX 570): the raw-f32 `matmul_{type}_f32` mul_mm variants
+        // return garbage for Q4_0/Q4_1/Q5_0/Q5_1 at 64-wide subgroups. The
+        // `quantized_matvec` path is correct, so chunk m into
+        // <= VULKAN_MUL_MAT_VEC_MAX_COLS-row blocks and dispatch each through
+        // it. K-quants use their own Q8K path and Q8_0's raw-f32 mul_mm is
+        // unaffected.
+        if !self.device.inner.integer_dot_product
+            && !vulkan_is_k_quant(qdtype)
+            && qdtype != GgmlDType::Q8_0
+            && input_m > VULKAN_MUL_MAT_VEC_MAX_COLS
+            && rank == 2
+            && vulkan_supports_quantized_matvec_weight(qdtype)
+        {
+            let mut dst = unsafe { storage.device.alloc_uninit(&dst_shape, DType::F32)? };
+            let mut start = 0;
+            while start < input_m {
+                let len = (input_m - start).min(VULKAN_MUL_MAT_VEC_MAX_COLS);
+                let chunk_layout = layout.narrow(0, start, len)?;
+                let (chunk_dst, _) = self.quantized_matvec(
+                    qdtype,
+                    qshape,
+                    storage,
+                    &chunk_layout,
+                    force_q8_1_rhs,
+                )?;
+                let chunk_dst_layout = Layout::contiguous(Shape::from((len, n)));
+                chunk_dst.copy_strided_src(&mut dst, start * n, &chunk_dst_layout)?;
+                start += len;
+            }
+            return Ok((dst, dst_shape));
+        }
         if input_m <= VULKAN_MUL_MAT_VEC_MAX_COLS
             && rank == 2
             && vulkan_supports_quantized_matvec_weight(qdtype)
@@ -12509,7 +13907,7 @@ impl VulkanStorage {
             input_m * k
         };
         let src_elem_count = src_layout.shape().elem_count();
-        let q8_1_rhs_spirv_name = if src.dtype == DType::F32
+        let q8_1_rhs_spirv = if src.dtype == DType::F32
             && self.device.inner.integer_dot_product
             && src_elem_count % 4 == 0
         {
@@ -12517,7 +13915,7 @@ impl VulkanStorage {
         } else {
             None
         };
-        let use_q8_1_rhs = q8_1_rhs_spirv_name.is_some();
+        let use_q8_1_rhs = q8_1_rhs_spirv.is_some();
 
         let dst = unsafe { storage.device.alloc_uninit(&dst_shape, DType::F32)? };
         let params = VulkanMatmulParams {
@@ -12549,11 +13947,7 @@ impl VulkanStorage {
         // exactly like the wgpu backend does.
         let is_k_quant = vulkan_is_k_quant(qdtype);
         let use_q8_1_rhs = use_q8_1_rhs && !is_k_quant;
-        let q8_1_rhs_spirv_name = if use_q8_1_rhs {
-            q8_1_rhs_spirv_name
-        } else {
-            None
-        };
+        let q8_1_rhs_spirv = if use_q8_1_rhs { q8_1_rhs_spirv } else { None };
         // Opt-in coopmat Q8_0 GEMM (CANDLE_VK_Q8_COOPMAT, off by default).
         // The f16 MMA (`matmul_q8_0_f32_aligned_cm1`) dequantizes q8_0
         // in-shader and reads the raw f32 activations (mat2x4 vec8 loads);
@@ -12584,11 +13978,7 @@ impl VulkanStorage {
         // Only the f16 coopmat kernel reads the raw f32 activations; the dp4a
         // kernel keeps the q8_1_x4 quantization pre-pass.
         let use_q8_1_rhs = use_q8_1_rhs && !q8_coopmat_f16;
-        let q8_1_rhs_spirv_name = if use_q8_1_rhs {
-            q8_1_rhs_spirv_name
-        } else {
-            None
-        };
+        let q8_1_rhs_spirv = if use_q8_1_rhs { q8_1_rhs_spirv } else { None };
         // Fused Q8K dp4a path: the B side is the packed `block_q8_k` grid
         // (f32 d + int8 qs) consumed by the `matmul_{stem}_q8k` kernels.
         // F32 and F16 activations are both fused here: the F16 producer
@@ -12602,7 +13992,7 @@ impl VulkanStorage {
         // hard-require GL_EXT_integer_dot_product — and subgroup_size <= 32
         // keeps WARP = one subgroup (the 4-warp 64x64 tile). Any false
         // condition falls back to the raw-f32 path below, unchanged.
-        let fused_q8k_spirv_name = if !use_q8_1_rhs
+        let fused_q8k_spirv = if !use_q8_1_rhs
             && is_k_quant
             && (src.dtype == DType::F32 || src.dtype == DType::F16)
             && src_elem_count.is_multiple_of(256)
@@ -12613,12 +14003,12 @@ impl VulkanStorage {
             } else {
                 "quantize_q8_k_packed_f16"
             }) {
-            let name = format!("matmul_{}_q8k", vulkan_quantized_stem(qdtype)?);
-            vulkan_spirv_exists(&name).then_some(name)
+            let name = cached_shader_name("matmul_", vulkan_quantized_stem(qdtype)?, "_q8k");
+            candle_vulkan_kernels::spirv(name).map(|words| (name, words))
         } else {
             None
         };
-        let fused_q8k = fused_q8k_spirv_name.is_some();
+        let fused_q8k = fused_q8k_spirv.is_some();
         let q8_1_rhs = if use_q8_1_rhs {
             Some(quantize_f32_storage_to_q8_1_x4(
                 &self.device,
@@ -12650,27 +14040,29 @@ impl VulkanStorage {
             VulkanBinding::Storage(&dst.buffer),
         ];
         let rhs_suffix = if use_q8_1_rhs {
-            "q8_1"
+            "_q8_1"
         } else {
             match src.dtype {
-                DType::F32 => "f32",
-                DType::F16 => "f16",
+                DType::F32 => "_f32",
+                DType::F16 => "_f16",
                 other => {
                     return Err(Error::UnsupportedDTypeForOp(other, "vulkan quantized matmul").bt())
                 }
             }
         };
-        let spirv_name = if q8_coopmat_f16 {
-            "matmul_q8_0_f32_aligned_cm1".to_string()
-        } else if let Some(spirv_name) = q8_1_rhs_spirv_name {
-            spirv_name
-        } else if let Some(spirv_name) = fused_q8k_spirv_name {
-            spirv_name
+        let spirv = if q8_coopmat_f16 {
+            candle_vulkan_kernels::spirv("matmul_q8_0_f32_aligned_cm1").ok_or_else(|| {
+                Error::Msg("vulkan shader matmul_q8_0_f32_aligned_cm1 not generated".into()).bt()
+            })?
+        } else if let Some((_, words)) = q8_1_rhs_spirv {
+            words
+        } else if let Some((_, words)) = fused_q8k_spirv {
+            words
         } else {
-            format!("matmul_{}_{}", vulkan_quantized_stem(qdtype)?, rhs_suffix)
+            let name = cached_shader_name("matmul_", vulkan_quantized_stem(qdtype)?, rhs_suffix);
+            candle_vulkan_kernels::spirv(name)
+                .ok_or_else(|| Error::Msg(format!("vulkan shader {name} not generated")).bt())?
         };
-        let spirv = candle_vulkan_kernels::spirv(&spirv_name)
-            .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
         // Tile dims must match the specialization constants selected below;
         // the dispatch grid is derived from these (BM covers params.M = candle
         // n, BN covers params.N = candle input_m).
@@ -12739,8 +14131,7 @@ impl VulkanStorage {
                 // (64 accs/thread). All three keep the
                 // BLOCK/WARP == (BM/WM)*(BN/WN) invariant, so BLOCK stays 128
                 // and WNITER = (WM*WN)/(WARP*TM*TN*WMITER) is an integer.
-                let tile = std::env::var("CANDLE_VK_Q8_TILE").unwrap_or_default();
-                match tile.trim().to_ascii_lowercase().as_str() {
+                match vulkan_q8_tile() {
                     "64x128" => {
                         tile_bm = 64;
                         tile_bn = 128;
@@ -13006,9 +14397,10 @@ impl VulkanStorage {
             && vulkan_spirv_exists("quantize_q8_k_packed")
         {
             let workgroup = vulkan_dmmv_workgroup(&self.device, qdtype, input_m, k, true);
-            let base_name = format!("mul_mat_vec_{}_q8k_f32", vulkan_quantized_stem(qdtype)?);
+            let base_name =
+                cached_shader_name("mul_mat_vec_", vulkan_quantized_stem(qdtype)?, "_q8k_f32");
             let name = vulkan_dmmv_shader_name(&self.device, qdtype, base_name, workgroup);
-            vulkan_spirv_exists(&name).then_some((name, workgroup))
+            candle_vulkan_kernels::spirv(name).map(|words| (name, words, workgroup))
         } else {
             None
         };
@@ -13045,48 +14437,41 @@ impl VulkanStorage {
         ];
         let dmmv_workgroup = q8_1_rhs_shader
             .as_ref()
-            .map(|(_, workgroup)| *workgroup)
+            .map(|(_, _, workgroup)| *workgroup)
             .unwrap_or_else(|| vulkan_dmmv_workgroup(&self.device, qdtype, n, k, false));
-        let (spirv_name, rows_per_group, block_size) = if use_q8_1_rhs {
+        let (spirv, rows_per_group, block_size) = if use_q8_1_rhs {
             (
-                q8_1_rhs_shader.as_ref().unwrap().0.clone(),
+                q8_1_rhs_shader.unwrap().1,
                 vulkan_dmmv_rows_per_group(&self.device, qdtype, true)?,
                 vulkan_dmmv_block_size(&self.device, qdtype, dmmv_workgroup),
             )
-        } else if let Some((fused_name, fused_workgroup)) = &fused_q8k_matvec {
+        } else if let Some((_, words, fused_workgroup)) = fused_q8k_matvec {
             (
-                fused_name.clone(),
+                words,
                 vulkan_dmmv_rows_per_group(&self.device, qdtype, true)?,
-                vulkan_dmmv_block_size(&self.device, qdtype, *fused_workgroup),
+                vulkan_dmmv_block_size(&self.device, qdtype, fused_workgroup),
             )
         } else {
+            let suffix: &'static str = match src.dtype {
+                DType::F32 => "_f32_f32",
+                DType::F16 => "_f16_f32",
+                other => {
+                    return Err(
+                        Error::UnsupportedDTypeForOp(other, "vulkan quantized matvec").bt(),
+                    );
+                }
+            };
+            let base_name =
+                cached_shader_name("mul_mat_vec_", vulkan_quantized_stem(qdtype)?, suffix);
+            let name = vulkan_dmmv_shader_name(&self.device, qdtype, base_name, dmmv_workgroup);
+            let spirv = candle_vulkan_kernels::spirv(name)
+                .ok_or_else(|| Error::Msg(format!("vulkan shader {name} not generated")).bt())?;
             (
-                vulkan_dmmv_shader_name(
-                    &self.device,
-                    qdtype,
-                    format!(
-                        "mul_mat_vec_{}_{}",
-                        vulkan_quantized_stem(qdtype)?,
-                        match src.dtype {
-                            DType::F32 => "f32_f32",
-                            DType::F16 => "f16_f32",
-                            other => {
-                                return Err(Error::UnsupportedDTypeForOp(
-                                    other,
-                                    "vulkan quantized matvec",
-                                )
-                                .bt());
-                            }
-                        }
-                    ),
-                    dmmv_workgroup,
-                ),
+                spirv,
                 vulkan_quantized_vec_rows(qdtype)?,
                 vulkan_dmmv_block_size(&self.device, qdtype, dmmv_workgroup),
             )
         };
-        let spirv = candle_vulkan_kernels::spirv(&spirv_name)
-            .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
         let spec = [
             (0, block_size),
             (1, rows_per_group),
@@ -13128,6 +14513,9 @@ impl VulkanStorage {
         ids: &Self,
         ids_l: &Layout,
     ) -> Result<(Self, Shape)> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(storage, "quantized_indexed_moe")?;
+        self.check_same_device(ids, "quantized_indexed_moe")?;
         if storage.dtype != DType::F32 {
             return Err(Error::UnsupportedDTypeForOp(
                 storage.dtype,
@@ -13239,28 +14627,29 @@ impl VulkanStorage {
         ];
         let dmmv_workgroup = q8_1_rhs_shader
             .as_ref()
-            .map(|(_, workgroup)| *workgroup)
+            .map(|(_, _, workgroup)| *workgroup)
             .unwrap_or_else(|| vulkan_dmmv_workgroup(&self.device, qdtype, n, k, false));
-        let (spirv_name, rows_per_group, block_size) = if use_q8_1_rhs {
+        let (spirv, rows_per_group, block_size) = if use_q8_1_rhs {
             (
-                q8_1_rhs_shader.as_ref().unwrap().0.clone(),
+                q8_1_rhs_shader.unwrap().1,
                 vulkan_dmmv_rows_per_group(&self.device, qdtype, true)?,
                 vulkan_dmmv_block_size(&self.device, qdtype, dmmv_workgroup),
             )
         } else {
+            let base_name = cached_shader_name(
+                "mul_mat_vec_id_",
+                vulkan_quantized_stem(qdtype)?,
+                "_f32_f32",
+            );
+            let name = vulkan_dmmv_shader_name(&self.device, qdtype, base_name, dmmv_workgroup);
+            let spirv = candle_vulkan_kernels::spirv(name)
+                .ok_or_else(|| Error::Msg(format!("vulkan shader {name} not generated")).bt())?;
             (
-                vulkan_dmmv_shader_name(
-                    &self.device,
-                    qdtype,
-                    format!("mul_mat_vec_id_{}_f32_f32", vulkan_quantized_stem(qdtype)?),
-                    dmmv_workgroup,
-                ),
+                spirv,
                 vulkan_quantized_vec_rows(qdtype)?,
                 vulkan_dmmv_block_size(&self.device, qdtype, dmmv_workgroup),
             )
         };
-        let spirv = candle_vulkan_kernels::spirv(&spirv_name)
-            .ok_or_else(|| Error::Msg(format!("vulkan shader {spirv_name} not generated")).bt())?;
         let spec = [(0, block_size), (1, rows_per_group), (2, 1)];
         let groups_x_max = self.device.inner.max_workgroup_count_x.max(1);
         let groups_x = (n as u32).div_ceil(rows_per_group).min(groups_x_max);
@@ -13299,6 +14688,7 @@ impl VulkanStorage {
 
 impl Drop for VulkanBuffer {
     fn drop(&mut self) {
+        let _ops = self.device.lock_ops();
         // Recover the allocation if the mutex was poisoned so its memory and
         // the pinned-slack accounting are still released.
         let mut allocation = match self.allocation.lock() {
@@ -13340,13 +14730,7 @@ impl Drop for VulkanBuffer {
                 pending.push(make(allocation));
                 return;
             }
-        } else if self.size > 0
-            && !self
-                .device
-                .inner
-                .pool_flush_bypass
-                .load(Ordering::Relaxed)
-        {
+        } else if self.size > 0 {
             // Stream-ordered recycle pool (Vulkan equivalent of CUDA's
             // `cuMemAllocAsync`): the buffer's last GPU use is already recorded
             // earlier in the queue, so a later command may reuse the memory
@@ -13354,33 +14738,24 @@ impl Drop for VulkanBuffer {
             // reused while their submission is still in flight instead of
             // forcing the byte-budget drain's WDDM stalls.
             if let Ok(mut pool) = self.device.inner.gpu_buffer_pool.lock() {
-                // Re-check under the lock: a pool flush may have set the
-                // bypass between the cheap check above and this lock.
-                if !self
-                    .device
-                    .inner
-                    .pool_flush_bypass
-                    .load(Ordering::Relaxed)
+                let class = gpu_pool_class(self.size);
+                let total = self.device.inner.gpu_pool_bytes.load(Ordering::Relaxed);
+                let entry = pool.entry(class).or_default();
+                if entry.len() < VulkanDevice::max_gpu_pool_per_size_class()
+                    && total + self.size <= self.device.max_gpu_pool_total_bytes()
                 {
-                    let class = gpu_pool_class(self.size);
-                    let total = self.device.inner.gpu_pool_bytes.load(Ordering::Relaxed);
-                    let entry = pool.entry(class).or_default();
-                    if entry.len() < VulkanDevice::max_gpu_pool_per_size_class()
-                        && total + self.size <= VulkanDevice::max_gpu_pool_total_bytes()
-                    {
-                        entry.push(make(allocation));
-                        let bytes = self
-                            .device
-                            .inner
-                            .gpu_pool_bytes
-                            .fetch_add(self.size, Ordering::Relaxed)
-                            + self.size;
-                        if VULKAN_CPU_PROFILE_ENABLED.load(Ordering::Relaxed) {
-                            POOL_PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
-                        }
-                        self.device.note_pool_activity();
-                        return;
+                    entry.push(make(allocation));
+                    let bytes = self
+                        .device
+                        .inner
+                        .gpu_pool_bytes
+                        .fetch_add(self.size, Ordering::Relaxed)
+                        + self.size;
+                    if VULKAN_CPU_PROFILE_ENABLED.load(Ordering::Relaxed) {
+                        POOL_PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
                     }
+                    self.device.note_pool_activity();
+                    return;
                 }
             }
         }
@@ -13446,6 +14821,9 @@ impl Drop for VulkanInner {
                                         transfer_bytes: batch.transfer_bytes,
                                         compute_bytes: batch.compute_bytes,
                                         retained_buffers: retained_strong,
+                                        retained_pipelines: std::mem::take(
+                                            &mut batch.retained_pipelines,
+                                        ),
                                         wait_semaphore: None,
                                         profile: None,
                                     });
@@ -13508,7 +14886,9 @@ impl Drop for VulkanInner {
                 }
             }
             if let Ok(mut cache) = self.pipeline_cache.lock() {
-                for (_, cached) in cache.drain() {
+                let mut all: Vec<Arc<VulkanCachedPipeline>> = cache.retired.drain(..).collect();
+                all.extend(cache.entries.drain().map(|(_, (cached, _))| cached));
+                for cached in all {
                     self.device.destroy_pipeline(cached.pipeline, None);
                     self.device
                         .destroy_pipeline_layout(cached.pipeline_layout, None);
@@ -13520,7 +14900,7 @@ impl Drop for VulkanInner {
             if let Ok(mut deferred) = self.deferred_buffer_frees.lock() {
                 if let Ok(mut allocator) = self.allocator.lock() {
                     if let Some(allocator) = allocator.as_mut() {
-                        for deferred in deferred.drain(..) {
+                        for deferred in deferred.take_all() {
                             self.device.destroy_buffer(deferred.buffer, None);
                             let _ = allocator.free(deferred.allocation);
                         }
@@ -13577,6 +14957,7 @@ impl BackendStorage for VulkanStorage {
     type Device = VulkanDevice;
 
     fn try_clone(&self, layout: &Layout) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         // Always copy on the GPU. The previous contiguous fast-path memcpy'd the
         // buffer through the host (read_buffer + write_buffer), which cost a full
         // GPU drain plus a host round-trip of the entire buffer on every clone.
@@ -13598,12 +14979,14 @@ impl BackendStorage for VulkanStorage {
     }
 
     fn to_cpu_storage(&self) -> Result<CpuStorage> {
+        let _ops = self.device.lock_ops();
         let size = byte_len(self.dtype, self.count, "vulkan download")?;
         let bytes = self.device.read_buffer(&self.buffer, size)?;
         bytes_to_cpu_storage(self.dtype, self.count, &bytes)
     }
 
     fn affine(&self, layout: &Layout, mul: f64, add: f64) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         let gpu = || -> Result<Self> {
             if self.dtype == DType::F8E4M3 {
                 return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.affine(src_l, mul, add));
@@ -13634,6 +15017,7 @@ impl BackendStorage for VulkanStorage {
         gpu()
     }
     fn powf(&self, layout: &Layout, e: f64) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         let gpu = || -> Result<Self> {
             if self.dtype == DType::F8E4M3 {
                 return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.powf(src_l, e));
@@ -13661,6 +15045,7 @@ impl BackendStorage for VulkanStorage {
         gpu()
     }
     fn elu(&self, layout: &Layout, alpha: f64) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         if alpha == 1.0 {
             if self.dtype == DType::F8E4M3 {
                 return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.elu(src_l, alpha));
@@ -13705,6 +15090,7 @@ impl BackendStorage for VulkanStorage {
         cond.where_cond(&zero_l, self, layout, &elu_neg, layout)
     }
     fn reduce_op(&self, op: ReduceOp, layout: &Layout, reduce_dims: &[usize]) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         if self.dtype == DType::F8E4M3 {
             // Decode -> reduce in f32 -> (for Min/Max/Sum) re-encode to fp8.
             // ArgMin/ArgMax return u32 indices regardless of source dtype.
@@ -13802,6 +15188,7 @@ impl BackendStorage for VulkanStorage {
         self.run_sum_rows(layout)
     }
     fn cumsum_last_dim(&self, layout: &Layout) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         if self.dtype == DType::F32 && (!layout.is_contiguous() || layout.dims().len() > 4) {
             let src_f32 = self.materialize_to_f32(layout)?;
             let src_f32_layout = if layout.dims().len() > 4 {
@@ -13811,25 +15198,20 @@ impl BackendStorage for VulkanStorage {
             };
             return src_f32.run_cumsum_last_dim(&src_f32_layout);
         }
-        if self.dtype == DType::BF16 {
-            return self.bf16_unary_via_f32(layout, |src, src_l| src.cumsum_last_dim(src_l));
-        }
-        if self.dtype == DType::F16 {
-            let gpu = || -> Result<Self> {
-                let src_f32 = self.materialize_to_f32(layout)?;
-                let src_f32_layout = if layout.dims().len() > 4 {
-                    Layout::contiguous(Self::compact_rank_gt4_shape(layout))
-                } else {
-                    Layout::contiguous(layout.shape())
-                };
-                let out_f32 = src_f32.cumsum_last_dim(&src_f32_layout)?;
-                out_f32.to_dtype(&src_f32_layout, DType::F16)
-            };
-            return gpu();
+        if self.dtype == DType::BF16 || self.dtype == DType::F16 {
+            // Native F16/BF16 cumsum: rank>4 inputs are flattened to rank 4
+            // (shared buffer Arc when contiguous offset-0); `run_cumsum_last_dim`
+            // materializes strided/offset views in the same dtype.
+            if layout.dims().len() > 4 {
+                let (materialized, compact_l) = self.materialize_rank_gt4_compact(layout)?;
+                return materialized.run_cumsum_last_dim(&compact_l);
+            }
+            return self.run_cumsum_last_dim(layout);
         }
         self.run_cumsum_last_dim(layout)
     }
     fn clamp(&self, layout: &Layout, min: f32, max: f32) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         let gpu = || -> Result<Self> {
             if self.dtype == DType::BF16 {
                 return self.bf16_unary_via_f32(layout, |src, src_l| src.clamp(src_l, min, max));
@@ -13854,6 +15236,8 @@ impl BackendStorage for VulkanStorage {
         gpu()
     }
     fn cmp(&self, op: CmpOp, rhs: &Self, lhs_l: &Layout, rhs_l: &Layout) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(rhs, "cmp")?;
         if self.dtype == DType::F8E4M3 {
             if rhs.dtype != DType::F8E4M3 {
                 return Err(Error::UnsupportedDTypeForOp(rhs.dtype, "vulkan f8e4m3 cmp").bt());
@@ -13885,6 +15269,7 @@ impl BackendStorage for VulkanStorage {
         self.run_cmp_u8(rhs, lhs_l, rhs_l, op)
     }
     fn to_dtype(&self, layout: &Layout, dtype: DType) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         if self.dtype == DType::F8E4M3 && !matches!(dtype, DType::F32 | DType::F16 | DType::F8E4M3)
         {
             // Decode to f32 then convert onward (GPU-resident; matches the
@@ -13919,6 +15304,7 @@ impl BackendStorage for VulkanStorage {
         self.run_unary_generic_with_params_dtype(layout, spirv, 0.0, 0.0, dtype)
     }
     fn unary_impl<B: UnaryOpT>(&self, layout: &Layout) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         if self.dtype == DType::F8E4M3 {
             return self.f8e4m3_unary_via_f32(layout, |src, src_l| src.unary_impl::<B>(src_l));
         }
@@ -13979,6 +15365,8 @@ impl BackendStorage for VulkanStorage {
         lhs_layout: &Layout,
         rhs_layout: &Layout,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(rhs, B::NAME)?;
         if self.dtype == DType::F8E4M3 {
             return self.f8e4m3_binary_via_f32(
                 rhs,
@@ -13987,13 +15375,22 @@ impl BackendStorage for VulkanStorage {
                 |lhs, rhs, lhs_l, rhs_l| lhs.binary_impl::<B>(rhs, lhs_l, rhs_l),
             );
         }
-        if self.dtype == DType::BF16 {
-            return self.bf16_binary_via_f32(
-                rhs,
-                lhs_layout,
-                rhs_layout,
-                |lhs, rhs, lhs_l, rhs_l| lhs.binary_impl::<B>(rhs, lhs_l, rhs_l),
-            );
+        if self.dtype == DType::BF16 && !matches!(B::NAME, "maximum" | "minimum") {
+            let native = match B::NAME {
+                "add" => vulkan_spirv_available("add_bf16_bf16_bf16"),
+                "sub" => vulkan_spirv_available("sub_bf16_bf16_bf16"),
+                "mul" => vulkan_spirv_available("mul_bf16_bf16_bf16"),
+                "div" => vulkan_spirv_available("div_bf16_bf16_bf16"),
+                _ => false,
+            };
+            if !native {
+                return self.bf16_binary_via_f32(
+                    rhs,
+                    lhs_layout,
+                    rhs_layout,
+                    |lhs, rhs, lhs_l, rhs_l| lhs.binary_impl::<B>(rhs, lhs_l, rhs_l),
+                );
+            }
         }
         if self.dtype == DType::F64 {
             if !self.device.shader_float64_supported() {
@@ -14005,20 +15402,24 @@ impl BackendStorage for VulkanStorage {
             return self.run_binary_f64(rhs, lhs_layout, rhs_layout, B::NAME);
         }
         if lhs_layout.dims().len() > 4 || rhs_layout.dims().len() > 4 {
+            // Rank>4 operands are flattened to rank 4. Rank<=4 operands are
+            // read-only here: share their buffer Arc and keep the original
+            // layout; `run_binary_named` materializes non-contiguous views and
+            // passes contiguous start offsets through the push constants.
             let (lhs, lhs_l) = if lhs_layout.dims().len() > 4 {
                 self.materialize_rank_gt4_compact(lhs_layout)?
             } else {
                 (
-                    self.try_clone(lhs_layout)?,
-                    Layout::contiguous(lhs_layout.shape()),
+                    self.share_buffer(lhs_layout.shape().elem_count()),
+                    lhs_layout.clone(),
                 )
             };
             let (rhs, rhs_l) = if rhs_layout.dims().len() > 4 {
                 rhs.materialize_rank_gt4_compact(rhs_layout)?
             } else {
                 (
-                    rhs.try_clone(rhs_layout)?,
-                    Layout::contiguous(rhs_layout.shape()),
+                    rhs.share_buffer(rhs_layout.shape().elem_count()),
+                    rhs_layout.clone(),
                 )
             };
             return lhs.binary_impl::<B>(&rhs, &lhs_l, &rhs_l);
@@ -14029,31 +15430,7 @@ impl BackendStorage for VulkanStorage {
             {
                 self.run_binary_named(rhs, lhs_layout, rhs_layout, B::NAME)
             }
-            "maximum" | "minimum" => {
-                if self.dtype == DType::F16 && rhs.dtype == DType::F16 {
-                    let mut lhs_mat =
-                        unsafe { self.device.alloc_uninit(lhs_layout.shape(), DType::F16)? };
-                    <Self as BackendStorage>::copy_strided_src(self, &mut lhs_mat, 0, lhs_layout)?;
-                    let lhs_contiguous = Layout::contiguous(lhs_layout.shape());
-                    let lhs_f32 = lhs_mat.to_dtype(&lhs_contiguous, DType::F32)?;
-
-                    let mut rhs_mat =
-                        unsafe { self.device.alloc_uninit(rhs_layout.shape(), DType::F16)? };
-                    <Self as BackendStorage>::copy_strided_src(rhs, &mut rhs_mat, 0, rhs_layout)?;
-                    let rhs_contiguous = Layout::contiguous(rhs_layout.shape());
-                    let rhs_f32 = rhs_mat.to_dtype(&rhs_contiguous, DType::F32)?;
-
-                    let out_f32 = lhs_f32.run_binary_min_max_f32(
-                        &rhs_f32,
-                        &lhs_contiguous,
-                        &rhs_contiguous,
-                        B::NAME,
-                    )?;
-                    out_f32.to_dtype(&lhs_contiguous, DType::F16)
-                } else {
-                    self.run_binary_min_max_f32(rhs, lhs_layout, rhs_layout, B::NAME)
-                }
-            }
+            "maximum" | "minimum" => self.run_binary_min_max(rhs, lhs_layout, rhs_layout, B::NAME),
             _ => self.run_binary_named(rhs, lhs_layout, rhs_layout, B::NAME),
         } {
             Ok(out) => Ok(out),
@@ -14068,7 +15445,10 @@ impl BackendStorage for VulkanStorage {
         f: &Self,
         f_l: &Layout,
     ) -> Result<Self> {
-        if t.dtype == DType::BF16 {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(t, "where_cond")?;
+        self.check_same_device(f, "where_cond")?;
+        if t.dtype == DType::BF16 && !vulkan_spirv_available("where_u8_bf16") {
             return self.bf16_where_via_f32(layout, t, t_l, f, f_l);
         }
         self.run_where_u8_cond(layout, t, t_l, f, f_l)
@@ -14080,6 +15460,8 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConv1D,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(kernel, "conv1d")?;
         let out_shape = Shape::from(params.out_dims());
         self.cuda_parity_conv_via_f32(
             layout,
@@ -14099,6 +15481,8 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConvTranspose1D,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(kernel, "conv_transpose1d")?;
         let out_shape = Shape::from(params.out_dims());
         self.cuda_parity_conv_via_f32(
             layout,
@@ -14118,6 +15502,8 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConv2D,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(kernel, "conv2d")?;
         let out_shape = Shape::from(params.out_dims());
         self.cuda_parity_conv_via_f32(
             layout,
@@ -14137,6 +15523,8 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConvTranspose2D,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(kernel, "conv_transpose2d")?;
         let out_shape = Shape::from(params.out_dims());
         self.cuda_parity_conv_via_f32(
             layout,
@@ -14155,6 +15543,7 @@ impl BackendStorage for VulkanStorage {
         kernel_size: (usize, usize),
         stride: (usize, usize),
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         let (b, c, h, w) = layout.shape().dims4()?;
         let out_shape = Shape::from(vec![
             b,
@@ -14172,6 +15561,7 @@ impl BackendStorage for VulkanStorage {
         kernel_size: (usize, usize),
         stride: (usize, usize),
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         let (b, c, h, w) = layout.shape().dims4()?;
         let out_shape = Shape::from(vec![
             b,
@@ -14184,9 +15574,11 @@ impl BackendStorage for VulkanStorage {
         })
     }
     fn upsample_nearest1d(&self, layout: &Layout, out_l: usize) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         self.run_upsample_nearest1d_f32(layout, out_l)
     }
     fn upsample_nearest2d(&self, layout: &Layout, out_h: usize, out_w: usize) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         let (b, c, h, w) = layout.shape().dims4()?;
         let out_shape = Shape::from(vec![b, c, out_h, out_w]);
         self.gpu_resident_via_f32(
@@ -14213,6 +15605,7 @@ impl BackendStorage for VulkanStorage {
         scale_h: Option<f64>,
         scale_w: Option<f64>,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
         let (b, c, h, w) = layout.shape().dims4()?;
         let out_shape = Shape::from(vec![b, c, out_h, out_w]);
         self.gpu_resident_via_f32(
@@ -14231,6 +15624,8 @@ impl BackendStorage for VulkanStorage {
         )
     }
     fn gather(&self, src_l: &Layout, ids: &Self, ids_l: &Layout, dim: usize) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(ids, "gather")?;
         let rank = src_l.dims().len();
         if dim + 1 == rank {
             return self.run_gather_last_dim_f32(ids, src_l, ids_l);
@@ -14271,6 +15666,15 @@ impl BackendStorage for VulkanStorage {
         src_l: &Layout,
         dim: usize,
     ) -> Result<()> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(ids, "scatter_set")?;
+        self.check_same_device(src, "scatter_set")?;
+        // CPU scatter requires a contiguous destination (offset views are
+        // fine) and returns RequiresContiguous otherwise. Reject before any
+        // compact/copy-back so non-contiguous views never corrupt the base.
+        if !dst_l.is_contiguous() {
+            return Err(Error::RequiresContiguous { op: "scatter" }.bt());
+        }
         let rank = dst_l.dims().len();
         if dim + 1 == rank {
             return self.run_scatter_set_last_dim_f32(dst_l, ids, ids_l, src, src_l);
@@ -14311,6 +15715,14 @@ impl BackendStorage for VulkanStorage {
         src_l: &Layout,
         dim: usize,
     ) -> Result<()> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(ids, "scatter_add_set")?;
+        self.check_same_device(src, "scatter_add_set")?;
+        // Same CPU parity rule as scatter_set (CPU Scatter uses op "scatter"
+        // for both in-place variants).
+        if !dst_l.is_contiguous() {
+            return Err(Error::RequiresContiguous { op: "scatter" }.bt());
+        }
         let rank = dst_l.dims().len();
         if dim + 1 == rank {
             return self.run_scatter_add_last_dim_f32(dst_l, ids, ids_l, src, src_l);
@@ -14343,6 +15755,8 @@ impl BackendStorage for VulkanStorage {
         Ok(())
     }
     fn index_select(&self, ids: &Self, src_l: &Layout, ids_l: &Layout, dim: usize) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(ids, "index_select")?;
         self.run_index_select_f32(ids, src_l, ids_l, dim)
     }
     fn index_add(
@@ -14354,9 +15768,18 @@ impl BackendStorage for VulkanStorage {
         src_l: &Layout,
         dim: usize,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(ids, "index_add")?;
+        self.check_same_device(src, "index_add")?;
         if dim + 1 == dst_l.dims().len() {
             let mut out = self.try_clone(dst_l)?;
-            out.run_scatter_add_last_dim_f32(dst_l, ids, ids_l, src, src_l)?;
+            // `out` is a compact contiguous copy of the logical view, so run
+            // the kernel against an offset-0 contiguous layout (CPU index_add
+            // accepts arbitrary destination strides). Passing the original
+            // view layout here made the kernel compact `out` again at the
+            // view's start_offset and copy back out of bounds.
+            let out_l = Layout::contiguous(dst_l.shape());
+            out.run_scatter_add_last_dim_f32(&out_l, ids, ids_l, src, src_l)?;
             return Ok(out);
         }
         let rank = dst_l.dims().len();
@@ -14397,7 +15820,9 @@ impl BackendStorage for VulkanStorage {
         dst_p.run_scatter_add_last_dim_f32(&dst_pl, &ids_p, &ids_pl, &src_p, &src_pl)?;
         let inv_l = dst_pl.permute(&inv_perm)?;
         let mut out = self.try_clone(dst_l)?;
-        dst_p.copy_strided_src(&mut out, dst_l.start_offset(), &inv_l)?;
+        // `out` is compact (offset 0); writing at the view's start_offset
+        // would be out of bounds / misaligned for offset views.
+        dst_p.copy_strided_src(&mut out, 0, &inv_l)?;
         Ok(out)
     }
     fn matmul(
@@ -14407,10 +15832,14 @@ impl BackendStorage for VulkanStorage {
         lhs_l: &Layout,
         rhs_l: &Layout,
     ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(rhs, "matmul")?;
         self.run_matmul_f32(rhs, bmnk, lhs_l, rhs_l)
     }
 
     fn copy_strided_src(&self, dst: &mut Self, dst_offset: usize, src_l: &Layout) -> Result<()> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(dst, "copy_strided_src")?;
         if self.dtype != dst.dtype {
             crate::bail!(
                 "copy with inconsistent dtypes {:?} {:?}",
@@ -14480,6 +15909,8 @@ impl BackendStorage for VulkanStorage {
         src_offset: usize,
         dst_offset: usize,
     ) -> Result<()> {
+        let _ops = self.device.lock_ops();
+        self.check_same_device(dst, "copy2d")?;
         if self.dtype != dst.dtype {
             crate::bail!(
                 "copy2d with inconsistent dtypes {:?} {:?}",
@@ -14544,17 +15975,19 @@ impl BackendStorage for VulkanStorage {
     }
 
     fn const_set(&mut self, scalar: crate::scalar::Scalar, layout: &Layout) -> Result<()> {
+        let _ops = self.device.lock_ops();
         let scalar = scalar_raw_words(scalar, self.dtype, "vulkan const_set")?;
         self.run_raw_fill_inplace(layout, scalar)
     }
 }
 
-/// Serialize GPU tests: all tests share the cached VulkanInner and the
-/// batching backend assumes single-threaded submission; interleaved test
-/// threads corrupt each other's batches (wrong outputs, spurious init
-/// failures). Every libtest test runs on its own thread, so parking the
-/// serial lock in a thread-local held for the thread's lifetime serializes
-/// whole tests without touching the 50+ device call sites.
+/// Serialize GPU tests: all tests share the cached VulkanInner. Cross-thread
+/// device use is now serialized by `VulkanOpLock`, but keeping tests parked on
+/// a thread-local serial lock keeps them deterministic and avoids contention on
+/// process-global state (seed, pools) between test threads. Every libtest test
+/// runs on its own thread, so parking the serial lock in a thread-local held
+/// for the thread's lifetime serializes whole tests without touching the 50+
+/// device call sites.
 #[cfg(test)]
 fn vulkan_acquire_test_serial_slot() {
     use std::cell::RefCell;
@@ -14687,6 +16120,9 @@ impl BackendDevice for VulkanDevice {
             instance
                 .get_physical_device_properties2(physical_device, &mut physical_device_properties);
         }
+        let memory_properties =
+            unsafe { instance.get_physical_device_memory_properties(physical_device) };
+        let device_heap_bytes = vulkan_device_heap_bytes(&memory_properties);
         let max_workgroup_invocations = physical_device_properties
             .properties
             .limits
@@ -14801,6 +16237,7 @@ impl BackendDevice for VulkanDevice {
         let robust_buffer_access = physical_features2.features.robust_buffer_access == vk::TRUE;
         let shader_int64 = physical_features2.features.shader_int64 == vk::TRUE;
         let shader_float64 = physical_features2.features.shader_float64 == vk::TRUE;
+        let shader_float16 = vulkan12_features.shader_float16 == vk::TRUE;
         let vulkan_memory_model = vulkan12_features.vulkan_memory_model == vk::TRUE;
         let integer_dot_product = integer_dot_features.shader_integer_dot_product == vk::TRUE
             && integer_dot_properties.integer_dot_product4x8_bit_packed_signed_accelerated
@@ -14972,6 +16409,7 @@ impl BackendDevice for VulkanDevice {
             );
         }
         let inner = Arc::new(VulkanInner {
+            op_lock: Arc::new(VulkanOpLock::new()),
             ordinal,
             physical_device_name,
             physical_device_type,
@@ -14981,6 +16419,7 @@ impl BackendDevice for VulkanDevice {
             vendor_id,
             integer_dot_product,
             shader_float64,
+            shader_float16,
             cooperative_matrix,
             coopmat_int8,
             coopmat_int8_k,
@@ -15006,21 +16445,21 @@ impl BackendDevice for VulkanDevice {
             transfer_queue,
             allocator: Mutex::new(Some(allocator)),
             seed_value: RwLock::new(299_792_458),
-            pipeline_cache: Mutex::new(HashMap::default()),
+            pipeline_cache: Mutex::new(VulkanPipelineCacheState::new()),
             pending_submissions: Mutex::new(Vec::new()),
             active_compute_batch: Mutex::new(None),
             active_transfer_batch: Mutex::new(None),
             reusable_compute_submissions: Mutex::new(Vec::new()),
             reusable_transfer_submissions: Mutex::new(Vec::new()),
             submit_sync: VulkanQueueSubmitSync::new(),
-            deferred_buffer_frees: Mutex::new(Vec::new()),
+            deferred_buffer_frees: Mutex::new(VulkanDeferredFreeList::new()),
             alloc_cleanup_debt: AtomicU32::new(0),
             upload_staging_pool: Mutex::new(HashMap::default()),
             readback_staging_pool: Mutex::new(HashMap::default()),
             staging_pending_return: Mutex::new(Vec::new()),
             gpu_buffer_pool: Mutex::new(HashMap::default()),
             gpu_pool_bytes: AtomicUsize::new(0),
-            pool_flush_bypass: AtomicBool::new(false),
+            pool_budgets: VulkanPoolBudgets::from_heap_bytes(device_heap_bytes),
             gpu_pool_last_activity_ms: AtomicU64::new(vulkan_pool_clock_ms()),
             gpu_profile,
             next_buffer_seq: AtomicU64::new(1),
@@ -15066,6 +16505,7 @@ impl BackendDevice for VulkanDevice {
     }
 
     fn zeros_impl(&self, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        let _ops = self.lock_ops();
         let count = shape.elem_count();
         let size = byte_len(dtype, count, "vulkan zeros")?;
         // Vulkan can't allocate 0-byte buffers; use a 1-byte dummy for empty shapes.
@@ -15087,6 +16527,7 @@ impl BackendDevice for VulkanDevice {
     }
 
     unsafe fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        let _ops = self.lock_ops();
         let count = shape.elem_count();
         let size = byte_len(dtype, count, "vulkan alloc_uninit")?;
         // Vulkan can't allocate 0-byte buffers; use a 1-byte dummy for empty shapes.
@@ -15103,6 +16544,7 @@ impl BackendDevice for VulkanDevice {
     }
 
     fn storage_from_slice<T: WithDType>(&self, data: &[T]) -> Result<Self::Storage> {
+        let _ops = self.lock_ops();
         if data.is_empty() {
             return self.storage_from_cpu_storage(&T::to_cpu_storage(data));
         }
@@ -15124,6 +16566,7 @@ impl BackendDevice for VulkanDevice {
     }
 
     fn storage_from_cpu_storage(&self, storage: &CpuStorage) -> Result<Self::Storage> {
+        let _ops = self.lock_ops();
         let (dtype, count, bytes) = cpu_storage_to_bytes(storage)?;
         // Weights at/above this size are given a dedicated exact-sized block so
         // they do not leave intra-block slack when sub-allocated into shared
@@ -15149,6 +16592,7 @@ impl BackendDevice for VulkanDevice {
     }
 
     fn storage_from_cpu_storage_owned(&self, storage: CpuStorage) -> Result<Self::Storage> {
+        let _ops = self.lock_ops();
         self.storage_from_cpu_storage(&storage)
     }
 
@@ -15159,6 +16603,7 @@ impl BackendDevice for VulkanDevice {
         min: f64,
         max: f64,
     ) -> Result<Self::Storage> {
+        let _ops = self.lock_ops();
         self.rand_uniform_gpu(shape, dtype, min, max)
     }
 
@@ -15169,10 +16614,12 @@ impl BackendDevice for VulkanDevice {
         mean: f64,
         std: f64,
     ) -> Result<Self::Storage> {
+        let _ops = self.lock_ops();
         self.rand_normal_gpu(shape, dtype, mean, std)
     }
 
     fn set_seed(&self, seed: u64) -> Result<()> {
+        let _ops = self.lock_ops();
         let mut guard = self
             .inner
             .seed_value
@@ -15183,6 +16630,7 @@ impl BackendDevice for VulkanDevice {
     }
 
     fn get_current_seed(&self) -> Result<u64> {
+        let _ops = self.lock_ops();
         let guard = self
             .inner
             .seed_value
@@ -15192,6 +16640,7 @@ impl BackendDevice for VulkanDevice {
     }
 
     fn synchronize(&self) -> Result<()> {
+        let _ops = self.lock_ops();
         self.synchronize_pending()
     }
 }
@@ -16312,6 +17761,593 @@ mod tests {
                 "f64 mismatch at [{i}]: got {g:e}, expected {e:e}, rel_err {rel:e}"
             );
         }
+    }
+
+    fn scatter_test_cpu_tensor(
+        vals: &[f32],
+        dims: &[usize],
+        dtype: DType,
+    ) -> Result<crate::Tensor> {
+        let t =
+            crate::Tensor::from_vec(vals.to_vec(), Shape::from_dims(dims), &crate::Device::Cpu)?;
+        if dtype == DType::F32 {
+            Ok(t)
+        } else {
+            t.to_dtype(dtype)
+        }
+    }
+
+    fn scatter_test_storage(
+        device: &VulkanDevice,
+        vals: &[f32],
+        dtype: DType,
+    ) -> Result<VulkanStorage> {
+        let cpu = match dtype {
+            DType::F32 => CpuStorage::F32(vals.to_vec()),
+            DType::F16 => CpuStorage::F16(vals.iter().map(|&v| half::f16::from_f32(v)).collect()),
+            DType::BF16 => {
+                CpuStorage::BF16(vals.iter().map(|&v| half::bf16::from_f32(v)).collect())
+            }
+            _ => crate::bail!("unsupported test dtype {dtype:?}"),
+        };
+        device.storage_from_cpu_storage(&cpu)
+    }
+
+    fn scatter_test_to_f32(storage: &VulkanStorage) -> Result<Vec<f32>> {
+        match storage.to_cpu_storage()? {
+            CpuStorage::F32(v) => Ok(v),
+            CpuStorage::F16(v) => Ok(v.iter().map(|x| x.to_f32()).collect()),
+            CpuStorage::BF16(v) => Ok(v.iter().map(|x| x.to_f32()).collect()),
+            other => crate::bail!("unexpected test dtype {other:?}"),
+        }
+    }
+
+    fn scatter_test_ids(device: &VulkanDevice, vals: &[u32]) -> Result<VulkanStorage> {
+        device.storage_from_cpu_storage(&CpuStorage::U32(vals.to_vec()))
+    }
+
+    fn scatter_test_close(got: &[f32], want: &[f32], tol: f32, ctx: &str) {
+        assert_eq!(got.len(), want.len(), "{ctx}: length mismatch");
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(
+                (g - w).abs() <= tol,
+                "{ctx}: mismatch at {i}: got {g}, want {w}"
+            );
+        }
+    }
+
+    fn scatter_test_view_flat_indices(view_l: &Layout) -> Vec<bool> {
+        let dims = view_l.dims();
+        let strides = view_l.stride();
+        let count = view_l.shape().elem_count();
+        let mut inside = vec![false; view_l.start_offset() + count.max(1)];
+        let mut coords = vec![0usize; dims.len()];
+        for _ in 0..count {
+            let off = view_l.start_offset()
+                + coords
+                    .iter()
+                    .zip(strides.iter())
+                    .map(|(c, s)| c * s)
+                    .sum::<usize>();
+            if off < inside.len() {
+                inside[off] = true;
+            }
+            for d in (0..coords.len()).rev() {
+                coords[d] += 1;
+                if coords[d] < dims[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+        inside
+    }
+
+    fn scatter_test_index_add_view(
+        device: &VulkanDevice,
+        dtype: DType,
+        base_vals: &[f32],
+        cpu_view: &crate::Tensor,
+        ids_vals: &[u32],
+        src_vals: &[f32],
+        src_dims: &[usize],
+        dim: usize,
+    ) -> Result<()> {
+        let tol = if dtype == DType::F32 { 1e-5 } else { 2e-2 };
+        let base = scatter_test_storage(device, base_vals, dtype)?;
+        let base_before = scatter_test_to_f32(&base)?;
+        let view_l = cpu_view.layout().clone();
+        let ids_l = Layout::contiguous((ids_vals.len(),));
+        let src_l = Layout::contiguous(Shape::from_dims(src_dims));
+        let ids = scatter_test_ids(device, ids_vals)?;
+        let src = scatter_test_storage(device, src_vals, dtype)?;
+        let out = base.index_add(&view_l, &ids, &ids_l, &src, &src_l, dim)?;
+        let got = scatter_test_to_f32(&out)?;
+        let cpu_ids = crate::Tensor::from_vec(
+            ids_vals.to_vec(),
+            Shape::from_dims(&[ids_vals.len()]),
+            &crate::Device::Cpu,
+        )?;
+        let cpu_src = scatter_test_cpu_tensor(src_vals, src_dims, dtype)?;
+        let want = cpu_view
+            .index_add(&cpu_ids, &cpu_src, dim)?
+            .flatten_all()?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?;
+        scatter_test_close(
+            &got,
+            &want,
+            tol,
+            &format!("index_add view {dtype:?} dim={dim}"),
+        );
+        let base_after = scatter_test_to_f32(&base)?;
+        assert_eq!(base_after, base_before, "index_add mutated base storage");
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scatter_test_inplace_view(
+        device: &VulkanDevice,
+        dtype: DType,
+        base_vals: &[f32],
+        cpu_base: &crate::Tensor,
+        cpu_view: &crate::Tensor,
+        ids_vals: &[u32],
+        ids_dims: &[usize],
+        src_vals: &[f32],
+        src_dims: &[usize],
+        dim: usize,
+        add: bool,
+    ) -> Result<()> {
+        let tol = if dtype == DType::F32 { 1e-5 } else { 2e-2 };
+        let mut base = scatter_test_storage(device, base_vals, dtype)?;
+        let base_before = scatter_test_to_f32(&base)?;
+        let view_l = cpu_view.layout().clone();
+        let ids_l = Layout::contiguous(Shape::from_dims(ids_dims));
+        let src_l = Layout::contiguous(Shape::from_dims(src_dims));
+        let ids = scatter_test_ids(device, ids_vals)?;
+        let src = scatter_test_storage(device, src_vals, dtype)?;
+        if add {
+            base.scatter_add_set(&view_l, &ids, &ids_l, &src, &src_l, dim)?;
+        } else {
+            base.scatter_set(&view_l, &ids, &ids_l, &src, &src_l, dim)?;
+        }
+        let got = scatter_test_to_f32(&base)?;
+        let cpu_ids = crate::Tensor::from_vec(
+            ids_vals.to_vec(),
+            Shape::from_dims(ids_dims),
+            &crate::Device::Cpu,
+        )?;
+        let cpu_src = scatter_test_cpu_tensor(src_vals, src_dims, dtype)?;
+        if add {
+            cpu_view.scatter_add_set(&cpu_ids, &cpu_src, dim)?;
+        } else {
+            cpu_view.scatter_set(&cpu_ids, &cpu_src, dim)?;
+        }
+        let want = cpu_base
+            .flatten_all()?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?;
+        scatter_test_close(
+            &got,
+            &want,
+            tol,
+            &format!(
+                "{} view {dtype:?} dim={dim}",
+                if add {
+                    "scatter_add_set"
+                } else {
+                    "scatter_set"
+                }
+            ),
+        );
+        let inside = scatter_test_view_flat_indices(&view_l);
+        for (i, &g) in got.iter().enumerate() {
+            if i >= inside.len() || !inside[i] {
+                assert_eq!(
+                    g,
+                    base_before[i],
+                    "{} view {dtype:?} dim={dim}: outside-view base element {i} changed",
+                    if add {
+                        "scatter_add_set"
+                    } else {
+                        "scatter_set"
+                    }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_index_add_offset_views_match_cpu() -> Result<()> {
+        let device = VulkanDevice::new(0)?;
+        let dtypes = [DType::F32, DType::F16, DType::BF16];
+        // fixcheck index_add_offset repro:
+        // t.reshape(20).narrow(0,3,6).reshape(2,3).index_add(ids, src, 1)
+        for dtype in dtypes {
+            let base_vals: Vec<f32> = (0..20).map(|i| i as f32).collect();
+            let cpu_base = scatter_test_cpu_tensor(&base_vals, &[20], dtype)?;
+            let cpu_view = cpu_base
+                .reshape(20)?
+                .narrow(0, 3, 6)?
+                .reshape((2usize, 3usize))?;
+            scatter_test_index_add_view(
+                &device,
+                dtype,
+                &base_vals,
+                &cpu_view,
+                &[0, 1, 2],
+                &[1.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+                &[2, 3],
+                1,
+            )?;
+        }
+        // Rank-3 offset view: last-dim and non-last-dim paths, duplicate ids.
+        let base_vals: Vec<f32> = (0..36).map(|i| (i % 13) as f32 * 0.5 - 3.0).collect();
+        for dtype in dtypes {
+            let cpu_base = scatter_test_cpu_tensor(&base_vals, &[3, 4, 3], dtype)?;
+            let cpu_view = cpu_base.narrow(0, 1, 2)?; // shape (2,4,3), offset 12
+            scatter_test_index_add_view(
+                &device,
+                dtype,
+                &base_vals,
+                &cpu_view,
+                &[0, 1],
+                &[
+                    1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0,
+                    -1.0,
+                ],
+                &[2, 4, 2],
+                2,
+            )?;
+            scatter_test_index_add_view(
+                &device,
+                dtype,
+                &base_vals,
+                &cpu_view,
+                &[1, 0],
+                &[
+                    1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0, -1.0, 0.25, 1.5,
+                ],
+                &[2, 2, 3],
+                1,
+            )?;
+        }
+        // Rank-4 offset view, non-last dim.
+        let base_vals4: Vec<f32> = (0..48).map(|i| (i % 11) as f32 * 0.5 - 2.5).collect();
+        for dtype in dtypes {
+            let cpu_base = scatter_test_cpu_tensor(&base_vals4, &[2, 2, 3, 4], dtype)?;
+            let cpu_view = cpu_base.narrow(1, 1, 1)?; // shape (2,1,3,4), offset 12
+            scatter_test_index_add_view(
+                &device,
+                dtype,
+                &base_vals4,
+                &cpu_view,
+                &[1, 0],
+                &[
+                    1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0,
+                    -1.0,
+                ],
+                &[2, 1, 2, 4],
+                2,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_index_add_noncontiguous_views_match_cpu() -> Result<()> {
+        let device = VulkanDevice::new(0)?;
+        let dtypes = [DType::F32, DType::F16, DType::BF16];
+        let base_vals: Vec<f32> = (0..12).map(|i| (i % 7) as f32 * 0.5 - 1.5).collect();
+        for dtype in dtypes {
+            let cpu_base = scatter_test_cpu_tensor(&base_vals, &[4, 3], dtype)?;
+            let cpu_view = cpu_base.narrow(0, 1, 2)?.transpose(0, 1)?; // (3,2)
+            assert!(!cpu_view.is_contiguous());
+            // last dim
+            scatter_test_index_add_view(
+                &device,
+                dtype,
+                &base_vals,
+                &cpu_view,
+                &[1, 0],
+                &[1.0, 0.5, 2.0, -1.0, 0.25, 1.5],
+                &[3, 2],
+                1,
+            )?;
+            // non-last dim
+            scatter_test_index_add_view(
+                &device,
+                dtype,
+                &base_vals,
+                &cpu_view,
+                &[2, 0],
+                &[1.0, 0.5, 2.0, -1.0],
+                &[2, 2],
+                0,
+            )?;
+        }
+        // Rank-3 transposed view (non-contiguous), last and non-last dim.
+        let base_vals3: Vec<f32> = (0..24).map(|i| (i % 9) as f32 * 0.5 - 2.0).collect();
+        for dtype in dtypes {
+            let cpu_base = scatter_test_cpu_tensor(&base_vals3, &[2, 3, 4], dtype)?;
+            let cpu_view = cpu_base.transpose(1, 2)?; // (2,4,3), strides (12,1,4)
+            assert!(!cpu_view.is_contiguous());
+            scatter_test_index_add_view(
+                &device,
+                dtype,
+                &base_vals3,
+                &cpu_view,
+                &[2, 0, 1],
+                &[
+                    1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0,
+                    -1.0, 0.25, 1.5, 1.0, 0.5, 2.0, -1.0, 0.25, 1.5,
+                ],
+                &[2, 4, 3],
+                2,
+            )?;
+            scatter_test_index_add_view(
+                &device,
+                dtype,
+                &base_vals3,
+                &cpu_view,
+                &[3, 1, 0, 2],
+                &[
+                    1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0,
+                    -1.0, 0.25, 1.5, 1.0, 0.5, 2.0, -1.0, 0.25, 1.5,
+                ],
+                &[2, 4, 3],
+                1,
+            )?;
+        }
+        // Rank-4 transposed view (non-contiguous), last dim.
+        let base_vals4: Vec<f32> = (0..48).map(|i| (i % 11) as f32 * 0.5 - 2.5).collect();
+        for dtype in dtypes {
+            let cpu_base = scatter_test_cpu_tensor(&base_vals4, &[2, 2, 3, 4], dtype)?;
+            let cpu_view = cpu_base.transpose(1, 2)?; // (2,3,2,4)
+            assert!(!cpu_view.is_contiguous());
+            scatter_test_index_add_view(
+                &device,
+                dtype,
+                &base_vals4,
+                &cpu_view,
+                &[3, 1, 0, 2],
+                &[
+                    1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0,
+                    -1.0, 0.25, 1.5, 1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0, -1.0, 0.25,
+                    1.5, 1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5,
+                    2.0, -1.0, 0.25, 1.5,
+                ],
+                &[2, 3, 2, 4],
+                3,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_scatter_set_offset_views_match_cpu() -> Result<()> {
+        let device = VulkanDevice::new(0)?;
+        let dtypes = [DType::F32, DType::F16, DType::BF16];
+        // Rank-2 offset view, last dim.
+        let base_vals: Vec<f32> = (0..20).map(|i| (i % 13) as f32 * 0.5 - 3.0).collect();
+        for dtype in dtypes {
+            for add in [false, true] {
+                let cpu_base = scatter_test_cpu_tensor(&base_vals, &[4, 5], dtype)?;
+                let cpu_view = cpu_base.narrow(0, 1, 2)?; // (2,5), offset 5
+                scatter_test_inplace_view(
+                    &device,
+                    dtype,
+                    &base_vals,
+                    &cpu_base,
+                    &cpu_view,
+                    &[4, 1, 2, 0],
+                    &[2, 2],
+                    &[1.0, 0.5, 2.0, -1.0],
+                    &[2, 2],
+                    1,
+                    add,
+                )?;
+            }
+        }
+        // Rank-3 offset view, non-last dim (permute branch).
+        let base_vals3: Vec<f32> = (0..36).map(|i| (i % 17) as f32 * 0.5 - 4.0).collect();
+        for dtype in dtypes {
+            for add in [false, true] {
+                let cpu_base = scatter_test_cpu_tensor(&base_vals3, &[3, 4, 3], dtype)?;
+                let cpu_view = cpu_base.narrow(0, 1, 2)?; // (2,4,3), offset 12
+                scatter_test_inplace_view(
+                    &device,
+                    dtype,
+                    &base_vals3,
+                    &cpu_base,
+                    &cpu_view,
+                    &[0, 1, 2, 1, 2, 3, 2, 3, 0, 3, 0, 1],
+                    &[2, 2, 3],
+                    &[
+                        1.0, 0.5, 2.0, -1.0, 0.25, 1.5, 1.0, 0.5, 2.0, -1.0, 0.25, 1.5,
+                    ],
+                    &[2, 2, 3],
+                    1,
+                    add,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_scatter_set_rejects_noncontiguous_dst_like_cpu() -> Result<()> {
+        let device = VulkanDevice::new(0)?;
+        let base_vals: Vec<f32> = (0..12).map(|i| i as f32 * 0.5 - 2.0).collect();
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let mut base = scatter_test_storage(&device, &base_vals, dtype)?;
+            let base_before = scatter_test_to_f32(&base)?;
+            let ids_vals = vec![0u32, 1, 1, 0, 1, 1];
+            let ids_l = Layout::contiguous((3usize, 2usize));
+            let ids = scatter_test_ids(&device, &ids_vals)?;
+            let src_vals = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+            let src_l = Layout::contiguous((3usize, 2usize));
+            let src = scatter_test_storage(&device, &src_vals, dtype)?;
+            let cpu_base = scatter_test_cpu_tensor(&base_vals, &[4, 3], dtype)?;
+            let cpu_view = cpu_base.narrow(0, 1, 2)?.transpose(0, 1)?; // (3,2), non-contig
+            let view_l = cpu_view.layout().clone();
+            assert!(!view_l.is_contiguous());
+            let cpu_ids = crate::Tensor::from_vec(
+                ids_vals.clone(),
+                Shape::from_dims(&[3, 2]),
+                &crate::Device::Cpu,
+            )?;
+            let cpu_src = scatter_test_cpu_tensor(&src_vals, &[3, 2], dtype)?;
+            for add in [false, true] {
+                let got_err = match if add {
+                    base.scatter_add_set(&view_l, &ids, &ids_l, &src, &src_l, 1)
+                } else {
+                    base.scatter_set(&view_l, &ids, &ids_l, &src, &src_l, 1)
+                } {
+                    Ok(()) => crate::bail!(
+                        "{} accepted non-contiguous dst ({dtype:?})",
+                        if add {
+                            "scatter_add_set"
+                        } else {
+                            "scatter_set"
+                        }
+                    ),
+                    Err(e) => e,
+                };
+                let cpu_err = match if add {
+                    cpu_view.scatter_add_set(&cpu_ids, &cpu_src, 1)
+                } else {
+                    cpu_view.scatter_set(&cpu_ids, &cpu_src, 1)
+                } {
+                    Ok(()) => crate::bail!(
+                        "CPU {} accepted non-contiguous dst ({dtype:?})",
+                        if add {
+                            "scatter_add_set"
+                        } else {
+                            "scatter_set"
+                        }
+                    ),
+                    Err(e) => e,
+                };
+                assert_eq!(format!("{got_err}"), format!("{cpu_err}"));
+            }
+            let base_after = scatter_test_to_f32(&base)?;
+            assert_eq!(base_after, base_before, "rejected scatter mutated base");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_scatter_tensor_views_match_cpu() -> Result<()> {
+        let device = crate::Device::new_vulkan(0)?;
+        let cpu = crate::Device::Cpu;
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let tol = if dtype == DType::F32 { 1e-5 } else { 2e-2 };
+            let dtn = format!("{dtype:?}");
+            // fixcheck repro through the Tensor API.
+            let base_vals: Vec<f32> = (0..20).map(|i| i as f32).collect();
+            let base_cpu = crate::Tensor::from_vec(base_vals.clone(), 20, &cpu)?.to_dtype(dtype)?;
+            let view_cpu = base_cpu
+                .reshape(20)?
+                .narrow(0, 3, 6)?
+                .reshape((2usize, 3usize))?;
+            let ids_cpu = crate::Tensor::new(vec![0u32, 1, 2], &cpu)?;
+            let src_vals = vec![1.0f32, 1.0, 1.0, 2.0, 2.0, 2.0];
+            let src_cpu =
+                crate::Tensor::from_vec(src_vals, (2usize, 3usize), &cpu)?.to_dtype(dtype)?;
+            let want = view_cpu
+                .index_add(&ids_cpu, &src_cpu, 1)?
+                .to_dtype(DType::F32)?
+                .to_device(&cpu)?;
+            let base = base_cpu.to_device(&device)?;
+            let view = base
+                .reshape(20)?
+                .narrow(0, 3, 6)?
+                .reshape((2usize, 3usize))?;
+            let ids = ids_cpu.to_device(&device)?;
+            let src = src_cpu.to_device(&device)?;
+            let got = view
+                .index_add(&ids, &src, 1)?
+                .to_device(&cpu)?
+                .to_dtype(DType::F32)?;
+            let got_v = got.flatten_all()?.to_vec1::<f32>()?;
+            let want_v = want.flatten_all()?.to_vec1::<f32>()?;
+            scatter_test_close(
+                &got_v,
+                &want_v,
+                tol,
+                &format!("tensor index_add repro {dtn}"),
+            );
+            // Transposed destination view: index_add must match CPU.
+            let base2_vals: Vec<f32> = (0..12).map(|i| i as f32 * 0.5 - 1.5).collect();
+            let base2_cpu =
+                crate::Tensor::from_vec(base2_vals, (4usize, 3usize), &cpu)?.to_dtype(dtype)?;
+            let view2_cpu = base2_cpu.narrow(0, 1, 2)?.transpose(0, 1)?;
+            let ids2_cpu = crate::Tensor::new(vec![1u32, 0], &cpu)?;
+            let src2_vals = vec![1.0f32, 0.5, 2.0, -1.0, 0.25, 1.5];
+            let src2_cpu =
+                crate::Tensor::from_vec(src2_vals, (3usize, 2usize), &cpu)?.to_dtype(dtype)?;
+            let sids_vals = vec![0u32, 1, 1, 0, 1, 1];
+            let sids_cpu = crate::Tensor::from_vec(sids_vals, (3usize, 2usize), &cpu)?;
+            let want2 = view2_cpu
+                .index_add(&ids2_cpu, &src2_cpu, 1)?
+                .to_dtype(DType::F32)?
+                .to_device(&cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let base2 = base2_cpu.to_device(&device)?;
+            let view2 = base2.narrow(0, 1, 2)?.transpose(0, 1)?;
+            let ids2 = ids2_cpu.to_device(&device)?;
+            let src2 = src2_cpu.to_device(&device)?;
+            let sids = sids_cpu.to_device(&device)?;
+            let got2 = view2
+                .index_add(&ids2, &src2, 1)?
+                .to_device(&cpu)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            scatter_test_close(
+                &got2,
+                &want2,
+                tol,
+                &format!("tensor index_add transposed dst {dtn}"),
+            );
+            // Out-of-place scatter_add on transposed dst view.
+            let out_cpu = view2_cpu
+                .scatter_add(&sids_cpu, &src2_cpu, 1)?
+                .to_dtype(DType::F32)?
+                .to_device(&cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let out_got = view2
+                .scatter_add(&sids, &src2, 1)?
+                .to_device(&cpu)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            scatter_test_close(
+                &out_got,
+                &out_cpu,
+                tol,
+                &format!("tensor scatter_add transposed dst {dtn}"),
+            );
+            // In-place scatter_set on non-contiguous dst must error like CPU
+            // (last-dim path so tensor-level use_gpu_comp is not taken).
+            let base3 = base2_cpu.to_device(&device)?;
+            let view3 = base3.narrow(0, 1, 2)?.transpose(0, 1)?;
+            let err = match view3.scatter_set(&sids, &src2, 1) {
+                Ok(()) => crate::bail!("vulkan scatter_set accepted non-contiguous dst {dtn}"),
+                Err(e) => e,
+            };
+            let cpu_err = match view2_cpu.scatter_set(&sids_cpu, &src2_cpu, 1) {
+                Ok(()) => crate::bail!("CPU scatter_set accepted non-contiguous dst {dtn}"),
+                Err(e) => e,
+            };
+            assert_eq!(format!("{err}"), format!("{cpu_err}"));
+        }
+        Ok(())
     }
 
     #[test]
@@ -17671,6 +19707,212 @@ mod tests {
                 "paged f16 mismatch: cu_q={cu_q:?} cu_k={cu_k:?} block_table={block_table:?} causal={causal} err={err}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_op_lock_is_reentrant_and_serializes_threads() {
+        let lock = Arc::new(VulkanOpLock::new());
+        let outer = lock.lock_arc();
+        let inner = lock.lock_arc();
+        let worker_lock = Arc::clone(&lock);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).expect("main dropped started channel");
+            let _guard = worker_lock.lock_arc();
+            tx.send(()).expect("main dropped completion channel");
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker did not start");
+        // Wait until the worker is parked inside the contended lock path: this
+        // is deterministic proof it is blocked while this thread holds the lock
+        // (no sleep/timing guesswork).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while lock.waiter_count() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker never parked on the contended op lock"
+            );
+            std::thread::yield_now();
+        }
+        assert!(rx.try_recv().is_err(), "worker acquired a held lock");
+        drop(inner);
+        assert!(
+            rx.try_recv().is_err(),
+            "worker acquired with one depth held"
+        );
+        assert_eq!(lock.waiter_count(), 1, "worker should still be parked");
+        drop(outer);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker did not acquire the lock after the last guard dropped");
+        worker.join().expect("worker panicked");
+    }
+
+    #[test]
+    fn vulkan_cross_device_ops_are_rejected() -> Result<()> {
+        let dev0 = VulkanDevice::new(0)?;
+        // Ordinal 1 falls back to the first physical device on single-GPU
+        // hosts, but the cache is keyed by ordinal, so this is still a
+        // distinct VulkanInner/op_lock (the cross-device mismatch case).
+        let dev1 = VulkanDevice::new(1)?;
+        assert!(
+            !dev0.same_device(&dev1),
+            "ordinal-keyed device cache must yield distinct Vulkan devices"
+        );
+        let a = dev0.storage_from_slice(&[5.0f32, 6.0, 7.0, 8.0])?;
+        let b = dev1.storage_from_slice(&[1.0f32, 2.0, 3.0, 4.0])?;
+        let l = Layout::contiguous((2usize, 2usize));
+        let assert_mismatch = |err: Error, op: &str| {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("device mismatch") && msg.contains(op),
+                "expected device mismatch for {op}, got: {msg}"
+            );
+        };
+        assert_mismatch(
+            a.matmul_bias(&b, &b, (1, 2, 2, 2), &l, &l).unwrap_err(),
+            "matmul_bias",
+        );
+        assert_mismatch(
+            a.ggml_rope(&l, &b, &l, 2, 10000.0, 0).unwrap_err(),
+            "ggml_rope",
+        );
+        assert_mismatch(
+            a.quantized_matmul(GgmlDType::Q8_0, &Shape::from((2, 2)), &b, &l)
+                .unwrap_err(),
+            "quantized_matmul",
+        );
+        assert_mismatch(
+            VulkanStorage::flash_attn(&a, &l, &b, &l, &b, &l, 1.0, false).unwrap_err(),
+            "flash_attn",
+        );
+        // Cross-device transfer CPU-stages and succeeds in both directions
+        // (matches CUDA/WGPU `Tensor::to_device` semantics).
+        let b_on_dev0 = dev0.transfer_to_device(&b)?;
+        assert!(b_on_dev0.device().same_device(&dev0));
+        assert_eq!(b_on_dev0.dtype(), DType::F32);
+        assert_eq!(b_on_dev0.count, 4);
+        assert_eq!(
+            b_on_dev0.to_cpu_storage()?.as_slice::<f32>()?,
+            [1.0f32, 2.0, 3.0, 4.0].as_slice()
+        );
+        let a_on_dev1 = dev1.transfer_to_device(&a)?;
+        assert!(a_on_dev1.device().same_device(&dev1));
+        assert_eq!(a_on_dev1.dtype(), DType::F32);
+        assert_eq!(a_on_dev1.count, 4);
+        assert_eq!(
+            a_on_dev1.to_cpu_storage()?.as_slice::<f32>()?,
+            [5.0f32, 6.0, 7.0, 8.0].as_slice()
+        );
+        assert_mismatch(
+            quantize_f32_storage_to_q8_0(&dev0, &b, 32).unwrap_err(),
+            "vulkan quantize_q8_0",
+        );
+        let mut b_mut = b.clone();
+        assert_mismatch(
+            <VulkanStorage as BackendStorage>::copy_strided_src(&a, &mut b_mut, 0, &l).unwrap_err(),
+            "copy_strided_src",
+        );
+        assert_mismatch(
+            <VulkanStorage as BackendStorage>::cmp(&a, CmpOp::Eq, &b, &l, &l).unwrap_err(),
+            "cmp",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_extrema_offset_views_match_cpu() -> Result<()> {
+        let device = VulkanDevice::new(0)?;
+        let dtypes = [DType::U8, DType::U32, DType::I64, DType::F64];
+        let ops = [
+            ReduceOp::Max,
+            ReduceOp::Min,
+            ReduceOp::ArgMax,
+            ReduceOp::ArgMin,
+        ];
+        let shapes: [&[usize]; 2] = [&[3, 4], &[2, 3, 4]];
+        let offsets = [1usize, 3, 7];
+        for &dtype in &dtypes {
+            if dtype == DType::F64 && !device.shader_float64_supported() {
+                eprintln!("SKIP: shaderFloat64 not supported");
+                continue;
+            }
+            for shape in shapes {
+                let elem_count: usize = shape.iter().product();
+                for &offset in &offsets {
+                    let base_len = offset + elem_count;
+                    // 13 is coprime with 31, so values are distinct across the
+                    // whole base tensor (base_len <= 7 + 24 = 31) and argmax/
+                    // argmin have a unique answer.
+                    let raw: Vec<u32> = (0..base_len).map(|i| ((i * 13 + 5) % 31) as u32).collect();
+                    let cpu = match dtype {
+                        DType::U8 => CpuStorage::U8(raw.iter().map(|&v| v as u8).collect()),
+                        DType::U32 => CpuStorage::U32(raw.clone()),
+                        DType::I64 => CpuStorage::I64(raw.iter().map(|&v| v as i64).collect()),
+                        DType::F64 => {
+                            CpuStorage::F64(raw.iter().map(|&v| v as f64 * 0.5 - 4.0).collect())
+                        }
+                        _ => unreachable!(),
+                    };
+                    let vk = device.storage_from_cpu_storage(&cpu)?;
+                    let layout = Layout::contiguous_with_offset(Shape::from_dims(shape), offset);
+                    for dim in 0..shape.len() {
+                        for &op in &ops {
+                            let got = vk.reduce_op(op, &layout, &[dim])?;
+                            let want = <CpuStorage as BackendStorage>::reduce_op(
+                                &cpu,
+                                op,
+                                &layout,
+                                &[dim],
+                            )?;
+                            let got_cpu = got.to_cpu_storage()?;
+                            let ctx = format!(
+                                "{dtype:?} shape={shape:?} offset={offset} dim={dim} op={op:?}"
+                            );
+                            match (&got_cpu, &want) {
+                                (CpuStorage::U8(a), CpuStorage::U8(b)) => {
+                                    assert_eq!(a, b, "{ctx}")
+                                }
+                                (CpuStorage::U32(a), CpuStorage::U32(b)) => {
+                                    assert_eq!(a, b, "{ctx}")
+                                }
+                                (CpuStorage::I64(a), CpuStorage::I64(b)) => {
+                                    assert_eq!(a, b, "{ctx}")
+                                }
+                                (CpuStorage::F64(a), CpuStorage::F64(b)) => {
+                                    assert_eq!(a.len(), b.len(), "{ctx}");
+                                    for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                                        assert!(
+                                            (x - y).abs() <= 1e-12,
+                                            "{ctx}: index {i}: got {x}, want {y}"
+                                        );
+                                    }
+                                }
+                                (g, w) => {
+                                    panic!("{ctx}: dtype mismatch got {g:?} want {w:?}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_split_binary_offsets_rejects_u32_overflow() -> Result<()> {
+        let (misalign, aext, bext, dext) = split_binary_offsets(0x1234_5678, 0x9a_bcde, 0x12_3456)?;
+        assert_eq!(misalign, 0x5678_de56);
+        assert_eq!(aext, 0x1234);
+        assert_eq!(bext, 0x9abc);
+        assert_eq!(dext, 0x1234);
+        let overflow = u32::MAX as usize + 1;
+        assert!(split_binary_offsets(overflow, 0, 0).is_err());
+        assert!(split_binary_offsets(0, overflow, 0).is_err());
+        assert!(split_binary_offsets(0, 0, overflow).is_err());
         Ok(())
     }
 }
