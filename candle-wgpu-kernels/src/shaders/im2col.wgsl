@@ -1,5 +1,5 @@
-#include "common_decls.tmpl"
 enable f16;
+#include "common_decls.tmpl"
 
 @group(0) @binding(0)
 #if defined(INPUT_F32)

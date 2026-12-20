@@ -3962,16 +3962,6 @@ fn linear_dispatch_workgroups(device: &WgpuDevice, total_items: u32) -> (u32, u3
     compute_2d_workgroups(total_wg, max_per_dim)
 }
 
-fn nearest_interp_weights(in_size: usize, out_size: usize) -> Vec<f32> {
-    let mut weights = vec![0f32; in_size * out_size];
-    let scale = in_size as f64 / out_size as f64;
-    for out_idx in 0..out_size {
-        let src_idx = usize::min(in_size - 1, (out_idx as f64 * scale) as usize);
-        weights[src_idx * out_size + out_idx] = 1.0;
-    }
-    weights
-}
-
 /// CPU-parity nearest source-index table: identical f64 math to
 /// `cpu_backend::UpsampleNearest1D`/`UpsampleNearest2D`, so index selection is
 /// bit-exact against the CPU reference (integer division in WGSL can diverge
@@ -3985,7 +3975,7 @@ fn nearest_src_indices(in_size: usize, out_size: usize) -> Vec<f32> {
 
 /// CPU-parity bilinear (idx0, idx1, weight) axis table. f64 math mirrors
 /// `cpu_backend::UpsampleBilinear2D`; the weight is clamped in f64 then rounded
-/// to f32 exactly as in the existing F32 hub path (`bilinear_interp_weights`).
+/// to f32.
 fn bilinear_axis_table(
     in_size: usize,
     out_size: usize,
@@ -4019,40 +4009,6 @@ fn bilinear_axis_table(
         out.push(weight);
     }
     out
-}
-
-fn bilinear_interp_weights(
-    in_size: usize,
-    out_size: usize,
-    align_corners: bool,
-    scale_factor: Option<f64>,
-) -> Vec<f32> {
-    let scale = if align_corners {
-        if out_size > 1 {
-            (in_size - 1) as f64 / (out_size - 1) as f64
-        } else {
-            0.0
-        }
-    } else if let Some(scale_factor) = scale_factor {
-        1.0 / scale_factor
-    } else {
-        in_size as f64 / out_size as f64
-    };
-    let mut weights = vec![0f32; in_size * out_size];
-    for out_idx in 0..out_size {
-        let src = if align_corners {
-            scale * out_idx as f64
-        } else {
-            scale * (out_idx as f64 + 0.5) - 0.5
-        };
-        let src = src.max(0.0);
-        let idx0 = src.floor() as usize;
-        let idx1 = (idx0 + 1).min(in_size - 1);
-        let weight = (src - idx0 as f64).clamp(0.0, 1.0) as f32;
-        weights[idx0 * out_size + out_idx] += 1.0 - weight;
-        weights[idx1 * out_size + out_idx] += weight;
-    }
-    weights
 }
 
 fn wgpu_kernel_dtype(dtype: DType) -> Result<candle_wgpu_kernels::DType> {
@@ -15523,79 +15479,6 @@ fn main(
         Ok(dst)
     }
 
-    fn run_upsample_nearest1d_f32(&self, layout: &Layout, out_l: usize) -> Result<Self> {
-        if self.dtype != DType::F32 {
-            return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu upsample_nearest1d").bt());
-        }
-        let (b, c, l) = layout.shape().dims3()?;
-        let rows = b * c;
-        let mut src_contiguous = None;
-        let (src, src_l) = if layout.is_contiguous() && layout.start_offset() == 0 {
-            (self, Layout::contiguous((rows, l)))
-        } else {
-            let mut tmp = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
-            self.copy_strided_src(&mut tmp, 0, layout)?;
-            src_contiguous = Some(tmp);
-            (
-                src_contiguous.as_ref().unwrap(),
-                Layout::contiguous((rows, l)),
-            )
-        };
-        let weights = nearest_interp_weights(l, out_l);
-        let weight_storage = self.device.storage_from_slice(&weights)?;
-        let weight_l = Layout::contiguous((l, out_l));
-        let out = src.matmul(&weight_storage, (1, rows, out_l, l), &src_l, &weight_l)?;
-        drop(src_contiguous);
-        Ok(out)
-    }
-
-    fn run_upsample2d_f32(
-        &self,
-        layout: &Layout,
-        out_h: usize,
-        out_w: usize,
-        h_weights: Vec<f32>,
-        w_weights: Vec<f32>,
-    ) -> Result<Self> {
-        if self.dtype != DType::F32 {
-            return Err(Error::UnsupportedDTypeForOp(self.dtype, "wgpu upsample2d").bt());
-        }
-        let (b, c, h, w) = layout.shape().dims4()?;
-        let bc = b * c;
-        let mut src_contiguous = None;
-        let (src, src_l) = if layout.is_contiguous() && layout.start_offset() == 0 {
-            (self, Layout::contiguous((bc * h, w)))
-        } else {
-            let mut tmp = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
-            self.copy_strided_src(&mut tmp, 0, layout)?;
-            src_contiguous = Some(tmp);
-            (
-                src_contiguous.as_ref().unwrap(),
-                Layout::contiguous((bc * h, w)),
-            )
-        };
-
-        let w_storage = self.device.storage_from_slice(&w_weights)?;
-        let w_l = Layout::contiguous((w, out_w));
-        let width = src.matmul(&w_storage, (1, bc * h, out_w, w), &src_l, &w_l)?;
-
-        let width_l = Layout::new(
-            Shape::from(vec![bc, out_w, h]),
-            vec![h * out_w, 1, out_w],
-            0,
-        );
-        let h_storage = self.device.storage_from_slice(&h_weights)?;
-        let h_l = Layout::new(Shape::from(vec![bc, h, out_h]), vec![0, out_h, 1], 0);
-        let height = width.matmul(&h_storage, (bc, out_w, out_h, h), &width_l, &h_l)?;
-
-        let height_l = Layout::contiguous((bc, out_w, out_h)).transpose(1, 2)?;
-        let out_shape = Shape::from(vec![b, c, out_h, out_w]);
-        let mut out = unsafe { self.device.alloc_uninit(&out_shape, self.dtype)? };
-        height.copy_strided_src(&mut out, 0, &height_l)?;
-        drop(src_contiguous);
-        Ok(out)
-    }
-
     /// Native-dtype gather upsample (nearest1d / nearest2d / bilinear2d).
     ///
     /// The source buffer is read in its stored dtype — F32 and F16 natively,
@@ -18999,10 +18882,11 @@ impl BackendStorage for WgpuStorage {
     }
     fn upsample_nearest1d(&self, layout: &Layout, out_l: usize) -> Result<Self> {
         match self.dtype {
-            // F32 keeps the exact matmul path.
-            DType::F32 => self.run_upsample_nearest1d_f32(layout, out_l),
-            // Native F16/BF16 gather; F16 on devices without shader-f16 falls
-            // back to the F32 hub so parity is preserved everywhere.
+            // Native gather reads the stored dtype directly (exact copy for
+            // nearest) and avoids the F32 hub matmul's zero-weight inf/NaN
+            // pollution. F16 on devices without shader-f16 still round-trips
+            // through F32 but uses the same native gather kernel.
+            DType::F32 => self.run_upsample_nearest1d_native(layout, out_l),
             DType::F16 if !wgpu_shader_f16_enabled(&self.device) => {
                 let (b, c, _l) = layout.shape().dims3()?;
                 let out_shape = Shape::from(vec![b, c, out_l]);
@@ -19010,7 +18894,7 @@ impl BackendStorage for WgpuStorage {
                     layout,
                     &out_shape,
                     "wgpu upsample_nearest1d",
-                    |src, src_l| src.run_upsample_nearest1d_f32(src_l, out_l),
+                    |src, src_l| src.run_upsample_nearest1d_native(src_l, out_l),
                 )
             }
             DType::F16 | DType::BF16 => self.run_upsample_nearest1d_native(layout, out_l),
@@ -19018,32 +18902,21 @@ impl BackendStorage for WgpuStorage {
         }
     }
     fn upsample_nearest2d(&self, layout: &Layout, out_h: usize, out_w: usize) -> Result<Self> {
-        let (b, c, h, w) = layout.shape().dims4()?;
+        let (b, c, _, _) = layout.shape().dims4()?;
         let out_shape = Shape::from(vec![b, c, out_h, out_w]);
         match self.dtype {
-            // F32 always keeps the exact matmul path; F16 without shader-f16 also
-            // routes through the F32 hub so parity is preserved everywhere.
-            DType::F32 | DType::F16 => {
-                if self.dtype == DType::F16 && wgpu_shader_f16_enabled(&self.device) {
-                    self.run_upsample_nearest2d_native(layout, out_h, out_w)
-                } else {
-                    self.gpu_resident_via_f32(
-                        layout,
-                        &out_shape,
-                        "wgpu upsample_nearest2d",
-                        |src, src_l| {
-                            src.run_upsample2d_f32(
-                                src_l,
-                                out_h,
-                                out_w,
-                                nearest_interp_weights(h, out_h),
-                                nearest_interp_weights(w, out_w),
-                            )
-                        },
-                    )
-                }
-            }
-            DType::BF16 => self.run_upsample_nearest2d_native(layout, out_h, out_w),
+            // Native gather reads the stored dtype directly (exact copy for
+            // nearest) and avoids the F32 hub matmul's zero-weight inf/NaN
+            // pollution. F16 without shader-f16 round-trips through F32 but
+            // uses the same native gather kernel.
+            DType::F32 => self.run_upsample_nearest2d_native(layout, out_h, out_w),
+            DType::F16 if !wgpu_shader_f16_enabled(&self.device) => self.gpu_resident_via_f32(
+                layout,
+                &out_shape,
+                "wgpu upsample_nearest2d",
+                |src, src_l| src.run_upsample_nearest2d_native(src_l, out_h, out_w),
+            ),
+            DType::F16 | DType::BF16 => self.run_upsample_nearest2d_native(layout, out_h, out_w),
             other => Err(Error::UnsupportedDTypeForOp(other, "wgpu upsample_nearest2d").bt()),
         }
     }
@@ -19056,39 +18929,37 @@ impl BackendStorage for WgpuStorage {
         scale_h: Option<f64>,
         scale_w: Option<f64>,
     ) -> Result<Self> {
-        let (b, c, h, w) = layout.shape().dims4()?;
+        let (b, c, _, _) = layout.shape().dims4()?;
         let out_shape = Shape::from(vec![b, c, out_h, out_w]);
         match self.dtype {
-            // F32 always keeps the exact matmul path; F16 without shader-f16 also
-            // routes through the F32 hub so parity is preserved everywhere.
-            DType::F32 | DType::F16 => {
-                if self.dtype == DType::F16 && wgpu_shader_f16_enabled(&self.device) {
-                    self.run_upsample_bilinear2d_native(
-                        layout,
+            // Native gather interpolates in f32 with host f64-derived weights
+            // and avoids the F32 hub matmul's zero-weight inf/NaN pollution.
+            // F16 without shader-f16 round-trips through F32 but uses the same
+            // native gather kernel.
+            DType::F32 => self.run_upsample_bilinear2d_native(
+                layout,
+                out_h,
+                out_w,
+                align_corners,
+                scale_h,
+                scale_w,
+            ),
+            DType::F16 if !wgpu_shader_f16_enabled(&self.device) => self.gpu_resident_via_f32(
+                layout,
+                &out_shape,
+                "wgpu upsample_bilinear2d",
+                |src, src_l| {
+                    src.run_upsample_bilinear2d_native(
+                        src_l,
                         out_h,
                         out_w,
                         align_corners,
                         scale_h,
                         scale_w,
                     )
-                } else {
-                    self.gpu_resident_via_f32(
-                        layout,
-                        &out_shape,
-                        "wgpu upsample_bilinear2d",
-                        |src, src_l| {
-                            src.run_upsample2d_f32(
-                                src_l,
-                                out_h,
-                                out_w,
-                                bilinear_interp_weights(h, out_h, align_corners, scale_h),
-                                bilinear_interp_weights(w, out_w, align_corners, scale_w),
-                            )
-                        },
-                    )
-                }
-            }
-            DType::BF16 => self.run_upsample_bilinear2d_native(
+                },
+            ),
+            DType::F16 | DType::BF16 => self.run_upsample_bilinear2d_native(
                 layout,
                 out_h,
                 out_w,
@@ -22078,6 +21949,48 @@ mod wgpu_upsample_tests {
                     max_abs <= atol && max_rel <= rtol,
                     "{dtype:?} {label}: max_abs={max_abs:e} max_rel={max_rel:e} first_bad={bad:?}"
                 );
+            }
+
+            // Opposite-sign near-max finite inputs: nested `v1 - v0` would
+            // overflow f32 to +/-inf; the shader must fall back to the convex
+            // form and stay finite like the CPU f64 reference.
+            let extreme = match dtype {
+                DType::F16 => vec![
+                    -6.0e4f32, 6.0e4, 6.0e4, -6.0e4, -6.0e4, 6.0e4, 6.0e4, -6.0e4,
+                ],
+                _ => vec![
+                    -3.0e38f32, 3.0e38, 3.0e38, -3.0e38, -3.0e38, 3.0e38, 3.0e38, -3.0e38,
+                ],
+            };
+            for (out_h, out_w, align, label) in
+                [(3, 3, false, "extreme_up"), (4, 4, true, "extreme_align")]
+            {
+                let cpu = Tensor::from_vec(extreme.clone(), (1, 2, 2, 2), &Device::Cpu)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap()
+                    .upsample_bilinear2d(out_h, out_w, align)
+                    .unwrap();
+                let g = Tensor::from_vec(extreme.clone(), (1, 2, 2, 2), &gpu)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap()
+                    .upsample_bilinear2d(out_h, out_w, align)
+                    .unwrap();
+                let got = as_f32(&g);
+                let expected = as_f32(&cpu);
+                for (i, (a, b)) in got.iter().zip(expected.iter()).enumerate() {
+                    assert!(
+                        a.is_finite() && b.is_finite(),
+                        "{dtype:?} {label}[{i}]: non-finite gpu={a:?} cpu={b:?}"
+                    );
+                    let diff = (*a as f64 - *b as f64).abs();
+                    let tol = atol + rtol * (*b as f64).abs();
+                    assert!(
+                        diff <= tol,
+                        "{dtype:?} {label}[{i}]: gpu={a:?} cpu={b:?} diff={diff:e} tol={tol:e}"
+                    );
+                }
             }
 
             // scale-factor mode (2x), mirrors upsample_bilinear2d_with_scale.

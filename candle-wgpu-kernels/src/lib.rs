@@ -2900,9 +2900,32 @@ mod tests {
         let bilinear_bf16 = super::upsample_bilinear2d_shader(256, "u32").expect("bilinear bf16");
         assert!(!bare_enable_f16(&bilinear_bf16));
         assert!(
-            bilinear_bf16.contains("(v10 - v00) * ww"),
-            "bilinear bf16 must use nested f32 lerp"
+            bilinear_bf16.contains("fn lerp_axis")
+                && bilinear_bf16.contains("let d = v1 - v0;")
+                && bilinear_bf16.contains("v0 + d * w")
+                && bilinear_bf16.contains("fma(v1, w, v0 * (1.0 - w))")
+                && bilinear_bf16.contains("lerp_axis(v00, v10, ww)"),
+            "bilinear bf16 must use overflow-safe nested f32 lerp"
         );
+    }
+    #[test]
+    fn im2col_enable_f16_precedes_include() {
+        // `enable f16;` must precede the expanded common_decls.tmpl globals;
+        // the current F32-only getter strips it, but keep the latent ordering
+        // safe for future F16 variants.
+        let raw = super::get("im2col.wgsl").expect("im2col.wgsl").source();
+        let enable = raw.find("enable f16;").expect("im2col enable f16");
+        let include = raw
+            .find("#include \"common_decls.tmpl\"")
+            .expect("im2col include");
+        assert!(
+            enable < include,
+            "im2col.wgsl must declare enable f16 before include"
+        );
+        let f32s = super::im2col_f32_shader(256).expect("im2col f32");
+        assert!(!f32s.lines().any(|l| l.trim() == "enable f16;"));
+        assert!(!f32s.lines().any(|l| l.trim_start().starts_with('#')));
+        assert!(f32s.contains("array<f32>"));
     }
     #[test]
     fn upsample_shaders_preprocess_modes_and_types() {

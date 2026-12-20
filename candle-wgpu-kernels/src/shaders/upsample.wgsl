@@ -84,6 +84,42 @@ fn store_dst(i: u32, v: f32) {
 #endif
 }
 
+// Overflow-safe axis lerp. The nested form matches the CPU f64 reference
+// closely around exact ties, but `v1 - v0` overflows f32 for finite
+// opposite-sign near-max values (e.g. bf16 +/-3e38), so fall back to an
+// explicit fma convex combination there. Exact weights short-circuit to the
+// selected sample while preserving the CPU reference's `unused * 0 = NaN`
+// behavior for non-finite samples.
+fn lerp_is_nonfinite(v: f32) -> bool {
+    return (bitcast<u32>(v) & 0x7f800000u) == 0x7f800000u;
+}
+
+fn lerp_axis(v0: f32, v1: f32, w: f32) -> f32 {
+    // Exact weights short-circuit to the selected sample, but keep the CPU
+    // reference's `unused * 0 = NaN` propagation for inf/NaN samples.
+    if (w == 0.0) {
+        if (lerp_is_nonfinite(v1)) {
+            return bitcast<f32>(0x7fc00000u);
+        }
+        return v0 + v1 * 0.0;
+    }
+    if (w == 1.0) {
+        if (lerp_is_nonfinite(v0)) {
+            return bitcast<f32>(0x7fc00000u);
+        }
+        return v1 + v0 * 0.0;
+    }
+    let d = v1 - v0;
+    // |d| < 2^127: masked exponent field < 254 keeps both `d * w` and
+    // `v0 + d * w` away from the f32 overflow boundary. Non-finite inputs
+    // (NaN/Inf, or subtraction overflow) fall back to an explicit fma, which
+    // drivers cannot reassociate into the overflow-prone nested form.
+    if ((bitcast<u32>(d) & 0x7fffffffu) < 0x7f000000u) {
+        return v0 + d * w;
+    }
+    return fma(v1, w, v0 * (1.0 - w));
+}
+
 // Axis coordinate tables. Host precomputed in f64 so index/weight selection is
 // bit-identical to the CPU reference (see wgpu_backend edge case comments):
 //   NEAREST:     [o]         = source index of output o (as f32)
@@ -141,6 +177,13 @@ fn main(
 #endif
 
 #ifdef BILINEAR2D
+    // CPU reference early-returns the source for identity shapes, including
+    // non-finite values that would otherwise turn into NaN via inf * 0 in the
+    // interpolation weights.
+    if (params.src_h == params.out_h && params.src_w == params.out_w) {
+        store_dst(params.offset_dst + i, load_src(params.offset_src + i));
+        return;
+    }
     let byc = i / (params.out_h * params.out_w);
     let rem = i % (params.out_h * params.out_w);
     let oh = rem / params.out_w;
@@ -160,12 +203,13 @@ fn main(
     let v10 = load_src(idx10);
     let v01 = load_src(idx01);
     let v11 = load_src(idx11);
-    // Nested f32 lerp (width first, then height) matches the F32 hub's matmul
-    // order and rounds each stage in f32, avoiding the 1-ulp BF16/F16 boundary
-    // flips caused by expanding v*(1-w) + v*w around exact ties.
-    let v_top = v00 + (v10 - v00) * ww;
-    let v_bottom = v01 + (v11 - v01) * ww;
-    let value = v_top + (v_bottom - v_top) * wh;
+    // Nested f32 lerp (width first, then height) keeps the previous F32-hub
+    // matmul order and rounds each stage in f32, avoiding the 1-ulp BF16/F16
+    // boundary flips caused by expanding v*(1-w) + v*w around exact ties.
+    // `lerp_axis` falls back to the fma convex form when subtraction overflows.
+    let v_top = lerp_axis(v00, v10, ww);
+    let v_bottom = lerp_axis(v01, v11, ww);
+    let value = lerp_axis(v_top, v_bottom, wh);
     store_dst(params.offset_dst + i, value);
 #endif
 }
