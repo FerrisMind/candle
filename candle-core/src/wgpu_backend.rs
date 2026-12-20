@@ -3805,6 +3805,12 @@ fn wgpu_kernel_dtype(dtype: DType) -> Result<candle_wgpu_kernels::DType> {
     }
 }
 
+/// Debug escape hatch: `CANDLE_WGPU_QUANT_NO_FOLD=1` restores the old
+/// quantize->dequantize A-side round-trip passes for parity/timing probes.
+fn wgpu_quant_fold_disabled() -> bool {
+    std::env::var_os("CANDLE_WGPU_QUANT_NO_FOLD").is_some()
+}
+
 fn wgpu_quantized_dtype(dtype: GgmlDType) -> Result<candle_wgpu_kernels::QuantizedDType> {
     match dtype {
         GgmlDType::Q4_0 => Ok(candle_wgpu_kernels::QuantizedDType::Q4_0),
@@ -16287,21 +16293,37 @@ fn main(
         // A-side (activation) quantization: the CPU QMatMul contract quantizes
         // the f32 LHS to its `VecDotType` before the dot — Q8K for the k-quants
         // (`VecDotType = BlockQ8K`), Q8_1/Q8_0 for the rest — and the cuda
-        // fast-mmq kernels do the same. Reproduce it by quantizing the
-        // activation on the matching grid and dequantizing back to f32; the
-        // kernel then multiplies the rounded LHS by the dequantized weights,
-        // matching the reference activation contract. Feeding raw f32/f16
-        // activations here silently drops the LHS quantization — a
-        // deterministic, weight/activation-fixed error that compounds through
-        // the residual stream — mirror of the Vulkan 67e07ec5 fix. The k-quant
-        // Q8K grid is chosen per dtype by `quantize_lhs_roundtrip_for`; using
-        // the Q8_1 grid for them was a ~1e-5 nmse per-layer mismatch vs the CPU
-        // reference that failed the whole-model Q4_K_M gate on both backends.
-        let q8_1_owned: Option<WgpuStorage> = Some(src.quantize_lhs_roundtrip_for(
+        // fast-mmq kernels do the same. The rounding is folded into the GEMM
+        // A-side load (`mul_mat_reg_tile.wgsl` / `init_shmem_src1`): each
+        // activation element is rounded inline on its block grid instead of
+        // materializing a quantize->dequantize f32 temp and launching two extra
+        // passes. That requires each row (and batch row) to start on a block
+        // boundary, i.e. k divisible by the grid block size; the k-quant Q8K
+        // grid is also capped at 56 blocks/row by the per-workgroup scale cache.
+        // Unsupported shapes keep the old round-trip fallback.
+        let q8k_grid = matches!(
             qdtype,
-            src_layout.shape().elem_count(),
-            src_layout.start_offset(),
-        )?);
+            GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K
+        );
+        let act_block = if q8k_grid { 256 } else { 32 };
+        let pre_stride = src_layout.stride();
+        let fold_ok = k != 0
+            && k % act_block == 0
+            && (!q8k_grid || k / 256 <= 56)
+            && src_layout.is_contiguous()
+            && pre_stride[rank - 2] == k
+            && pre_stride[rank - 1] == 1
+            && !wgpu_quant_fold_disabled();
+        let fold_grid = if fold_ok { Some(q8k_grid) } else { None };
+        let q8_1_owned: Option<WgpuStorage> = if fold_ok {
+            None
+        } else {
+            Some(src.quantize_lhs_roundtrip_for(
+                qdtype,
+                src_layout.shape().elem_count(),
+                src_layout.start_offset(),
+            )?)
+        };
         let (src, src_layout) = match &q8_1_owned {
             Some(rc) => (rc, Layout::contiguous(src_layout.shape().clone())),
             None => (src, src_layout),
@@ -16366,10 +16388,16 @@ fn main(
             buffer_binding(2, &dst.buffer),
             buffer_binding(3, &param_buffer),
         ];
-        let shader = candle_wgpu_kernels::quantized_matmul_fast_shader(
-            wgpu_quantized_dtype(qdtype)?,
-            wgpu_kernel_dtype(src.dtype)?,
-        )
+        let qdtype_wgpu = wgpu_quantized_dtype(qdtype)?;
+        let rhs_dtype = wgpu_kernel_dtype(src.dtype)?;
+        let shader = match fold_grid {
+            Some(is_q8k) => candle_wgpu_kernels::quantized_matmul_fast_shader_folded(
+                qdtype_wgpu,
+                rhs_dtype,
+                is_q8k,
+            ),
+            None => candle_wgpu_kernels::quantized_matmul_fast_shader(qdtype_wgpu, rhs_dtype),
+        }
         .ok_or_else(|| {
             Error::Msg("wgpu quantized mul_mat_reg_tile shader not embedded".into()).bt()
         })?;
@@ -16443,25 +16471,46 @@ fn main(
         };
 
         // A-side (activation) quantization: the CPU QMatMul contract quantizes
-        // the f32 LHS to its `VecDotType` before the dot. Reproduce it by
-        // quantizing the activation on the matching grid and dequantizing back
-        // to f32; the fused kernel then multiplies the rounded LHS by the
-        // dequantized weights. Feeding raw f32/f16 activations here silently
-        // drops the LHS quantization — mirror of the Vulkan 67e07ec5 fix. The
-        // matvec path previously skipped this for every dtype except Q8_1,
-        // including the k-quants whose Q8K grid the CPU reference uses.
-        let q8_1_owned: Option<WgpuStorage> = match qdtype {
-            GgmlDType::Q8_1 => Some(src.quantize_q8_1_lhs_roundtrip(
-                src_layout.shape().elem_count(),
-                src_layout.start_offset(),
-            )?),
-            GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K => {
-                Some(src.quantize_q8_k_lhs_roundtrip(
+        // the f32 LHS to its `VecDotType` before the dot. The rounding is folded
+        // into the matvec A-side load (`mul_mat_vec.wgsl`): each 32/256-element
+        // activation block's scale is reduced across the threads that load it
+        // and applied inline, so no quantize->dequantize f32 temp or extra pass
+        // is needed. Q8_1 uses the per-32 Q8_1 grid; the k-quants use BlockQ8K
+        // (per-256, signed extreme). Shapes whose k is not a multiple of the
+        // grid block size keep the old round-trip fallback.
+        let q8k_grid = matches!(
+            qdtype,
+            GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K
+        );
+        let pre_stride = src_layout.stride();
+        let row_contiguous =
+            src_layout.is_contiguous() && pre_stride[rank - 2] == k && pre_stride[rank - 1] == 1;
+        let fold_grid = if wgpu_quant_fold_disabled() {
+            None
+        } else if q8k_grid && k != 0 && k % 256 == 0 && row_contiguous {
+            Some(true)
+        } else if qdtype == GgmlDType::Q8_1 && k != 0 && k % 32 == 0 && row_contiguous {
+            Some(false)
+        } else {
+            None
+        };
+        let q8_1_owned: Option<WgpuStorage> = match fold_grid {
+            Some(_) => None,
+            None => match qdtype {
+                GgmlDType::Q8_1 => Some(src.quantize_q8_1_lhs_roundtrip(
                     src_layout.shape().elem_count(),
                     src_layout.start_offset(),
-                )?)
-            }
-            _ => None,
+                )?),
+                GgmlDType::Q2K
+                | GgmlDType::Q3K
+                | GgmlDType::Q4K
+                | GgmlDType::Q5K
+                | GgmlDType::Q6K => Some(src.quantize_q8_k_lhs_roundtrip(
+                    src_layout.shape().elem_count(),
+                    src_layout.start_offset(),
+                )?),
+                _ => None,
+            },
         };
         let (src, src_layout) = match &q8_1_owned {
             Some(rc) => (rc, Layout::contiguous(src_layout.shape().clone())),
@@ -16533,11 +16582,14 @@ fn main(
             buffer_binding(3, &param_buffer),
         ];
         let qdtype = wgpu_quantized_dtype(qdtype)?;
-        let shader =
-            candle_wgpu_kernels::quantized_matvec_shader(qdtype, wgpu_kernel_dtype(src.dtype)?)
-                .ok_or_else(|| {
-                    Error::Msg("wgpu quantized mul_mat_vec shader not embedded".into()).bt()
-                })?;
+        let rhs_dtype = wgpu_kernel_dtype(src.dtype)?;
+        let shader = match fold_grid {
+            Some(is_q8k) => {
+                candle_wgpu_kernels::quantized_matvec_shader_folded(qdtype, rhs_dtype, is_q8k)
+            }
+            None => candle_wgpu_kernels::quantized_matvec_shader(qdtype, rhs_dtype),
+        }
+        .ok_or_else(|| Error::Msg("wgpu quantized mul_mat_vec shader not embedded".into()).bt())?;
         let outputs_per_wg = candle_wgpu_kernels::quantized_matvec_outputs_per_wg(qdtype) as usize;
         let total_wg = n
             .div_ceil(outputs_per_wg)

@@ -1682,7 +1682,26 @@ pub fn quantized_matmul_shader(dtype: QuantizedDType, rhs_dtype: DType) -> Optio
 }
 
 pub fn quantized_matvec_shader(dtype: QuantizedDType, rhs_dtype: DType) -> Option<ShaderSource> {
-    cached_shader((2u8, dtype as u8, rhs_dtype as u8), || {
+    quantized_matvec_shader_ex(dtype, rhs_dtype, 0)
+}
+
+/// Folded-A-side variant of [`quantized_matvec_shader`]: `fold_act_q8_k`
+/// selects the BlockQ8K grid (per-256, signed extreme) for the k-quants; the
+/// other grid is Q8_1 (per-32, f16 scale).
+pub fn quantized_matvec_shader_folded(
+    dtype: QuantizedDType,
+    rhs_dtype: DType,
+    fold_act_q8_k: bool,
+) -> Option<ShaderSource> {
+    quantized_matvec_shader_ex(dtype, rhs_dtype, if fold_act_q8_k { 2 } else { 1 })
+}
+
+fn quantized_matvec_shader_ex(
+    dtype: QuantizedDType,
+    rhs_dtype: DType,
+    fold_act: u8,
+) -> Option<ShaderSource> {
+    cached_shader((2u8, dtype as u8, rhs_dtype as u8, fold_act), || {
         let source = get("mul_mat_vec.wgsl")?.source().replace(
             "#include \"common_decls.tmpl\"",
             get("common_decls.tmpl")?.source(),
@@ -1701,6 +1720,11 @@ pub fn quantized_matvec_shader(dtype: QuantizedDType, rhs_dtype: DType) -> Optio
             "DECLARE_BYTE_LOADERS_SRC0".to_string(),
             quantized_mul_acc_define(dtype).to_string(),
         ];
+        match fold_act {
+            1 => defines.push("FOLDED_ACT_Q8_1".to_string()),
+            2 => defines.push("FOLDED_ACT_Q8_K".to_string()),
+            _ => {}
+        }
         let src1_type = match rhs_dtype {
             DType::F32 => "f32",
             DType::F16 => "f16",
@@ -1723,7 +1747,26 @@ pub fn quantized_matmul_fast_shader(
     dtype: QuantizedDType,
     rhs_dtype: DType,
 ) -> Option<ShaderSource> {
-    cached_shader((3u8, dtype as u8, rhs_dtype as u8), || {
+    quantized_matmul_fast_shader_ex(dtype, rhs_dtype, 0)
+}
+
+/// Folded-A-side variant of [`quantized_matmul_fast_shader`]: `fold_act_q8_k`
+/// selects the BlockQ8K grid (per-256, signed extreme) for the k-quants; the
+/// other grid is Q8_1 (per-32, f16 scale).
+pub fn quantized_matmul_fast_shader_folded(
+    dtype: QuantizedDType,
+    rhs_dtype: DType,
+    fold_act_q8_k: bool,
+) -> Option<ShaderSource> {
+    quantized_matmul_fast_shader_ex(dtype, rhs_dtype, if fold_act_q8_k { 2 } else { 1 })
+}
+
+fn quantized_matmul_fast_shader_ex(
+    dtype: QuantizedDType,
+    rhs_dtype: DType,
+    fold_act: u8,
+) -> Option<ShaderSource> {
+    cached_shader((3u8, dtype as u8, rhs_dtype as u8, fold_act), || {
         let source = get("mul_mat_reg_tile.wgsl")?
             .source()
             .replace(
@@ -1751,6 +1794,11 @@ pub fn quantized_matmul_fast_shader(
             // mirror); extend the same path to every quantized dtype.
             "FLOAT_ACC_SHMEM".to_string(),
         ];
+        match fold_act {
+            1 => defines.push("FOLDED_ACT_Q8_1".to_string()),
+            2 => defines.push("FOLDED_ACT_Q8_K".to_string()),
+            _ => {}
+        }
         let src1_type = match rhs_dtype {
             DType::F32 => "f32",
             DType::F16 => "f16",
@@ -2614,6 +2662,48 @@ mod tests {
                 f16_variant.contains("enable f16;"),
                 "matvec f16 {dt:?} must keep enable f16"
             );
+        }
+    }
+
+    #[test]
+    fn folded_quantized_activation_shaders_preprocess_cleanly() {
+        use super::QuantizedDType::*;
+        for dt in [
+            Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K,
+        ] {
+            for (name, shader) in [
+                (
+                    "matmul_fast_q8_1",
+                    super::quantized_matmul_fast_shader_folded(dt, DType::F32, false),
+                ),
+                (
+                    "matmul_fast_q8_k",
+                    super::quantized_matmul_fast_shader_folded(dt, DType::F32, true),
+                ),
+                (
+                    "matvec_q8_1",
+                    super::quantized_matvec_shader_folded(dt, DType::F32, false),
+                ),
+                (
+                    "matvec_q8_k",
+                    super::quantized_matvec_shader_folded(dt, DType::F32, true),
+                ),
+            ] {
+                let source = shader.unwrap_or_else(|| panic!("{name} {dt:?} missing"));
+                assert!(!source.contains("#ifdef"), "{name} {dt:?}: leftover #ifdef");
+                assert!(!source.contains("#endif"), "{name} {dt:?}: leftover #endif");
+                assert!(
+                    !source.contains("enable f16"),
+                    "{name} {dt:?} must not enable f16 for F32 activations"
+                );
+                assert_no_f16_type_tokens(&source, &format!("{name} {dt:?}"));
+            }
+            let f16_mm = super::quantized_matmul_fast_shader_folded(dt, DType::F16, false)
+                .expect("folded matmul f16");
+            assert!(f16_mm.contains("enable f16;"));
+            let f16_mv = super::quantized_matvec_shader_folded(dt, DType::F16, true)
+                .expect("folded matvec f16");
+            assert!(f16_mv.contains("enable f16;"));
         }
     }
 

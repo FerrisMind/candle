@@ -99,6 +99,11 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
     let offset_m = wg_m * WORKGROUP_SIZE_M * TILE_M;
     let offset_n = wg_n * WORKGROUP_SIZE_N * TILE_N;
 
+#ifdef FOLDED_ACT_Q8_K
+    init_fold_scales(thread_id, src1_batch_offset, offset_n);
+    workgroupBarrier();
+#endif
+
     // Unrolled 4x4 register tile. The old `acc: array<array<f32, ..>>` was
     // indexed by runtime loop counters, so Naga emitted it as an OpVariable
     // Function array and every inner-loop FMA became an AccessChain + Load +

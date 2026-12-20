@@ -72,6 +72,86 @@ struct MulMatParams {
 // Flattened as [row][thread] to keep each row's reduction contiguous in memory.
 var<workgroup> partial_sums: array<f32, OUTPUTS_PER_WG * WG_SIZE>;
 
+#ifdef FOLDED_ACT_Q8_1
+// Folded A-side (activation) quantization: each 32-element activation block is
+// covered by THREADS_PER_BLOCK=4 consecutive threads (8 elements each). The
+// block amax is reduced through workgroup memory; `d` is pushed through
+// pack2x16float/unpack2x16float to keep the f16 scale rounding of BlockQ8_1
+// (same contract as quantize_q8_1_roundtrip.wgsl).
+const FOLD_Q8_1_GROUPS = WG_SIZE / 4;
+var<workgroup> fold_amax: array<f32, WG_SIZE>;
+var<workgroup> fold_out_amax: array<f32, FOLD_Q8_1_GROUPS>;
+var<workgroup> fold_out_pack: array<u32, FOLD_Q8_1_GROUPS>;
+
+fn fold_q8_1_scale(
+    thread_id: u32,
+    group_in_block: u32,
+    block_group: u32,
+    local_amax: f32,
+) -> vec2<f32> {
+    fold_amax[thread_id] = local_amax;
+    workgroupBarrier();
+    if (group_in_block == 0u) {
+        let base = block_group * 4u;
+        var a = fold_amax[base];
+        a = max(a, fold_amax[base + 1u]);
+        a = max(a, fold_amax[base + 2u]);
+        a = max(a, fold_amax[base + 3u]);
+        fold_out_amax[block_group] = a;
+        fold_out_pack[block_group] = pack2x16float(vec2<f32>(a / 127.0, 0.0));
+    }
+    workgroupBarrier();
+    let amax = fold_out_amax[block_group];
+    let d = amax / 127.0;
+    let id = select(1.0 / d, 0.0, d == 0.0);
+    return vec2<f32>(id, unpack2x16float(fold_out_pack[block_group])[0]);
+}
+#endif
+
+#ifdef FOLDED_ACT_Q8_K
+// Folded A-side quantization for the k-quants (BlockQ8K grid: per-256 block,
+// signed extreme, f32 scale). 16 consecutive threads cover one 256-block; the
+// signed max is reduced across them with the round-trip's tie-break (lowest
+// flat index wins equal abs maxima).
+const FOLD_Q8_K_GROUPS = WG_SIZE / 16;
+var<workgroup> fold_k_amax: array<f32, WG_SIZE>;
+var<workgroup> fold_k_maxv: array<f32, WG_SIZE>;
+var<workgroup> fold_k_idx: array<u32, WG_SIZE>;
+var<workgroup> fold_k_mx: array<f32, FOLD_Q8_K_GROUPS>;
+
+fn fold_q8_k_mx(
+    thread_id: u32,
+    group_in_block: u32,
+    block_group: u32,
+    local_amax: f32,
+    local_maxv: f32,
+    local_idx: u32,
+) -> f32 {
+    fold_k_amax[thread_id] = local_amax;
+    fold_k_maxv[thread_id] = local_maxv;
+    fold_k_idx[thread_id] = local_idx;
+    workgroupBarrier();
+    if (group_in_block == 0u) {
+        let base = block_group * 16u;
+        var b_amax: f32 = 0.0;
+        var b_maxv: f32 = 0.0;
+        var b_idx: u32 = 0xFFFFFFFFu;
+        for (var t = 0u; t < 16u; t = t + 1u) {
+            let a = fold_k_amax[base + t];
+            let idx = fold_k_idx[base + t];
+            if (a > b_amax || (a == b_amax && a > 0.0 && idx < b_idx)) {
+                b_amax = a;
+                b_maxv = fold_k_maxv[base + t];
+                b_idx = idx;
+            }
+        }
+        fold_k_mx[block_group] = b_maxv;
+    }
+    workgroupBarrier();
+    return fold_k_mx[block_group];
+}
+#endif
+
 fn partial_index(row: u32, thread: u32) -> u32 {
     return row * WG_SIZE + thread;
 }
@@ -366,28 +446,50 @@ fn main(
 
     let num_blocks = params.k / BLOCK_SIZE;
     let thread_within_block = thread_id % THREADS_PER_BLOCK;
-    for (var block = thread_id / THREADS_PER_BLOCK; block < num_blocks; block += WG_SIZE / THREADS_PER_BLOCK) {
+    let block_group = thread_id / THREADS_PER_BLOCK;
+    let num_block_groups: u32 = WG_SIZE / THREADS_PER_BLOCK;
+    let num_iters: u32 = (num_blocks + num_block_groups - 1u) / num_block_groups;
+    for (var fold_it = 0u; fold_it < num_iters; fold_it++) {
+        let block = fold_it * num_block_groups + block_group;
+        let valid = block < num_blocks;
         let x_base = src1_idx_base + block * BLOCK_SIZE + thread_within_block * ELEMS_PER_THREAD;
         var x_block: array<f32, ELEMS_PER_THREAD>;
         for (var i = 0u; i < ELEMS_PER_THREAD; i++) {
-            x_block[i] = f32(src1[x_base + i]);
+            x_block[i] = 0.0;
         }
+        if (valid) {
+            for (var i = 0u; i < ELEMS_PER_THREAD; i++) {
+                x_block[i] = f32(src1[x_base + i]);
+            }
+        }
+#ifdef FOLDED_ACT_Q8_1
+        var local_amax: f32 = 0.0;
+        for (var i = 0u; i < ELEMS_PER_THREAD; i++) {
+            local_amax = max(local_amax, abs(x_block[i]));
+        }
+        let pr = fold_q8_1_scale(thread_id, thread_within_block, block_group, local_amax);
+        for (var i = 0u; i < ELEMS_PER_THREAD; i++) {
+            x_block[i] = f32(i32(round(x_block[i] * pr.x))) * pr.y;
+        }
+#endif
 
-        for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
-            let output_row = row_base + row;
-            if (output_row < params.m) {
-                let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
-                let d = load_f16_as_f32_at_src0(block_byte_base);
-                var row_sum = 0.0;
+        if (valid) {
+            for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
+                let output_row = row_base + row;
+                if (output_row < params.m) {
+                    let block_byte_base = (src0_batch_offset + output_row * params.stride_01 + block) * BLOCK_SIZE_BYTES;
+                    let d = load_f16_as_f32_at_src0(block_byte_base);
+                    var row_sum = 0.0;
 
-                for (var packed_idx = 0u; packed_idx < ELEMS_PER_THREAD / 4u; packed_idx++) {
-                    let q_packed = load_u32_at_src0(block_byte_base + 4u + 4u * (thread_within_block * 2u + packed_idx));
-                    for (var byte_idx = 0u; byte_idx < 4u; byte_idx++) {
-                        let q_val = f32(get_byte_i32(q_packed, byte_idx)) * d;
-                        row_sum += q_val * x_block[packed_idx * 4u + byte_idx];
+                    for (var packed_idx = 0u; packed_idx < ELEMS_PER_THREAD / 4u; packed_idx++) {
+                        let q_packed = load_u32_at_src0(block_byte_base + 4u + 4u * (thread_within_block * 2u + packed_idx));
+                        for (var byte_idx = 0u; byte_idx < 4u; byte_idx++) {
+                            let q_val = f32(get_byte_i32(q_packed, byte_idx)) * d;
+                            row_sum += q_val * x_block[packed_idx * 4u + byte_idx];
+                        }
                     }
+                    acc[row] += row_sum;
                 }
-                acc[row] += row_sum;
             }
         }
     }
@@ -416,17 +518,50 @@ fn main(
     let qs_byte = 16u + (16u * iq + 4u * ir) * 2u + 4u * phase;
 
     let num_blocks = params.k / BLOCK_SIZE;
+    let num_iters: u32 = (num_blocks + num_block_groups - 1u) / num_block_groups;
 
-    for (var block = block_group; block < num_blocks; block += num_block_groups) {
-        let x_base = src1_idx_base + block * BLOCK_SIZE + y_offset;
+    for (var fold_it = 0u; fold_it < num_iters; fold_it++) {
+        let block = fold_it * num_block_groups + block_group;
+        let valid = block < num_blocks;
         var x_block: array<f32, 16>;
-        for (var i = 0u; i < 4u; i++) {
-            x_block[i]       = f32(src1[x_base + i]);
-            x_block[i + 4u]  = f32(src1[x_base + 32u + i]);
-            x_block[i + 8u]  = f32(src1[x_base + 64u + i]);
-            x_block[i + 12u] = f32(src1[x_base + 96u + i]);
+#ifdef FOLDED_ACT_Q8_K
+        for (var fz = 0u; fz < 16u; fz++) { x_block[fz] = 0.0; }
+#endif
+        if (valid) {
+            let x_base = src1_idx_base + block * BLOCK_SIZE + y_offset;
+            for (var i = 0u; i < 4u; i++) {
+                x_block[i]       = f32(src1[x_base + i]);
+                x_block[i + 4u]  = f32(src1[x_base + 32u + i]);
+                x_block[i + 8u]  = f32(src1[x_base + 64u + i]);
+                x_block[i + 12u] = f32(src1[x_base + 96u + i]);
+            }
         }
+#ifdef FOLDED_ACT_Q8_K
+        var l_amax: f32 = 0.0;
+        var l_maxv: f32 = 0.0;
+        var l_idx: u32 = 0xFFFFFFFFu;
+        for (var fm = 0u; fm < 4u; fm++) {
+            for (var fi = 0u; fi < 4u; fi++) {
+                let fj = fm * 4u + fi;
+                let v = x_block[fj];
+                let a = abs(v);
+                let idx = y_offset + 32u * fm + fi;
+                if (a > l_amax || (a == l_amax && a > 0.0 && idx < l_idx)) {
+                    l_amax = a;
+                    l_maxv = v;
+                    l_idx = idx;
+                }
+            }
+        }
+        let mx = fold_q8_k_mx(thread_id, tid, block_group, l_amax, l_maxv, l_idx);
+        let fold_iscale = select(-127.0 / mx, 0.0, mx == 0.0);
+        let fold_d = select(1.0 / fold_iscale, 0.0, mx == 0.0);
+        for (var fz = 0u; fz < 16u; fz++) {
+            x_block[fz] = fold_d * clamp(round(x_block[fz] * fold_iscale), -128.0, 127.0);
+        }
+#endif
 
+        if (valid) {
         for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
             let output_row = row_base + row;
             if (output_row < params.m) {
@@ -469,6 +604,7 @@ fn main(
                           - dmin * (sumy[0] * f32(sc0 & 0xF0u) + sumy[1] * f32(sc2 & 0xF0u) +
                                     sumy[2] * f32(sc4 & 0xF0u) + sumy[3] * f32(sc6 & 0xF0u));
             }
+        }
         }
     }
 #endif
@@ -518,15 +654,45 @@ fn main(
     }
 
     let num_blocks = params.k / BLOCK_SIZE;
+    let num_iters: u32 = (num_blocks + num_block_groups - 1u) / num_block_groups;
 
-    for (var block = block_group; block < num_blocks; block += num_block_groups) {
-        let x_base = src1_idx_base + block * BLOCK_SIZE + y_offset;
+    for (var fold_it = 0u; fold_it < num_iters; fold_it++) {
+        let block = fold_it * num_block_groups + block_group;
+        let valid = block < num_blocks;
         var x_block: array<f32, 16>;
-        for (var i = 0u; i < 8u; i++) {
-            x_block[i] = f32(src1[x_base + i]);
-            x_block[i + 8u] = f32(src1[x_base + 32u + i]);
+#ifdef FOLDED_ACT_Q8_K
+        for (var fz = 0u; fz < 16u; fz++) { x_block[fz] = 0.0; }
+#endif
+        if (valid) {
+            let x_base = src1_idx_base + block * BLOCK_SIZE + y_offset;
+            for (var i = 0u; i < 8u; i++) {
+                x_block[i] = f32(src1[x_base + i]);
+                x_block[i + 8u] = f32(src1[x_base + 32u + i]);
+            }
         }
+#ifdef FOLDED_ACT_Q8_K
+        var l_amax: f32 = 0.0;
+        var l_maxv: f32 = 0.0;
+        var l_idx: u32 = 0xFFFFFFFFu;
+        for (var fj = 0u; fj < 16u; fj++) {
+            let v = x_block[fj];
+            let a = abs(v);
+            let idx = select(y_offset + 32u + (fj - 8u), y_offset + fj, fj < 8u);
+            if (a > l_amax || (a == l_amax && a > 0.0 && idx < l_idx)) {
+                l_amax = a;
+                l_maxv = v;
+                l_idx = idx;
+            }
+        }
+        let mx = fold_q8_k_mx(thread_id, tid, block_group, l_amax, l_maxv, l_idx);
+        let fold_iscale = select(-127.0 / mx, 0.0, mx == 0.0);
+        let fold_d = select(1.0 / fold_iscale, 0.0, mx == 0.0);
+        for (var fz = 0u; fz < 16u; fz++) {
+            x_block[fz] = fold_d * clamp(round(x_block[fz] * fold_iscale), -128.0, 127.0);
+        }
+#endif
 
+        if (valid) {
         for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
             let output_row = row_base + row;
             if (output_row < params.m) {
@@ -576,6 +742,7 @@ fn main(
                 acc[row] += (d1 * scale0 + 0.25 * d2 * scale1) / f32(1u << shift);
             }
         }
+        }
     }
 #endif
 
@@ -601,17 +768,51 @@ fn main(
     let sc4_byte = 4u + (im + 4u) * 2u;
 
     let num_blocks = params.k / BLOCK_SIZE;
+    let num_iters: u32 = (num_blocks + num_block_groups - 1u) / num_block_groups;
 
-    for (var block = block_group; block < num_blocks; block += num_block_groups) {
-        let x_base = src1_idx_base + block * BLOCK_SIZE + y_offset;
+    for (var fold_it = 0u; fold_it < num_iters; fold_it++) {
+        let block = fold_it * num_block_groups + block_group;
+        let valid = block < num_blocks;
         var x_block: array<f32, 16>;
-        for (var i = 0u; i < 4u; i++) {
-            x_block[i]       = f32(src1[x_base + i]);
-            x_block[i + 4u]  = f32(src1[x_base + 32u + i]);
-            x_block[i + 8u]  = f32(src1[x_base + 128u + i]);
-            x_block[i + 12u] = f32(src1[x_base + 160u + i]);
+#ifdef FOLDED_ACT_Q8_K
+        for (var fz = 0u; fz < 16u; fz++) { x_block[fz] = 0.0; }
+#endif
+        if (valid) {
+            let x_base = src1_idx_base + block * BLOCK_SIZE + y_offset;
+            for (var i = 0u; i < 4u; i++) {
+                x_block[i]       = f32(src1[x_base + i]);
+                x_block[i + 4u]  = f32(src1[x_base + 32u + i]);
+                x_block[i + 8u]  = f32(src1[x_base + 128u + i]);
+                x_block[i + 12u] = f32(src1[x_base + 160u + i]);
+            }
         }
+#ifdef FOLDED_ACT_Q8_K
+        var l_amax: f32 = 0.0;
+        var l_maxv: f32 = 0.0;
+        var l_idx: u32 = 0xFFFFFFFFu;
+        for (var fm = 0u; fm < 4u; fm++) {
+            let off = select(select(160u, 128u, fm == 2u), select(32u, 0u, fm == 0u), fm < 2u);
+            for (var fi = 0u; fi < 4u; fi++) {
+                let fj = fm * 4u + fi;
+                let v = x_block[fj];
+                let a = abs(v);
+                let idx = y_offset + off + fi;
+                if (a > l_amax || (a == l_amax && a > 0.0 && idx < l_idx)) {
+                    l_amax = a;
+                    l_maxv = v;
+                    l_idx = idx;
+                }
+            }
+        }
+        let mx = fold_q8_k_mx(thread_id, tid, block_group, l_amax, l_maxv, l_idx);
+        let fold_iscale = select(-127.0 / mx, 0.0, mx == 0.0);
+        let fold_d = select(1.0 / fold_iscale, 0.0, mx == 0.0);
+        for (var fz = 0u; fz < 16u; fz++) {
+            x_block[fz] = fold_d * clamp(round(x_block[fz] * fold_iscale), -128.0, 127.0);
+        }
+#endif
 
+        if (valid) {
         for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
             let output_row = row_base + row;
             if (output_row < params.m) {
@@ -663,6 +864,7 @@ fn main(
                           - dmin * (sumx[0] * min0 + sumx[1] * min1 + sumx[2] * min2 + sumx[3] * min3);
             }
         }
+        }
     }
 #endif
 
@@ -694,17 +896,51 @@ fn main(
     let hm4 = hm2 << 4u;
 
     let num_blocks = params.k / BLOCK_SIZE;
+    let num_iters: u32 = (num_blocks + num_block_groups - 1u) / num_block_groups;
 
-    for (var block = block_group; block < num_blocks; block += num_block_groups) {
-        let x_base = src1_idx_base + block * BLOCK_SIZE + y_offset;
+    for (var fold_it = 0u; fold_it < num_iters; fold_it++) {
+        let block = fold_it * num_block_groups + block_group;
+        let valid = block < num_blocks;
         var x_block: array<f32, 16>;
-        for (var i = 0u; i < 4u; i++) {
-            x_block[i]       = f32(src1[x_base + i]);
-            x_block[i + 4u]  = f32(src1[x_base + 32u + i]);
-            x_block[i + 8u]  = f32(src1[x_base + 128u + i]);
-            x_block[i + 12u] = f32(src1[x_base + 160u + i]);
+#ifdef FOLDED_ACT_Q8_K
+        for (var fz = 0u; fz < 16u; fz++) { x_block[fz] = 0.0; }
+#endif
+        if (valid) {
+            let x_base = src1_idx_base + block * BLOCK_SIZE + y_offset;
+            for (var i = 0u; i < 4u; i++) {
+                x_block[i]       = f32(src1[x_base + i]);
+                x_block[i + 4u]  = f32(src1[x_base + 32u + i]);
+                x_block[i + 8u]  = f32(src1[x_base + 128u + i]);
+                x_block[i + 12u] = f32(src1[x_base + 160u + i]);
+            }
         }
+#ifdef FOLDED_ACT_Q8_K
+        var l_amax: f32 = 0.0;
+        var l_maxv: f32 = 0.0;
+        var l_idx: u32 = 0xFFFFFFFFu;
+        for (var fm = 0u; fm < 4u; fm++) {
+            let off = select(select(160u, 128u, fm == 2u), select(32u, 0u, fm == 0u), fm < 2u);
+            for (var fi = 0u; fi < 4u; fi++) {
+                let fj = fm * 4u + fi;
+                let v = x_block[fj];
+                let a = abs(v);
+                let idx = y_offset + off + fi;
+                if (a > l_amax || (a == l_amax && a > 0.0 && idx < l_idx)) {
+                    l_amax = a;
+                    l_maxv = v;
+                    l_idx = idx;
+                }
+            }
+        }
+        let mx = fold_q8_k_mx(thread_id, tid, block_group, l_amax, l_maxv, l_idx);
+        let fold_iscale = select(-127.0 / mx, 0.0, mx == 0.0);
+        let fold_d = select(1.0 / fold_iscale, 0.0, mx == 0.0);
+        for (var fz = 0u; fz < 16u; fz++) {
+            x_block[fz] = fold_d * clamp(round(x_block[fz] * fold_iscale), -128.0, 127.0);
+        }
+#endif
 
+        if (valid) {
         for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
             let output_row = row_base + row;
             if (output_row < params.m) {
@@ -771,6 +1007,7 @@ fn main(
                                     sumy[2] * m4 + sumy[3] * m5);
             }
         }
+        }
     }
 #endif
 
@@ -795,17 +1032,50 @@ fn main(
     let num_blocks = params.k / BLOCK_SIZE;
     let sc_base_byte = 192u + (is & ~3u);
     let sc_byte_pos = is & 3u;
+    let num_iters: u32 = (num_blocks + num_block_groups - 1u) / num_block_groups;
 
-    for (var block = block_group; block < num_blocks; block += num_block_groups) {
-        let x_base = src1_idx_base + block * BLOCK_SIZE + y_offset;
+    for (var fold_it = 0u; fold_it < num_iters; fold_it++) {
+        let block = fold_it * num_block_groups + block_group;
+        let valid = block < num_blocks;
         var x_block: array<f32, 16>;
-        for (var l = 0u; l < 4u; l++) {
-            x_block[l]       = f32(src1[x_base + l]);
-            x_block[l + 4u]  = f32(src1[x_base + 32u + l]);
-            x_block[l + 8u]  = f32(src1[x_base + 64u + l]);
-            x_block[l + 12u] = f32(src1[x_base + 96u + l]);
+#ifdef FOLDED_ACT_Q8_K
+        for (var fz = 0u; fz < 16u; fz++) { x_block[fz] = 0.0; }
+#endif
+        if (valid) {
+            let x_base = src1_idx_base + block * BLOCK_SIZE + y_offset;
+            for (var l = 0u; l < 4u; l++) {
+                x_block[l]       = f32(src1[x_base + l]);
+                x_block[l + 4u]  = f32(src1[x_base + 32u + l]);
+                x_block[l + 8u]  = f32(src1[x_base + 64u + l]);
+                x_block[l + 12u] = f32(src1[x_base + 96u + l]);
+            }
         }
+#ifdef FOLDED_ACT_Q8_K
+        var l_amax: f32 = 0.0;
+        var l_maxv: f32 = 0.0;
+        var l_idx: u32 = 0xFFFFFFFFu;
+        for (var fm = 0u; fm < 4u; fm++) {
+            for (var fi = 0u; fi < 4u; fi++) {
+                let fj = fm * 4u + fi;
+                let v = x_block[fj];
+                let a = abs(v);
+                let idx = y_offset + 32u * fm + fi;
+                if (a > l_amax || (a == l_amax && a > 0.0 && idx < l_idx)) {
+                    l_amax = a;
+                    l_maxv = v;
+                    l_idx = idx;
+                }
+            }
+        }
+        let mx = fold_q8_k_mx(thread_id, tid, block_group, l_amax, l_maxv, l_idx);
+        let fold_iscale = select(-127.0 / mx, 0.0, mx == 0.0);
+        let fold_d = select(1.0 / fold_iscale, 0.0, mx == 0.0);
+        for (var fz = 0u; fz < 16u; fz++) {
+            x_block[fz] = fold_d * clamp(round(x_block[fz] * fold_iscale), -128.0, 127.0);
+        }
+#endif
 
+        if (valid) {
         for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
             let output_row = row_base + row;
             if (output_row < params.m) {
@@ -844,6 +1114,7 @@ fn main(
                 acc[row] += d * (sums[0] * f32(sc0) + sums[1] * f32(sc2) +
                                  sums[2] * f32(sc4) + sums[3] * f32(sc6));
             }
+        }
         }
     }
 #endif

@@ -98,6 +98,165 @@ fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u3
 
 #ifndef MUL_MAT_ID
 #ifdef INIT_SRC1_SHMEM_FLOAT
+#ifdef FOLDED_ACT_Q8_1
+// Folded A-side (activation) quantization: the CPU QMatMul contract rounds the
+// activation onto the per-32 Q8_1 grid before the dot. TILE_K == 32, so every
+// k-tile is exactly one activation block. Loads are arranged so each group of
+// 8 consecutive threads covers one 32-element row contiguously (the warp
+// touches a handful of 128 B segments instead of one line per lane), then a
+// workgroup reduction forms the block amax and the rounded values are written
+// to shmem. `d` is pushed through pack2x16float/unpack2x16float via workgroup
+// memory to force the f16 scale rounding of BlockQ8_1
+// (quantize_q8_1_roundtrip.wgsl).
+const FOLD_Q8_1_PASSES = TILE_SRC1_SHMEM / (TOTAL_WORKGROUP_SIZE * 4u);
+const FOLD_Q8_1_ROW_THREADS = TILE_K / 4u;
+const FOLD_Q8_1_ROWS_PER_PASS = TOTAL_WORKGROUP_SIZE / FOLD_Q8_1_ROW_THREADS;
+var<workgroup> fold_amax: array<f32, FOLD_Q8_1_PASSES * TOTAL_WORKGROUP_SIZE>;
+var<workgroup> fold_pack: array<u32, FOLD_Q8_1_PASSES * TOTAL_WORKGROUP_SIZE>;
+
+fn init_shmem_src1(thread_id: u32, batch_offset: u32, offset_n: u32, k_outer: u32) {
+    let row_in_pass = thread_id / FOLD_Q8_1_ROW_THREADS;
+    let col = (thread_id % FOLD_Q8_1_ROW_THREADS) * 4u;
+    let row_group_base = row_in_pass * FOLD_Q8_1_ROW_THREADS;
+    var vals: array<f32, FOLD_Q8_1_PASSES * 4u>;
+    for (var chunk = 0u; chunk < FOLD_Q8_1_PASSES; chunk = chunk + 1u) {
+        let tile_n = chunk * FOLD_Q8_1_ROWS_PER_PASS + row_in_pass;
+        let global_n = offset_n + tile_n;
+        var amax: f32 = 0.0;
+        for (var j = 0u; j < 4u; j = j + 1u) {
+            let global_k = k_outer + col + j;
+            var x: f32 = 0.0;
+            if (global_n < params.n && global_k < params.k) {
+                let src1_idx = batch_offset + global_n * params.stride_11 + global_k * params.stride_1k;
+                x = f32(src1[src1_idx]);
+            }
+            vals[chunk * 4u + j] = x;
+            amax = max(amax, abs(x));
+        }
+        fold_amax[chunk * TOTAL_WORKGROUP_SIZE + thread_id] = amax;
+    }
+    workgroupBarrier();
+    var ids: array<f32, FOLD_Q8_1_PASSES>;
+    for (var chunk = 0u; chunk < FOLD_Q8_1_PASSES; chunk = chunk + 1u) {
+        var block_amax: f32 = 0.0;
+        for (var t = 0u; t < FOLD_Q8_1_ROW_THREADS; t = t + 1u) {
+            block_amax = max(block_amax, fold_amax[chunk * TOTAL_WORKGROUP_SIZE + row_group_base + t]);
+        }
+        let d = block_amax / 127.0;
+        ids[chunk] = select(1.0 / d, 0.0, d == 0.0);
+        fold_pack[chunk * TOTAL_WORKGROUP_SIZE + thread_id] = pack2x16float(vec2<f32>(d, 0.0));
+    }
+    workgroupBarrier();
+    for (var chunk = 0u; chunk < FOLD_Q8_1_PASSES; chunk = chunk + 1u) {
+        let df16 = unpack2x16float(fold_pack[chunk * TOTAL_WORKGROUP_SIZE + thread_id])[0];
+        let tile_n = chunk * FOLD_Q8_1_ROWS_PER_PASS + row_in_pass;
+        for (var j = 0u; j < 4u; j = j + 1u) {
+            let q = i32(round(vals[chunk * 4u + j] * ids[chunk]));
+            store_shmem(
+                SHMEM_TYPE(f32(q) * df16),
+                TILE_SRC0_SHMEM + tile_n * TILE_K + col + j,
+            );
+        }
+    }
+}
+#endif // FOLDED_ACT_Q8_1
+
+#ifdef FOLDED_ACT_Q8_K
+// Folded A-side quantization for the k-quants: the CPU grid is BlockQ8K
+// (per-256 block, signed extreme, f32 scale). The 256-block spans eight 32-wide
+// k-tiles, so each workgroup precomputes the signed max of every 256-block for
+// its TILE_N rows once into workgroup memory, then rounds each activation
+// element inline at load. Eight consecutive threads cooperate on one block
+// (coalesced 32-byte loads) and the reduction keeps the round-trip's exact
+// tie-break (lowest flat index wins equal abs maxima). ACT_FOLD_MAX_BLOCKS
+// caps k <= 14336 (32 rows * 56 blocks * 4 B = 7168 B + 8192 B tile shmem +
+// 768 B reduction scratch = 16128 B <= 16 KiB).
+const ACT_FOLD_MAX_BLOCKS = 56u;
+const ACT_FOLD_ROWS = WORKGROUP_SIZE_N * TILE_N;
+const ACT_FOLD_LANES = 8u;
+const ACT_FOLD_GROUPS = TOTAL_WORKGROUP_SIZE / ACT_FOLD_LANES;
+var<workgroup> fold_scales: array<f32, ACT_FOLD_ROWS * ACT_FOLD_MAX_BLOCKS>;
+var<workgroup> fold_k_amax: array<f32, TOTAL_WORKGROUP_SIZE>;
+var<workgroup> fold_k_maxv: array<f32, TOTAL_WORKGROUP_SIZE>;
+var<workgroup> fold_k_idx: array<u32, TOTAL_WORKGROUP_SIZE>;
+
+fn init_fold_scales(thread_id: u32, batch_offset: u32, offset_n: u32) {
+    let blocks = params.k / 256u;
+    let total = ACT_FOLD_ROWS * blocks;
+    let num_iters = (total + ACT_FOLD_GROUPS - 1u) / ACT_FOLD_GROUPS;
+    let group = thread_id / ACT_FOLD_LANES;
+    let lane = thread_id % ACT_FOLD_LANES;
+    for (var it = 0u; it < num_iters; it = it + 1u) {
+        let task = it * ACT_FOLD_GROUPS + group;
+        var amax: f32 = 0.0;
+        var maxv: f32 = 0.0;
+        var maxi: u32 = 0xFFFFFFFFu;
+        if (task < total) {
+            let tile_n = task / blocks;
+            let blk = task % blocks;
+            let global_n = offset_n + tile_n;
+            if (global_n < params.n) {
+                let base = batch_offset + global_n * params.stride_11 + (blk * 256u) * params.stride_1k;
+                for (var i = 0u; i < 32u; i = i + 1u) {
+                    let off = i * ACT_FOLD_LANES + lane;
+                    let v = f32(src1[base + off * params.stride_1k]);
+                    let a = abs(v);
+                    if (a > amax) {
+                        amax = a;
+                        maxv = v;
+                        maxi = off;
+                    }
+                }
+            }
+        }
+        fold_k_amax[thread_id] = amax;
+        fold_k_maxv[thread_id] = maxv;
+        fold_k_idx[thread_id] = maxi;
+        workgroupBarrier();
+        if (lane == 0u && task < total) {
+            let base = group * ACT_FOLD_LANES;
+            var b_amax: f32 = 0.0;
+            var b_maxv: f32 = 0.0;
+            var b_idx: u32 = 0xFFFFFFFFu;
+            for (var j = 0u; j < ACT_FOLD_LANES; j = j + 1u) {
+                let a = fold_k_amax[base + j];
+                let idx = fold_k_idx[base + j];
+                if (a > b_amax || (a == b_amax && a > 0.0 && idx < b_idx)) {
+                    b_amax = a;
+                    b_maxv = fold_k_maxv[base + j];
+                    b_idx = idx;
+                }
+            }
+            let tile_n = task / blocks;
+            let blk = task % blocks;
+            fold_scales[tile_n * ACT_FOLD_MAX_BLOCKS + blk] = b_maxv;
+        }
+        workgroupBarrier();
+    }
+}
+
+fn init_shmem_src1(thread_id: u32, batch_offset: u32, offset_n: u32, k_outer: u32) {
+    for (var elem_idx = thread_id * VEC_SIZE; elem_idx < TILE_SRC1_SHMEM; elem_idx += TOTAL_WORKGROUP_SIZE * VEC_SIZE) {
+        let tile_n = elem_idx / TILE_K;
+        let tile_k = elem_idx % TILE_K;
+        let global_n = offset_n + tile_n;
+        let global_k = k_outer + tile_k;
+        let src1_idx = batch_offset + global_n * params.stride_11 + global_k * params.stride_1k;
+        var x: f32 = 0.0;
+        if (global_n < params.n && global_k < params.k) {
+            x = f32(src1[src1_idx]);
+        }
+        let mx = fold_scales[tile_n * ACT_FOLD_MAX_BLOCKS + global_k / 256u];
+        let iscale = select(-127.0 / mx, 0.0, mx == 0.0);
+        let d = select(1.0 / iscale, 0.0, mx == 0.0);
+        let q = clamp(round(x * iscale), -128.0, 127.0);
+        store_shmem(SHMEM_TYPE(d * q), TILE_SRC0_SHMEM + elem_idx);
+    }
+}
+#endif // FOLDED_ACT_Q8_K
+
+#ifndef FOLDED_ACT_Q8_1
+#ifndef FOLDED_ACT_Q8_K
 fn init_shmem_src1(thread_id: u32, batch_offset: u32, offset_n: u32, k_outer: u32) {
     for (var elem_idx = thread_id * VEC_SIZE; elem_idx < TILE_SRC1_SHMEM; elem_idx += TOTAL_WORKGROUP_SIZE * VEC_SIZE) {
         let tile_n = elem_idx / TILE_K;
@@ -112,6 +271,8 @@ fn init_shmem_src1(thread_id: u32, batch_offset: u32, offset_n: u32, k_outer: u3
         store_shmem(SHMEM_TYPE(src1_val), TILE_SRC0_SHMEM + elem_idx);
     }
 }
+#endif
+#endif
 #endif // INIT_SRC1_SHMEM_FLOAT
 #endif
 
