@@ -87,6 +87,39 @@ fn vulkan_fast_mode() -> bool {
     })
 }
 
+/// Env switch for the automatic F16 GEMM kernels (`CANDLE_VK_F16_COOPMAT`,
+/// default enabled on capable devices). Gates BOTH the F16-input coopmat arms
+/// (`matmul_f16_*_cm1`) and the native F16 arms (`matmul_f16_aligned` /
+/// `matmul_f16`); `0`/`false`/`off` skips all of them and restores the
+/// `matmul_f16_*_fp32` F16-input/F32-compute fallback on every GEMM arm and
+/// capable device (including core-`shaderFloat16` NVIDIA/AMD hardware).
+/// Exception: rank-2 `m == 1` F16 matmuls exit earlier to the dedicated GEMV
+/// paths (`gemv_nmajor_f16` / `batched_gemv_f16`), which accumulate in F32
+/// and are not native GEMM arms.
+///
+/// F16 inputs are already rounded to F16, so the `matmul_f16_*_cm1` kernels
+/// are an FP32-accumulated tensor-core path rather than an extra F32->F16
+/// truncation; `matmul_f16_*_fp32` remains the scalar-portable fallback on
+/// devices without core `shaderFloat16` (including vendor-extension-only AMD
+/// GCN 1.x GPUs such as RX 570, where the fallback measured faster) /
+/// cooperative matrix. `1`/`true`/`on`/`auto` or unset enables.
+/// Read once and cached: sits on the per-dispatch matmul path.
+fn vulkan_f16_coopmat_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        match std::env::var("CANDLE_VK_F16_COOPMAT")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .ok()
+            .as_deref()
+        {
+            Some("0") | Some("false") | Some("off") => false,
+            Some("1") | Some("true") | Some("on") | Some("auto") | None => true,
+            // Unknown values keep the default-on behavior.
+            _ => true,
+        }
+    })
+}
+
 /// Opt-in for the unaligned F32 coopmat GEMM (TF32-class reduced precision).
 /// Read once and cached: this sits on the per-dispatch matmul path.
 fn vulkan_unaligned_f32_coopmat_enabled() -> bool {
@@ -139,6 +172,46 @@ fn vulkan_q8_coopmat_mode() -> Option<&'static str> {
     })
 }
 
+/// Exact-F32 BK=16 shared-panel variants (`CANDLE_VK_F32_BK16`).
+/// Default (`auto`) uses scalar BK16 only for eligible non-aligned no-bias
+/// F32 shapes (`n >= 512 || m >= 192`); aligned shapes stay on BK32 because
+/// aligned BK16 measured slower. Values `1`/`true`/`on`/`force` force BK16 on
+/// both aligned and scalar paths (aligned tile when `f32_aligned`);
+/// `scalar` forces the scalar BK16 kernel even on `f32_aligned` shapes for
+/// geometry/tile A/B measurements; `0`/`false`/`off` restores BK32.
+fn vulkan_f32_bk16_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("CANDLE_VK_F32_BK16")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .ok()
+            .as_deref()
+        {
+            None | Some("auto") => 3,
+            Some("0") | Some("false") | Some("off") => 0,
+            Some("1") | Some("true") | Some("on") | Some("force") => 1,
+            Some("scalar") => 2,
+            _ => 3,
+        }
+    })
+}
+
+fn vulkan_f32_bk16_forced() -> bool {
+    matches!(vulkan_f32_bk16_mode(), 1 | 2)
+}
+
+fn vulkan_f32_bk16_force_scalar() -> bool {
+    vulkan_f32_bk16_mode() == 2
+}
+
+fn vulkan_f32_bk16_force_aligned() -> bool {
+    vulkan_f32_bk16_mode() == 1
+}
+
+fn vulkan_f32_bk16_auto() -> bool {
+    vulkan_f32_bk16_mode() == 3
+}
+
 /// Allow the virtual-B^T F32 GEMM for square/wide shapes too (not only
 /// tall-skinny). The virtual kernel reads a contiguous (K,N) RHS with
 /// stride_a = N and avoids materializing a full N×K transposed copy; for
@@ -170,6 +243,168 @@ fn vulkan_q8_tile() -> &'static str {
             _ => "",
         }
     })
+}
+
+/// Temporary diagnostic override for the exact dense GEMM tile:
+/// `CANDLE_VK_GEMM_TILE=BM,BN,WM,WN,WMITER,TM,TN,BLOCK_SIZE`.
+/// Read once and cached. Only applied to the four exact mul_mm variants when
+/// set; unset preserves the normal dispatch table.
+#[derive(Clone, Copy, Debug)]
+struct VulkanGemmTile {
+    bm: u32,
+    bn: u32,
+    wm: u32,
+    wn: u32,
+    wmiter: u32,
+    tm: u32,
+    tn: u32,
+    block_size: u32,
+}
+
+fn vulkan_gemm_tile_override() -> Option<VulkanGemmTile> {
+    static TILE: std::sync::OnceLock<Option<VulkanGemmTile>> = std::sync::OnceLock::new();
+    *TILE.get_or_init(|| {
+        let Ok(raw) = std::env::var("CANDLE_VK_GEMM_TILE") else {
+            return None;
+        };
+        let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+        if parts.len() != 8 {
+            panic!(
+                "invalid CANDLE_VK_GEMM_TILE={raw:?}: expected BM,BN,WM,WN,WMITER,TM,TN,BLOCK_SIZE"
+            );
+        }
+        let mut v = [0u32; 8];
+        for (slot, part) in v.iter_mut().zip(parts.iter()) {
+            *slot = part
+                .parse::<u32>()
+                .unwrap_or_else(|_| panic!("invalid integer {part:?} in CANDLE_VK_GEMM_TILE"));
+        }
+        Some(VulkanGemmTile {
+            bm: v[0],
+            bn: v[1],
+            wm: v[2],
+            wn: v[3],
+            wmiter: v[4],
+            tm: v[5],
+            tn: v[6],
+            block_size: v[7],
+        })
+    })
+}
+
+fn validate_vulkan_gemm_tile(
+    tile: VulkanGemmTile,
+    warp: u32,
+    aligned: bool,
+    f32_aligned_vec_store: bool,
+    bk16: bool,
+    n: usize,
+    padded_m: usize,
+    max_workgroup_invocations: u32,
+) -> Result<()> {
+    let VulkanGemmTile {
+        bm,
+        bn,
+        wm,
+        wn,
+        wmiter,
+        tm,
+        tn,
+        block_size,
+    } = tile;
+    if bm == 0
+        || bn == 0
+        || wm == 0
+        || wn == 0
+        || wmiter == 0
+        || tm < 2
+        || tm % 2 != 0
+        || tn == 0
+        || block_size == 0
+        || warp == 0
+    {
+        crate::bail!("invalid CANDLE_VK_GEMM_TILE fields: {tile:?}");
+    }
+    if f32_aligned_vec_store && tm != 4 {
+        crate::bail!(
+            "CANDLE_VK_GEMM_TILE TM must be 4 for matmul_f32_f32_aligned_fp32 (vectorized store requires TM=4): {tile:?}"
+        );
+    }
+    if bm % wm != 0 || bn % wn != 0 || wm % wmiter != 0 {
+        crate::bail!("invalid CANDLE_VK_GEMM_TILE warp/tile divisibility: {tile:?}");
+    }
+    let wsubm = wm / wmiter;
+    if wsubm == 0 || wsubm % tm != 0 {
+        crate::bail!("invalid CANDLE_VK_GEMM_TILE WSUBM/TM: {tile:?}");
+    }
+    let denom = warp
+        .checked_mul(tm)
+        .and_then(|x| x.checked_mul(tn))
+        .and_then(|x| x.checked_mul(wmiter))
+        .ok_or_else(|| Error::Msg("CANDLE_VK_GEMM_TILE overflow".into()))?;
+    let num = wm
+        .checked_mul(wn)
+        .ok_or_else(|| Error::Msg("CANDLE_VK_GEMM_TILE overflow".into()))?;
+    if num % denom != 0 {
+        crate::bail!("invalid CANDLE_VK_GEMM_TILE warp tile/WARP product: {tile:?}");
+    }
+    let wniter = num / denom;
+    if wniter == 0 || wn % wniter != 0 {
+        crate::bail!("invalid CANDLE_VK_GEMM_TILE WNITER: {tile:?}");
+    }
+    let wsubn = wn / wniter;
+    if wsubn == 0 || wsubn % tn != 0 {
+        crate::bail!("invalid CANDLE_VK_GEMM_TILE WSUBN/TN: {tile:?}");
+    }
+    if (wsubm / tm).checked_mul(wsubn / tn) != Some(warp) {
+        crate::bail!("invalid CANDLE_VK_GEMM_TILE thread/lane coverage: {tile:?}");
+    }
+    let warps = (bm / wm) * (bn / wn);
+    if block_size != warp * warps {
+        crate::bail!(
+            "invalid CANDLE_VK_GEMM_TILE BLOCK_SIZE={block_size}, expected {} for {tile:?}",
+            warp * warps
+        );
+    }
+    if block_size > max_workgroup_invocations {
+        crate::bail!(
+            "CANDLE_VK_GEMM_TILE BLOCK_SIZE={block_size} exceeds device limit {max_workgroup_invocations}: {tile:?}"
+        );
+    }
+    // Exact fp16/fp32 mul_mm variants use fp32 shared storage, two floats per
+    // shared slot: BK=32 -> SHMEM_STRIDE=17, BK=16 -> SHMEM_STRIDE=9.
+    let (bk, shmem_stride) = if bk16 { (16u32, 9u32) } else { (32u32, 17u32) };
+    let shared_bytes = (bm + bn)
+        .checked_mul(shmem_stride)
+        .and_then(|x| x.checked_mul(8))
+        .ok_or_else(|| Error::Msg("CANDLE_VK_GEMM_TILE shared-size overflow".into()))?;
+    if shared_bytes > 32768 {
+        crate::bail!(
+            "CANDLE_VK_GEMM_TILE shared memory {shared_bytes} exceeds 32768 B (BK={bk}): {tile:?}"
+        );
+    }
+    let (load_vec, batch) = if aligned { (4u32, 1u32) } else { (1u32, 2u32) };
+    let stride_num = block_size
+        .checked_mul(load_vec)
+        .and_then(|x| x.checked_mul(batch))
+        .ok_or_else(|| Error::Msg("CANDLE_VK_GEMM_TILE loadstride overflow".into()))?;
+    if stride_num % bk != 0 {
+        crate::bail!("invalid CANDLE_VK_GEMM_TILE loadstride (BK={bk}): {tile:?}");
+    }
+    let loadstride = stride_num / bk;
+    if loadstride == 0 || bm % loadstride != 0 || bn % loadstride != 0 {
+        crate::bail!(
+            "invalid CANDLE_VK_GEMM_TILE loadstride={loadstride} must divide BM={bm} and BN={bn} (BK={bk}): {tile:?}"
+        );
+    }
+    if aligned
+        && (n % bm as usize != 0 || padded_m % bn as usize != 0)
+    {
+        crate::bail!(
+            "CANDLE_VK_GEMM_TILE aligned variant requires N % BM == 0 and padded_M % BN == 0: n={n}, padded_m={padded_m}, tile={tile:?}"
+        );
+    }
+    Ok(())
 }
 
 /// Selects the f32 softmax kernel variant. Both variants keep the exact
@@ -880,9 +1115,30 @@ struct VulkanInner {
     integer_dot_product: bool,
     /// shaderFloat64 feature enabled; required for native F64 compute.
     shader_float64: bool,
-    /// shaderFloat16 feature enabled; required by shaders that perform
-    /// arithmetic on float16 values (storage-only F16 kernels do not need it).
+    /// Effective F16 compute capability: core `shaderFloat16` (enabled via
+    /// `PhysicalDeviceVulkan12Features`) OR `VK_AMD_gpu_shader_half_float`
+    /// (extension advertised and 16-bit storage available). Required by
+    /// shaders that perform arithmetic on float16 values (storage-only F16
+    /// kernels do not need it). Kept true on vendor-extension-only AMD GCN
+    /// 1.x devices (`VK_AMD_gpu_shader_half_float` without core
+    /// `shaderFloat16`, e.g. RX 570) so Lux3D F16 block math / VAE torso can
+    /// keep the lower-VRAM F16 path. Does NOT gate native/coopmat F16 GEMM
+    /// selection; that uses `native_f16_matmul` so GCN 1.x takes the
+    /// measured-faster F16-input/F32-compute fallback.
     shader_float16: bool,
+    /// Native F16 GEMM eligibility: core `shaderFloat16` advertised and
+    /// enabled via `PhysicalDeviceVulkan12Features`. Gates all native/coopmat
+    /// F16 matmul arms (`matmul_f16_{aligned,}cm1`, `matmul_f16_aligned`,
+    /// `matmul_f16`). False on vendor-extension-only AMD GCN 1.x devices
+    /// (emulated/1:1 F16), whose native F16 GEMM measured slower than the
+    /// `matmul_f16_*_fp32` fallback; true on core-`shaderFloat16` devices
+    /// (newer AMD Vega/RDNA, NVIDIA RTX).
+    native_f16_matmul: bool,
+    /// `VK_AMD_gpu_shader_half_float` enabled (extension advertised and
+    /// 16-bit storage available). Diagnostic/authorization flag; contributes
+    /// to effective `shader_float16` (F16 capability) but does not by itself
+    /// enable native F16 GEMM selection (see `native_f16_matmul`).
+    amd_gpu_shader_half_float: bool,
     /// VK_KHR_cooperative_matrix enabled (tensor-core style GEMM shaders).
     cooperative_matrix: bool,
     /// Device exposes subgroup cooperative matrices with signed 8-bit A/B and
@@ -890,6 +1146,10 @@ struct VulkanInner {
     /// mmq coopmat kernel). `coopmat_int8_k` is the MMA K size (16 or 32).
     coopmat_int8: bool,
     coopmat_int8_k: u32,
+    /// Device exposes the exact F16 coopmat config used by
+    /// `matmul_f16_{aligned_,}cm1`: subgroup scope, 16x16x16, F16 A/B,
+    /// F32 C/result.
+    coopmat_f16: bool,
     subgroup_arithmetic: bool,
     subgroup_size: u32,
     subgroup_size_control: bool,
@@ -1002,9 +1262,24 @@ impl VulkanDevice {
         self.inner.shader_float64
     }
 
-    /// Returns true when the physical device exposes `shaderFloat16`.
+    /// Returns true when effective F16 compute capability is active: core
+    /// `shaderFloat16` enabled OR `VK_AMD_gpu_shader_half_float` available.
+    /// True on vendor-extension-only AMD GCN 1.x / RX 570 so F16 capability
+    /// consumers (e.g. Lux3D F16 block math / VAE torso for lower VRAM) stay
+    /// on the F16 path. Native/coopmat F16 GEMM selection uses
+    /// `native_f16_matmul_supported()` instead.
     pub fn shader_float16_supported(&self) -> bool {
         self.inner.shader_float16
+    }
+
+    /// Returns true when native/coopmat F16 GEMM kernels are eligible: core
+    /// `shaderFloat16` advertised and enabled. False on vendor-extension-only
+    /// AMD GCN 1.x devices (`VK_AMD_gpu_shader_half_float` without core
+    /// `shaderFloat16`), so F16 matmul falls through to the faster
+    /// `matmul_f16_*_fp32` F16-input/F32-compute fallback even though
+    /// `shader_float16_supported()` remains true for F16 capability.
+    pub fn native_f16_matmul_supported(&self) -> bool {
+        self.inner.native_f16_matmul
     }
 
     pub fn subgroup_arithmetic_supported(&self) -> bool {
@@ -2271,6 +2546,10 @@ impl std::fmt::Debug for VulkanInner {
             .field("cooperative_matrix", &self.cooperative_matrix)
             .field("coopmat_int8", &self.coopmat_int8)
             .field("coopmat_int8_k", &self.coopmat_int8_k)
+            .field("coopmat_f16", &self.coopmat_f16)
+            .field("shader_float16", &self.shader_float16)
+            .field("native_f16_matmul", &self.native_f16_matmul)
+            .field("amd_gpu_shader_half_float", &self.amd_gpu_shader_half_float)
             .field("subgroup_arithmetic", &self.subgroup_arithmetic)
             .field("subgroup_size", &self.subgroup_size)
             .field("subgroup_size_control", &self.subgroup_size_control)
@@ -3601,14 +3880,27 @@ impl VulkanDevice {
     /// oldest fence when the window is full, so it costs nothing at steady
     /// state. `CANDLE_VK_MAX_PENDING_SUBMISSIONS=0` restores the unbounded
     /// window for measurement.
-    fn max_pending_submissions() -> usize {
-        static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *CAP.get_or_init(|| {
+    fn max_pending_submissions(&self) -> usize {
+        static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let env_cap = *CAP.get_or_init(|| {
             std::env::var("CANDLE_VK_MAX_PENDING_SUBMISSIONS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(64)
-        })
+        });
+        if let Some(cap) = env_cap {
+            return cap;
+        }
+        // Windows WDDM/NVIDIA resets the GPU (TDR, VK_ERROR_DEVICE_LOST) when
+        // the CPU queues too far ahead: TRELLIS.2 shape SLAT sampling on
+        // RTX 3060 lost the device with the old default of 64 outstanding
+        // submissions, while caps of 32/16/4 were TDR-free. Keep 64 on the
+        // tested RX 570 path (measured faster there) and use a conservative
+        // 16 on WDDM NVIDIA unless the caller overrides the env knob.
+        if cfg!(windows) && self.inner.vendor_id == 0x10DE {
+            16
+        } else {
+            64
+        }
     }
 
     /// Whether a dedicated transfer-only queue family is used for large
@@ -4794,7 +5086,7 @@ impl VulkanDevice {
         // `max_pending_submissions`: deep submission queues were measured to
         // reset the GPU on WDDM, so the optional cap backs the window off by
         // waiting only for the oldest fence.
-        let pending_cap = Self::max_pending_submissions();
+        let pending_cap = self.max_pending_submissions();
         if pending_cap > 0 {
             cpu_phase!("pending_cap", {
                 loop {
@@ -7351,6 +7643,93 @@ fn dims4_ggml(layout: &Layout) -> Result<([u32; 4], [u32; 4])> {
     Ok((dims, strides))
 }
 
+/// Largest element index a rank<=4 layout can address through the shader's
+/// explicit stride/offset arithmetic (`start_offset + sum(i_d * stride_d)`).
+/// Returns `None` when any dimension, stride, offset or reachable index does
+/// not fit the 32-bit element-offset fields of `GgmlBinaryParams`.
+fn layout_fits_u32_element_index(layout: &Layout) -> bool {
+    let Ok(start) = u32::try_from(layout.start_offset()) else {
+        return false;
+    };
+    let mut max_offset = start as u128;
+    for (&dim, &stride) in layout.dims().iter().zip(layout.stride()) {
+        if dim > 1 {
+            if u32::try_from(stride).is_err() {
+                return false;
+            }
+            let Some(term) = (dim as u128 - 1).checked_mul(stride as u128) else {
+                return false;
+            };
+            let Some(next) = max_offset.checked_add(term) else {
+                return false;
+            };
+            max_offset = next;
+        }
+    }
+    max_offset <= u32::MAX as u128
+}
+
+/// Push-constant parameters for a direct strided/broadcast rank<=4 binary
+/// dispatch. The ggml binary shaders walk src0 with explicit `nb0x` strides
+/// and src1 with `fastmod(coord, ne1x)` broadcast repeats, so they can read
+/// arbitrary zero-stride/broadcast views as long as both operands have the
+/// output shape and the 32-bit index/offset fields cannot overflow. Returns
+/// `None` for any layout/shape/offset case that must use the materialization
+/// fallback.
+fn direct_binary_params(lhs_layout: &Layout, rhs_layout: &Layout) -> Option<GgmlBinaryParams> {
+    if lhs_layout.shape() != rhs_layout.shape() {
+        return None;
+    }
+    let count = lhs_layout.shape().elem_count();
+    if count == 0 || lhs_layout.dims().len() > 4 {
+        return None;
+    }
+    let ne = u32::try_from(count).ok()?;
+    if !layout_fits_u32_element_index(lhs_layout)
+        || !layout_fits_u32_element_index(rhs_layout)
+    {
+        return None;
+    }
+    let (lhs_dims, lhs_strides) = dims4_ggml(lhs_layout).ok()?;
+    let (rhs_dims, rhs_strides) = dims4_ggml(rhs_layout).ok()?;
+    let (misalign_offsets, aoffset_ext, boffset_ext, doffset_ext) =
+        split_binary_offsets(lhs_layout.start_offset(), rhs_layout.start_offset(), 0).ok()?;
+    Some(GgmlBinaryParams {
+        ne,
+        ne00: lhs_dims[0],
+        ne01: lhs_dims[1],
+        ne02: lhs_dims[2],
+        ne03: lhs_dims[3],
+        nb00: lhs_strides[0],
+        nb01: lhs_strides[1],
+        nb02: lhs_strides[2],
+        nb03: lhs_strides[3],
+        ne10: rhs_dims[0],
+        ne11: rhs_dims[1],
+        ne12: rhs_dims[2],
+        ne13: rhs_dims[3],
+        nb10: rhs_strides[0],
+        nb11: rhs_strides[1],
+        nb12: rhs_strides[2],
+        nb13: rhs_strides[3],
+        ne20: lhs_dims[0],
+        ne21: lhs_dims[1],
+        ne22: lhs_dims[2],
+        ne23: lhs_dims[3],
+        nb20: 1,
+        nb21: lhs_dims[0],
+        nb22: lhs_dims[0] * lhs_dims[1],
+        nb23: lhs_dims[0] * lhs_dims[1] * lhs_dims[2],
+        misalign_offsets,
+        aoffset_ext,
+        boffset_ext,
+        doffset_ext,
+        param1: 0.0,
+        param2: 0.0,
+        param3: 0,
+    })
+}
+
 fn contiguous_strides_ggml(dims: [u32; 4]) -> [u32; 4] {
     [1, dims[0], dims[0] * dims[1], dims[0] * dims[1] * dims[2]]
 }
@@ -9172,10 +9551,28 @@ impl VulkanStorage {
                 }
                 .bt()
             })?;
-        // Non-contiguous layouts are materialized densely. Contiguous views
-        // with a start offset dispatch directly: the shaders combine the
-        // 32-bit offsets from misalign_offsets and the extension words.
+        // Rank<=4 operands with the output shape dispatch directly through the
+        // ggml binary shaders' explicit src0/src1 strides and 32-bit extension
+        // offsets, including zero-stride broadcast views. Unsupported layouts
+        // (shape mismatch, rank>4, index/offset overflow, zero-size) keep the
+        // dense materialization fallback. Fully contiguous operands continue
+        // through the original direct path below unchanged.
         if !lhs_layout.is_contiguous() || !rhs_layout.is_contiguous() {
+            if let Some(mut params) = direct_binary_params(lhs_layout, rhs_layout) {
+                let count = lhs_layout.shape().elem_count();
+                let dst = unsafe { self.device.alloc_uninit(lhs_layout.shape(), self.dtype)? };
+                params.param3 = if int_dtype { binary_int_opcode(op)? } else { 0 };
+                let bindings = [
+                    VulkanBinding::Storage(&self.buffer),
+                    VulkanBinding::Storage(&rhs.buffer),
+                    VulkanBinding::Storage(&dst.buffer),
+                ];
+                let spirv = binary_spirv(op, self.dtype)?;
+                let workgroups = ggml_linear_workgroups(count)?;
+                self.device
+                    .run_compute_3d(spirv, &bindings, Some(any_as_bytes(&params)), workgroups)?;
+                return Ok(dst);
+            }
             let mut lhs_mat = unsafe { self.device.alloc_uninit(lhs_layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut lhs_mat, 0, lhs_layout)?;
             let mut rhs_mat = unsafe { rhs.device.alloc_uninit(rhs_layout.shape(), rhs.dtype)? };
@@ -9258,7 +9655,27 @@ impl VulkanStorage {
                 }
                 .bt()
             })?;
+        // Same direct strided/broadcast dispatch as `run_binary_named`:
+        // `binary_f64.comp` walks both operands by explicit strides with
+        // modulo repeats and 32-bit offsets.
         if !lhs_layout.is_contiguous() || !rhs_layout.is_contiguous() {
+            if let Some(mut params) = direct_binary_params(lhs_layout, rhs_layout) {
+                let count = lhs_layout.shape().elem_count();
+                let dst = unsafe { self.device.alloc_uninit(lhs_layout.shape(), DType::F64)? };
+                params.param3 = binary_int_opcode(op)?;
+                let bindings = [
+                    VulkanBinding::Storage(&self.buffer),
+                    VulkanBinding::Storage(&rhs.buffer),
+                    VulkanBinding::Storage(&dst.buffer),
+                ];
+                let spirv = candle_vulkan_kernels::spirv("binary_f64").ok_or_else(|| {
+                    Error::Msg("vulkan shader binary_f64 not generated".into()).bt()
+                })?;
+                let workgroups = ggml_linear_workgroups(count)?;
+                self.device
+                    .run_compute_3d(spirv, &bindings, Some(any_as_bytes(&params)), workgroups)?;
+                return Ok(dst);
+            }
             let mut lhs_mat = unsafe { self.device.alloc_uninit(lhs_layout.shape(), DType::F64)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut lhs_mat, 0, lhs_layout)?;
             let mut rhs_mat = unsafe { rhs.device.alloc_uninit(rhs_layout.shape(), DType::F64)? };
@@ -9360,6 +9777,27 @@ impl VulkanStorage {
         // with a start offset dispatch directly with the offset packed into
         // misalign_offsets / extension words.
         if !lhs_layout.is_contiguous() || !rhs_layout.is_contiguous() {
+            // Native F16/BF16 min/max uses the same ggml stride/broadcast head
+            // as the binary shaders, so strided/zero-stride rank<=4 views
+            // dispatch directly. F32 keeps its cmp+where parity path
+            // (materialized first).
+            if self.dtype != DType::F32 {
+                if let Some(mut params) = direct_binary_params(lhs_layout, rhs_layout) {
+                    let count = lhs_layout.shape().elem_count();
+                    let dst = unsafe { self.device.alloc_uninit(lhs_layout.shape(), self.dtype)? };
+                    params.param3 = 0;
+                    let bindings = [
+                        VulkanBinding::Storage(&self.buffer),
+                        VulkanBinding::Storage(&rhs.buffer),
+                        VulkanBinding::Storage(&dst.buffer),
+                    ];
+                    let spirv = minmax_spirv(op, self.dtype)?;
+                    let workgroups = ggml_linear_workgroups(count)?;
+                    self.device
+                        .run_compute_3d(spirv, &bindings, Some(any_as_bytes(&params)), workgroups)?;
+                    return Ok(dst);
+                }
+            }
             let mut lhs_mat = unsafe { self.device.alloc_uninit(lhs_layout.shape(), self.dtype)? };
             <Self as BackendStorage>::copy_strided_src(self, &mut lhs_mat, 0, lhs_layout)?;
             let mut rhs_mat = unsafe { rhs.device.alloc_uninit(rhs_layout.shape(), self.dtype)? };
@@ -10992,6 +11430,94 @@ impl VulkanStorage {
             Some(&[(0, self.device.inner.subgroup_size)]),
         )?;
         Ok(dst)
+    }
+
+    /// In-place F32 softmax over the last dim for full contiguous buffers
+    /// whose row length uses the base `soft_max_f32` kernel (`last_dim > 3072`).
+    /// The kernel reads each element before its owning thread overwrites it
+    /// in a later pass, so binding the same storage for input and output is
+    /// safe and bit-identical to [`Self::softmax_last_dim_scaled`]; it saves
+    /// one full-size softmax allocation. Unsupported layouts/dtypes error and
+    /// callers must fall back to the out-of-place op.
+    pub fn softmax_last_dim_scaled_inplace(
+        &self,
+        layout: &Layout,
+        scale: f32,
+    ) -> Result<Self> {
+        let _ops = self.device.lock_ops();
+        if self.dtype != DType::F32 {
+            return Err(Error::UnsupportedDTypeForOp(self.dtype, "vulkan softmax inplace").bt());
+        }
+        if !layout.is_contiguous() || layout.start_offset() != 0 {
+            return Err(Error::Msg(
+                "vulkan softmax inplace requires a contiguous offset-0 layout".into(),
+            )
+            .bt());
+        }
+        let rank = layout.dims().len();
+        if rank == 0 {
+            return Err(Error::Msg("vulkan softmax inplace requires rank >= 1".into()).bt());
+        }
+        let count = layout.shape().elem_count();
+        let last_dim = layout.dims()[rank - 1];
+        if count == 0 || self.count != count {
+            return Err(Error::Msg(format!(
+                "vulkan softmax inplace requires full non-empty storage (layout elems {count}, storage elems {})",
+                self.count
+            ))
+            .bt());
+        }
+        if last_dim <= 3072 {
+            // Small rows use shared-memory softmax variants whose pass layout
+            // is not alias-safe; keep the out-of-place op for those.
+            return Err(Error::Msg(format!(
+                "vulkan softmax inplace requires last_dim > 3072 (got {last_dim})"
+            ))
+            .bt());
+        }
+        let (dims, _) = dims4_ggml(layout)?;
+        let rows = count / last_dim;
+        let params = GgmlSoftmaxParams {
+            kx: dims[0],
+            ky: 0,
+            ne00: dims[0],
+            ne01: dims[1],
+            ne02: dims[2],
+            ne12: 1,
+            ne13: 1,
+            nb11: 0,
+            nb12: 0,
+            nb13: 0,
+            scale,
+            max_bias: 0.0,
+            m0: 0.0,
+            m1: 0.0,
+            n_head_log2: 0,
+            nrows_x: rows.try_into()?,
+            has_sinks: 0,
+            src_offset: 0,
+        };
+        let bindings = [
+            VulkanBinding::Storage(&self.buffer),
+            VulkanBinding::Storage(&self.buffer),
+            VulkanBinding::Storage(&self.buffer),
+            VulkanBinding::Storage(&self.buffer),
+        ];
+        let spirv = candle_vulkan_kernels::spirv("soft_max_f32")
+            .ok_or_else(|| Error::Msg("vulkan shader soft_max_f32 not generated".into()).bt())?;
+        self.device.run_compute_specialized(
+            spirv,
+            &bindings,
+            Some(any_as_bytes(&params)),
+            (rows.try_into()?, 1, 1),
+            Some(&[(0, self.device.inner.subgroup_size)]),
+        )?;
+        Ok(Self {
+            buffer: self.buffer.clone(),
+            device: self.device.clone(),
+            count,
+            dtype: self.dtype,
+        })
     }
 
     pub fn ggml_rope(
@@ -13236,17 +13762,23 @@ impl VulkanStorage {
         // side is fully tiled (candle N % 128 == 0) and K is BK-aligned. Pad
         // the candle-LHS (ggml B, indexed [n * stride_b + k] with
         // stride_b = K) row COUNT up to the next BN=64 multiple so the whole
-        // GEMM runs as the ALIGNED fp32 kernel — unguarded vec4 A and B
-        // loads, exact scalar FFMA (the guarded-B variant loses the win, and
-        // the TF32 coopmat MMA is precision-reduced). The pad is junk rows
-        // past M: each output column reads only its own B row, and store
-        // guards (p.N = real M) never write their outputs — the dense (n, m)
-        // dst needs no tail copy and no zero-fill. The pad copy itself is
-        // one contiguous region. Measured 24.1ms -> ~14.5ms on linear_large
-        // (17424x768x3072, RTX 3060).
+        // GEMM can take an ALIGNED tile kernel — unguarded vec4 A and B
+        // loads:
+        //  - F32: exact scalar FFMA in the aligned F32 kernel
+        //    (`matmul_f32_f32_aligned_fp32`; the guarded-B variant loses the
+        //    win, and the TF32 coopmat MMA is precision-reduced).
+        //  - F16: on core-`shaderFloat16` devices this may select
+        //    `matmul_f16_aligned_cm1` (coopmat) or `matmul_f16_aligned`
+        //    (native); on vendor-extension-only GCN (e.g. RX 570) it selects
+        //    `matmul_f16_aligned_fp32` (the faster F32-compute fallback).
+        // The pad is junk rows past M: each output column reads only its own
+        // B row, and store guards (p.N = real M) never write their outputs —
+        // the dense (n, m) dst needs no tail copy and no zero-fill. The pad
+        // copy itself is one contiguous region. Measured 24.1ms -> ~14.5ms on
+        // linear_large (17424x768x3072, RTX 3060).
         let f32_aligned = m.is_multiple_of(64) && n.is_multiple_of(64) && k.is_multiple_of(32);
         let pad_lhs_to_64 = rank == 2
-            && self.dtype == DType::F32
+            && matches!(self.dtype, DType::F32 | DType::F16)
             && !f32_aligned
             && !rhs_virtual_bt
             && k.is_multiple_of(32)
@@ -13342,6 +13874,26 @@ impl VulkanStorage {
             {
                 "matmul_f32_f32_aligned_cm1"
             }
+            // Exact-F32 BK16 shared-panel variants (CANDLE_VK_F32_BK16).
+            // Placed after the coopmat opt-in branches; never selected with a
+            // bias epilogue (no BK16 BIAS_ADD variant exists). Aligned BK16
+            // measured slower than BK32, so only an explicit force selects it.
+            DType::F32
+                if bias.is_none()
+                    && f32_aligned
+                    && vulkan_f32_bk16_force_scalar()
+                    && vulkan_spirv_exists("matmul_f32_f32_fp32_bk16") =>
+            {
+                "matmul_f32_f32_fp32_bk16"
+            }
+            DType::F32
+                if bias.is_none()
+                    && f32_aligned
+                    && vulkan_f32_bk16_force_aligned()
+                    && vulkan_spirv_exists("matmul_f32_f32_aligned_fp32_bk16") =>
+            {
+                "matmul_f32_f32_aligned_fp32_bk16"
+            }
             DType::F32 if f32_aligned && vulkan_spirv_exists("matmul_f32_f32_aligned_fp32") => {
                 "matmul_f32_f32_aligned_fp32"
             }
@@ -13375,8 +13927,97 @@ impl VulkanStorage {
             DType::F32 if pad_lhs_to_64 && vulkan_spirv_exists("matmul_f32_f32_aligned_fp32") => {
                 "matmul_f32_f32_aligned_fp32"
             }
+            DType::F32
+                if bias.is_none()
+                    && (vulkan_f32_bk16_forced()
+                        || (vulkan_f32_bk16_auto() && (n >= 512 || m >= 192)))
+                    && vulkan_spirv_exists("matmul_f32_f32_fp32_bk16") =>
+            {
+                "matmul_f32_f32_fp32_bk16"
+            }
             DType::F32 => "matmul_f32_f32_fp32",
             DType::BF16 => "matmul_bf16_fp32",
+            // F16 inputs with the coopmat tensor-core kernel: the operands are
+            // ALREADY F16, so this is not an F32->F16 truncation tradeoff; the
+            // kernel accumulates in FP32 (D_TYPE=float, Rust casts back to F16)
+            // like the scalar F16 tile path, just through the 16x16 MMA
+            // (`_cm1`, FP32 accumulation). Guarded aligned/unaligned variants
+            // have edge guards (verified in mul_mm.comp / mul_mm_funcs.glsl),
+            // so no VIRTUAL_BT or bias fusion is selected here. Gated on
+            // core-`shaderFloat16` eligibility (`native_f16_matmul_supported`)
+            // and `CANDLE_VK_F16_COOPMAT`; vendor-extension-only GCN 1.x
+            // devices and env-off fall through to the `*_fp32` arms.
+            DType::F16
+                if bias.is_none()
+                    && vulkan_f16_coopmat_enabled()
+                    && self.device.inner.cooperative_matrix
+                    && self.device.inner.coopmat_f16
+                    && self.device.native_f16_matmul_supported()
+                    && (m >= 128 || n >= 128)
+                    && k >= 64
+                    && (f32_aligned || pad_lhs_to_64)
+                    && vulkan_spirv_exists("matmul_f16_aligned_cm1") =>
+            {
+                "matmul_f16_aligned_cm1"
+            }
+            DType::F16
+                if bias.is_none()
+                    && vulkan_f16_coopmat_enabled()
+                    && self.device.inner.cooperative_matrix
+                    && self.device.inner.coopmat_f16
+                    && self.device.native_f16_matmul_supported()
+                    && (m >= 128 || n >= 128)
+                    && k >= 64
+                    && vulkan_spirv_exists("matmul_f16_cm1") =>
+            {
+                "matmul_f16_cm1"
+            }
+            // Native-F16 compute variants, selected only when core
+            // shaderFloat16 is enabled (`native_f16_matmul_supported()`) and
+            // the env switch is on. Vendor-extension-only AMD GCN 1.x GPUs
+            // keep effective F16 capability (`shader_float16_supported()`) for
+            // block-math memory savings, but intentionally skip these native
+            // GEMM arms and fall through to the `*_fp32` F16-input/F32-compute
+            // fallback below (measured faster on RX 570). Accumulate in F32
+            // (D_TYPE=float) like the *_fp32 fallback, but read the F16
+            // operands natively instead of promoting to F32 in shader.
+            DType::F16
+                if bias.is_none()
+                    && vulkan_f16_coopmat_enabled()
+                    && self.device.native_f16_matmul_supported()
+                    && (f32_aligned || pad_lhs_to_64)
+                    && vulkan_spirv_exists("matmul_f16_aligned") =>
+            {
+                "matmul_f16_aligned"
+            }
+            DType::F16
+                if bias.is_none()
+                    && vulkan_f16_coopmat_enabled()
+                    && self.device.native_f16_matmul_supported()
+                    && vulkan_spirv_exists("matmul_f16") =>
+            {
+                "matmul_f16"
+            }
+            // F16 inputs with exact F32 accumulation: vectorized aligned tile
+            // (and padded-M tall tile) when the shape qualifies. The unaligned
+            // scalar-load kernel was the only F16 path before; the aligned
+            // kernel is generated for the F32-compute (no native F16) variant.
+            DType::F16
+                if std::env::var_os("CANDLE_VK_F16_UNALIGNED").is_none()
+                    && bias.is_none()
+                    && f32_aligned
+                    && vulkan_spirv_exists("matmul_f16_aligned_fp32") =>
+            {
+                "matmul_f16_aligned_fp32"
+            }
+            DType::F16
+                if std::env::var_os("CANDLE_VK_F16_UNALIGNED").is_none()
+                    && bias.is_none()
+                    && pad_lhs_to_64
+                    && vulkan_spirv_exists("matmul_f16_aligned_fp32") =>
+            {
+                "matmul_f16_aligned_fp32"
+            }
             DType::F16 => "matmul_f16_fp32",
             other => {
                 return Err(Error::UnsupportedDTypeForOp(other, "vulkan matmul").bt());
@@ -13419,17 +14060,110 @@ impl VulkanStorage {
         // enough (squares and tall-skinny like 64×4096). BN stays 64 so candle M
         // can be as small as 64. Dispatch axes are (ceil(N/BM), ceil(M/BN)).
         //
-        // Coopmat (ggml m_warptile style for NVIDIA): BLOCK=128, BM=BN=64,
-        // WM=WN=32, WMITER=2, TM=TN=TK=16, WARP=32 — matches 16×16 f16 MMA.
+        // Coopmat (ggml m_warptile style): BLOCK=warp*4 (128 on NVIDIA 32-wide
+        // subgroups, 256 on 64-wide), BM=BN=64, WM=WN=32, WMITER=2,
+        // TM=TN=TK=16 — four subgroup tiles match the 16×16 f16 MMA.
         // Warptile (non-cm1): TM=4, TN=2 scalar register tiles.
-        let wide_n =
-            n >= 512 && k >= 512 && m >= 64 && (f32_aligned || rhs_virtual_bt || pad_lhs_to_64);
+        // Non-virtual aligned tiles load BM rows of A (p.M = candle N) and
+        // BN rows of B unguarded with vec4 instructions, so BM=128 is safe
+        // only when candle N is a full 128 multiple. Virtual-BT keeps its own
+        // guarded A path and existing shape gate.
+        let wide_n = (rhs_virtual_bt && n >= 512 && k >= 512 && m >= 64)
+            || ((f32_aligned || pad_lhs_to_64)
+                && n >= 512
+                && n.is_multiple_of(128)
+                && k >= 512
+                && m >= 64);
         // Medium coopmat tile (ggml m_warptile / coopmat 16×16). Virtual-BT and
         // aligned cm1 share 64×64 BLOCK=128 after vectorized tall loads.
+        let gemm_tile_override =
+            if matches!(
+                spirv_name,
+                "matmul_f16_aligned_fp32"
+                    | "matmul_f32_f32_aligned_fp32"
+                    | "matmul_f16_fp32"
+                    | "matmul_f32_f32_fp32"
+                    | "matmul_f32_f32_aligned_fp32_bias"
+                    | "matmul_f32_f32_aligned_fp32_bk16"
+                    | "matmul_f32_f32_fp32_bk16"
+            ) {
+                vulkan_gemm_tile_override()
+            } else {
+                None
+            };
         let (bm, bn, wm, wn, wmiter, tm, tn, tk, block_size) = if use_cm1 {
             (
-                64u32, 64u32, 32u32, 32u32, 2u32, 16u32, 16u32, 16u32, 128u32,
+                64u32,
+                64u32,
+                32u32,
+                32u32,
+                2u32,
+                16u32,
+                16u32,
+                16u32,
+                warp.saturating_mul(4),
             )
+        } else if let Some(tile) = gemm_tile_override {
+            let aligned = spirv_name.starts_with("matmul_f16_aligned_fp32")
+                || spirv_name.starts_with("matmul_f32_f32_aligned_fp32");
+            let f32_aligned_vec_store = matches!(
+                spirv_name,
+                "matmul_f32_f32_aligned_fp32" | "matmul_f32_f32_aligned_fp32_bk16"
+            );
+            let bk16 = spirv_name.contains("_bk16");
+            let max_workgroup_invocations =
+                1u32 << self.device.inner.max_workgroup_size_log2;
+            validate_vulkan_gemm_tile(
+                tile,
+                warp,
+                aligned,
+                f32_aligned_vec_store,
+                bk16,
+                n,
+                padded_m,
+                max_workgroup_invocations,
+            )?;
+            (
+                tile.bm,
+                tile.bn,
+                tile.wm,
+                tile.wn,
+                tile.wmiter,
+                tile.tm,
+                tile.tn,
+                1u32,
+                tile.block_size,
+            )
+        } else if spirv_name.starts_with("matmul_f16_aligned") {
+            // RX570-tuned exact F16 tile: 64x64, 4 warps, 4x4 per-thread
+            // register tile (WMITER=2/ TM=2/ TN=2/ WNITER=2). Keeps the exact
+            // F32 FMA order of the scalar F16 kernel (verified bit-identical)
+            // while cutting shared/cache traffic substantially versus the old
+            // 128x64/block512 warptile (measured ~2.9 vs ~1.75 TF/s).
+            (64u32, 64u32, 32u32, 32u32, 2u32, 2u32, 2u32, 1u32, warp * 4)
+        } else if matches!(
+            spirv_name,
+            "matmul_f32_f32_aligned_fp32" | "matmul_f32_f32_aligned_fp32_bk16"
+        ) && m >= 64
+            && m <= 512
+            && k >= 64
+            && n.is_multiple_of(128)
+        {
+            // Small-query exact F32 aligned attention/GEMM tile (QK/AV rank-4
+            // shapes): 128x64, 4 warps with 8x4/thread register tiling. Fits
+            // RX570 shared memory (26112 B) and cuts repeated B/A tile loads;
+            // measured ~0.9 TF/s AV / ~1.1 TF/s QK (vs ~0.83/0.88 default).
+            (128u32, 64u32, 32u32, 64u32, 2u32, 4u32, 4u32, 1u32, warp * 4)
+        } else if spirv_name == "matmul_f32_f32_fp32_bk16" {
+            // RX570-tuned exact F32 BK16 scalar tiles (TM=2/TN=4, 4 warps).
+            // Wide candle-N (attention QK) benefits from BN=128; narrow N
+            // (attention AV / small outputs) keeps 64x64 to avoid extra shared
+            // tile duplication. Both preserve the exact F32 FMA order.
+            if n >= 512 && m >= 64 {
+                (64u32, 128u32, 32u32, 64u32, 2u32, 2u32, 4u32, 1u32, warp * 4)
+            } else {
+                (64u32, 64u32, 32u32, 32u32, 2u32, 2u32, 4u32, 1u32, warp * 4)
+            }
         } else if wide_n {
             // BM=128, BN=64, WM=32, WN=32, TM=4, TN=2 => 8 warps
             (
@@ -16410,6 +17144,7 @@ impl BackendDevice for VulkanDevice {
         let app_name = CString::new("candle-vulkan").map_err(Error::wrap)?;
         let subgroup_size_control_ext = c"VK_EXT_subgroup_size_control";
         let cooperative_matrix_ext = vk::KHR_COOPERATIVE_MATRIX_NAME;
+        let amd_gpu_shader_half_float_ext = vk::AMD_GPU_SHADER_HALF_FLOAT_NAME;
         // The bundled shaders are compiled for `--target-env=vulkan1.2`
         // (SPIR-V 1.5). Request a 1.2 instance when the loader supports it,
         // and fall back to 1.1 on older loaders / 1.0-style queries (B37).
@@ -16502,6 +17237,9 @@ impl BackendDevice for VulkanDevice {
         });
         let has_cooperative_matrix_ext = device_extensions.iter().any(|ext| unsafe {
             CStr::from_ptr(ext.extension_name.as_ptr()) == cooperative_matrix_ext
+        });
+        let has_amd_gpu_shader_half_float_ext = device_extensions.iter().any(|ext| unsafe {
+            CStr::from_ptr(ext.extension_name.as_ptr()) == amd_gpu_shader_half_float_ext
         });
         let mut subgroup_properties = vk::PhysicalDeviceSubgroupProperties::default();
         let mut subgroup_size_control_properties =
@@ -16633,19 +17371,39 @@ impl BackendDevice for VulkanDevice {
         let robust_buffer_access = physical_features2.features.robust_buffer_access == vk::TRUE;
         let shader_int64 = physical_features2.features.shader_int64 == vk::TRUE;
         let shader_float64 = physical_features2.features.shader_float64 == vk::TRUE;
-        let shader_float16 = vulkan12_features.shader_float16 == vk::TRUE;
+        // Some AMD devices advertise VK_AMD_gpu_shader_half_float while
+        // exposing core shaderFloat16=false: this is GCN 1.0-1.3 (e.g. RX 570 /
+        // amdvlk), where F16 is either emulated (GCN 1.0/1.1) or 1:1 native
+        // (GCN 1.2/1.3 Tonga/Fiji/Polaris). Hybrid policy on those devices:
+        //  - Effective F16 capability (`shader_float16`) stays TRUE via the
+        //    vendor extension so Lux3D F16 block math / VAE torso keeps the
+        //    lower-VRAM F16 path.
+        //  - Native/coopmat F16 GEMM eligibility (`native_f16_matmul`) is
+        //    gated ONLY on core `shaderFloat16`. Measured on RX 570, the
+        //    F16-input/F32-compute fallback (`matmul_f16_*_fp32`) is faster
+        //    than the native F16 GEMM kernels, so GCN 1.x falls through to
+        //    `matmul_f16_aligned_fp32` / `matmul_f16_fp32`.
+        // Core-`shaderFloat16` devices (newer AMD GCN/RDNA/CDNA and NVIDIA)
+        // keep native F16 GEMM and cooperative-matrix cm1 automatically.
+        // The extension is still enabled below when advertised alongside
+        // 16-bit storage so SPIR-V `Float16` capability stays authorized.
+        let amd_gpu_shader_half_float = has_amd_gpu_shader_half_float_ext
+            && vulkan11_features.storage_buffer16_bit_access == vk::TRUE;
+        let core_shader_float16 = vulkan12_features.shader_float16 == vk::TRUE;
+        let shader_float16 = core_shader_float16 || amd_gpu_shader_half_float;
+        let native_f16_matmul = core_shader_float16;
         let vulkan_memory_model = vulkan12_features.vulkan_memory_model == vk::TRUE;
         let integer_dot_product = integer_dot_features.shader_integer_dot_product == vk::TRUE
             && integer_dot_properties.integer_dot_product4x8_bit_packed_signed_accelerated
                 == vk::TRUE;
-        let cooperative_matrix = has_cooperative_matrix_ext
-            && cooperative_matrix_features.cooperative_matrix == vk::TRUE
-            && vulkan_spirv_exists("matmul_f32_f32_aligned_cm1");
         // Int8 tensor-core MMA shape for the mmq coopmat kernel: signed 8-bit
         // A/B, signed 32-bit accumulate/result, subgroup scope, 16x16 tiles.
         // K size (16 or 32) is passed to the kernel as the TK spec constant.
-        let (coopmat_int8, coopmat_int8_k) = if has_cooperative_matrix_ext {
+        // F16 shape for matmul_f16_{aligned_,}cm1: F16 A/B, F32 C/result,
+        // subgroup scope, 16x16x16 (matching the cm1 shader's 16x16 MMA).
+        let (coopmat_int8, coopmat_int8_k, coopmat_f16) = if has_cooperative_matrix_ext {
             let mut int8_k = 0u32;
+            let mut f16 = false;
             if let Ok(props) = unsafe {
                 ash::khr::cooperative_matrix::Instance::new(&entry, &instance)
                     .get_physical_device_cooperative_matrix_properties(physical_device)
@@ -16662,12 +17420,31 @@ impl BackendDevice for VulkanDevice {
                     {
                         int8_k = int8_k.max(prop.k_size);
                     }
+                    if prop.m_size == 16
+                        && prop.n_size == 16
+                        && prop.k_size == 16
+                        && prop.scope == vk::ScopeKHR::SUBGROUP
+                        && prop.a_type == vk::ComponentTypeKHR::FLOAT16
+                        && prop.b_type == vk::ComponentTypeKHR::FLOAT16
+                        && prop.c_type == vk::ComponentTypeKHR::FLOAT32
+                        && prop.result_type == vk::ComponentTypeKHR::FLOAT32
+                    {
+                        f16 = true;
+                    }
                 }
             }
-            (int8_k != 0, int8_k)
+            (int8_k != 0, int8_k, f16)
         } else {
-            (false, 0)
+            (false, 0, false)
         };
+        // cm1 shaders run four subgroup tiles per workgroup (2x2 warp grid
+        // for the 64x64 BM/BN tile), so the workgroup is `subgroup_size * 4`.
+        // Gate the coopmat capability on the device accepting that many
+        // invocations; otherwise no cm1 kernel is selectable.
+        let cooperative_matrix = has_cooperative_matrix_ext
+            && cooperative_matrix_features.cooperative_matrix == vk::TRUE
+            && vulkan_spirv_exists("matmul_f32_f32_aligned_cm1")
+            && subgroup_size.saturating_mul(4) <= max_workgroup_invocations;
         let subgroup_size_control = has_subgroup_size_control_ext
             && subgroup_size_control_features.subgroup_size_control == vk::TRUE;
         let compute_full_subgroups = subgroup_size_control
@@ -16748,6 +17525,9 @@ impl BackendDevice for VulkanDevice {
         if cooperative_matrix {
             enabled_extension_names.push(cooperative_matrix_ext.as_ptr());
         }
+        if amd_gpu_shader_half_float {
+            enabled_extension_names.push(amd_gpu_shader_half_float_ext.as_ptr());
+        }
         let mut device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_features(&enabled_features)
@@ -16816,9 +17596,12 @@ impl BackendDevice for VulkanDevice {
             integer_dot_product,
             shader_float64,
             shader_float16,
+            native_f16_matmul,
+            amd_gpu_shader_half_float,
             cooperative_matrix,
             coopmat_int8,
             coopmat_int8_k,
+            coopmat_f16,
             subgroup_arithmetic,
             subgroup_size,
             subgroup_size_control,

@@ -593,6 +593,13 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
                 // went unused — the bias was silently DROPPED (MUL_MAT_ADD
                 // returned the plain matmul result).
                 string_to_spv(shader_name + "_f32_f32_virtual", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", "1"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"D_TYPE", "float"}, {"VIRTUAL_BT", "1"}, {"BIAS_ADD", "1"}}), fp16, coopmat, coopmat2, f16acc, "_bias");
+                // Exact F32 BK=16 panel variants: half the shared-memory
+                // footprint per workgroup (BK/2+1 vec2 per row), same F32
+                // FMA order. Scalar unaligned and ALIGNED vec4 tiles.
+                if (!f16acc) {
+                    string_to_spv(shader_name + "_" + tname + "_f32", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", load_vec_a_unaligned}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"MATMUL_BK16", "1"}}), fp16, coopmat, coopmat2, f16acc, "_bk16");
+                    string_to_spv(shader_name + "_" + tname + "_f32_aligned", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", load_vec_a}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"D_TYPE", "float"}, {"ALIGNED", "1"}, {"MATMUL_BK16", "1"}}), fp16, coopmat, coopmat2, f16acc, "_bk16");
+                }
             }
         }
         // Virtual B^T + coopmat (tall-skinny tensor-core path).

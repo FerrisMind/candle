@@ -139,7 +139,12 @@ layout (constant_id = 10) const uint WARP = 32;
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 // Larger K panels for virtual B^T hide more latency per barrier on tall GEMMs.
 // BK=64 beats 32; BK=128 regressed (~0.48 vs 0.38 ms) — shared pressure.
-#ifdef VIRTUAL_BT
+// MATMUL_BK16 halves the F32 shared-memory panel (BK/2+1 vec2 per row) while
+// keeping the exact same K order within each panel.
+#ifdef MATMUL_BK16
+#define BK 16
+#define BK_STEP 4
+#elif defined(VIRTUAL_BT)
 #define BK 64
 #define BK_STEP 4
 #else

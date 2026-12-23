@@ -533,6 +533,53 @@ pub fn softmax_last_dim_scaled(xs: &Tensor, scale: f64) -> Result<Tensor> {
     }
 }
 
+#[cfg(feature = "vulkan")]
+#[derive(Debug, Clone)]
+struct SoftmaxLastDimInplace;
+
+#[cfg(feature = "vulkan")]
+impl candle::CustomOp1 for SoftmaxLastDimInplace {
+    fn name(&self) -> &'static str {
+        "softmax-last-dim-inplace"
+    }
+
+    fn cpu_fwd(&self, _storage: &CpuStorage, _layout: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle::bail!("softmax-last-dim-inplace is only implemented for Vulkan")
+    }
+
+    fn vulkan_fwd(
+        &self,
+        storage: &candle::VulkanStorage,
+        layout: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let storage = storage.softmax_last_dim_scaled_inplace(layout, 1.0)?;
+        let shape = layout.shape().clone();
+        Ok((storage, shape))
+    }
+}
+
+/// In-place softmax over the last dimension on Vulkan F32 tensors.
+///
+/// Consumes `xs` so callers cannot observe the overwritten input. Uses the
+/// alias-safe base `soft_max_f32` path only for full contiguous buffers with
+/// `last_dim > 3072`; every other case falls back to the out-of-place op with
+/// identical arithmetic.
+pub fn softmax_last_dim_inplace(xs: Tensor) -> Result<Tensor> {
+    #[cfg(feature = "vulkan")]
+    {
+        if xs.device().is_vulkan()
+            && xs.dtype() == DType::F32
+            && xs.is_contiguous()
+            && xs.layout().start_offset() == 0
+            && xs.dims().last().copied().unwrap_or(0) > 3072
+            && xs.elem_count() > 0
+        {
+            return xs.apply_op1_no_bwd(&SoftmaxLastDimInplace);
+        }
+    }
+    softmax_last_dim(&xs)
+}
+
 #[derive(Debug, Clone)]
 struct RmsNorm {
     eps: f32,
