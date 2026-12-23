@@ -120,6 +120,28 @@ fn vulkan_f16_coopmat_enabled() -> bool {
     })
 }
 
+/// Env switch for the F16 coopmat GEMM arms (`matmul_f16_*_cm1`) only.
+/// Default enabled. `0`/`false`/`off` skips the cooperative-matrix arms while
+/// keeping the native F16 scalar-tile arms (`matmul_f16_aligned` /
+/// `matmul_f16`) and the exact F16-input/F32-compute fallback available.
+/// Useful for A/B runs that isolate the coopmat accumulation order from the
+/// native F16 path. Read once; sits on the matmul path.
+fn vulkan_f16_cm1_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        match std::env::var("CANDLE_VK_F16_CM1")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .ok()
+            .as_deref()
+        {
+            Some("0") | Some("false") | Some("off") => false,
+            Some("1") | Some("true") | Some("on") | Some("auto") | None => true,
+            // Unknown values keep the default-on behavior.
+            _ => true,
+        }
+    })
+}
+
 /// Opt-in for the unaligned F32 coopmat GEMM (TF32-class reduced precision).
 /// Read once and cached: this sits on the per-dispatch matmul path.
 fn vulkan_unaligned_f32_coopmat_enabled() -> bool {
@@ -13950,6 +13972,7 @@ impl VulkanStorage {
             DType::F16
                 if bias.is_none()
                     && vulkan_f16_coopmat_enabled()
+                    && vulkan_f16_cm1_enabled()
                     && self.device.inner.cooperative_matrix
                     && self.device.inner.coopmat_f16
                     && self.device.native_f16_matmul_supported()
@@ -13963,6 +13986,7 @@ impl VulkanStorage {
             DType::F16
                 if bias.is_none()
                     && vulkan_f16_coopmat_enabled()
+                    && vulkan_f16_cm1_enabled()
                     && self.device.inner.cooperative_matrix
                     && self.device.inner.coopmat_f16
                     && self.device.native_f16_matmul_supported()
