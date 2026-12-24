@@ -166,7 +166,7 @@
 - VK scatter_add только F32/F16: `vulkan_backend.rs:8394` (set_rows_add).
 - VK quant-stem 11 форматов: `vulkan_backend.rs:838-852`.
 - sort-диспетчер: `sort.rs:253-268` (wgpu_fwd/vulkan_fwd → `argsort_last_dim`).
-- Шейдеры vs llama.cpp: comm/diff по `candle_refs/llama.cpp-b10455/ggml/src/ggml-vulkan/vulkan-shaders` (111 identical / 42 modified / 28 fork-only).
+- Шейдеры vs llama.cpp: comm/diff по `candle_refs/llama.cpp-v1.2.0/ggml/src/ggml-vulkan/vulkan-shaders` (111 identical / 42 modified / 28 fork-only).
 - Референс-версии: cudarc 0.19.8, wgpu 29.0.4, ash 0.38 (`candle_refs/manifest.toml`).
 
 
